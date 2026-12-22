@@ -6201,6 +6201,58 @@ fn case_native_compose_finite_service_receipt_and_start_semantics(
         worker_stopped["route_port"] == first["route_port"],
         "independent worker stop withdrew the healthy route"
     );
+    // The operator intentionally stopped only the worker. Lose the serving
+    // container while the daemon is off, then check the original route,
+    // without calling deployment.start or replaying the finite bootstrap.
+    let original_route = routes(world)?["routes"][0].clone();
+    let id = first["deployment_id"].as_str().ok_or("missing site ID")?;
+    let worker = compose_service_id(&project, "worker")?;
+    let labels = docker_inspect_json(&cache, "{{json .Config.Labels}}")?;
+    ensure!(
+        fs::read(world.base.join(OWNERSHIP_MARKER)).is_ok_and(|bytes| bytes == b"schema=1\n")
+            && project == devcoordinator2_control::docker::compose_project(id, "compose")
+            && compose_service_id(&project, "cache")? == cache
+            && labels["com.docker.compose.project.working_dir"].as_str() == world.repo.to_str()
+            && original_route["deployment_id"] == id
+            && original_route["lease_id"].is_string(),
+        "refusing to change an unverified Compose restart fixture"
+    );
+    world.stop_daemon(false)?;
+    run_status("docker", &["stop", &cache])?;
+    ensure!(
+        docker_inspect_json(&cache, "{{json .State.Running}}")? == false,
+        "Compose site did not stop for cold restart"
+    );
+    world.start_daemon(None, None, None)?;
+    let resumed = wait_for_value(
+        "automatic Compose site restart",
+        Duration::from_secs(40),
+        || {
+            let current = world.call("deployment.status", json!({"deployment_id": id}))?;
+            let site = data(&current)?;
+            Ok((component(site, "compose")?["services"]
+                .as_array()
+                .is_some_and(|services| {
+                    services
+                        .iter()
+                        .any(|row| row["name"] == "cache" && row["state"] == "running")
+                })
+                && routes(world)?["routes"] == json!([original_route]))
+            .then(|| site.clone()))
+        },
+    )?;
+    ensure!(
+        resumed["state"] == "degraded"
+            && resumed["current_generation"] == first["current_generation"]
+            && component(&resumed, "compose")?["completed_services"]
+                == compose["completed_services"]
+            && compose_service_id(&project, "worker")? == worker
+            && docker_inspect_json(&worker, "{{json .State.Running}}")? == false
+            && compose_service_id(&project, "cache")? == cache
+            && docker_exec(&cache, &["cat", "/state/count"])? == "1"
+            && docker_exec(&cache, &["valkey-cli", "ping"])? == "PONG",
+        "cold restart changed the saved Compose services, worker intent, or finite receipt"
+    );
     let worker_started = world.call(
         "deployment.start",
         json!({

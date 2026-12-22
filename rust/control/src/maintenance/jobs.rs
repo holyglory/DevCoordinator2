@@ -45,6 +45,12 @@ impl Job for ServiceJob {
             Kind::TelegramDeliver => "telegram-deliver",
         }
     }
+    fn next_interval(&self, interval: Duration) -> Duration {
+        match self.kind {
+            Kind::Routes => self.plane.deployments().next_route_interval(interval),
+            _ => interval,
+        }
+    }
     fn trigger(&self) -> Option<Arc<tokio::sync::Notify>> {
         match self.kind {
             Kind::Tests => Some(self.plane.tests().reconciliation_signal()),

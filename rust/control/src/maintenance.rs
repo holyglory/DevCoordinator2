@@ -99,6 +99,11 @@ impl JobResult {
 }
 pub trait Job: Send + Sync + 'static {
     fn name(&self) -> &'static str;
+    /// Shorten the next periodic wait while a completed pass has work
+    /// waiting on an external prerequisite. Never extend the normal period.
+    fn next_interval(&self, interval: Duration) -> Duration {
+        interval
+    }
     fn priority(&self) -> i16 {
         0
     }
@@ -541,7 +546,11 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepRepl
             "complete",
             request.job.checkpoint(),
             None,
-            request.interval.unwrap_or(Duration::from_secs(3600)),
+            request
+                .interval
+                .map_or(Duration::from_secs(3600), |interval| {
+                    interval.min(request.job.next_interval(interval))
+                }),
         ),
         JobStatus::Deferred { not_before_ms } => (
             "deferred",

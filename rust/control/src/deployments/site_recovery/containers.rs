@@ -1,0 +1,254 @@
+use super::*;
+
+impl SavedSite<'_> {
+    pub(super) fn container(
+        &self,
+        spec: &ComponentSpec,
+        saved: &ComponentRow,
+        port: Option<u16>,
+    ) -> Result<bool, ProtocolError> {
+        let docker = &self.service.docker;
+        let Some(id) = saved.binding_identity.as_deref() else {
+            return Ok(false);
+        };
+        let exact = ExactContainerId::parse(id.to_owned()).map_err(runtime_error)?;
+        let info = docker.inspect(&exact).map_err(runtime_error)?;
+        let labels = &info["Config"]["Labels"];
+        if saved.binding_kind.as_deref() != Some("container")
+            || info["Id"] != id
+            || labels["devcoordinator2.instance"] != self.service.config.unit_prefix
+            || labels["devcoordinator2.repository"] != self.target.repository_id
+            || labels["devcoordinator2.worktree"] != self.target.worktree_id
+            || labels["devcoordinator2.deployment"] != self.target.deployment_id
+            || labels["devcoordinator2.component"] != spec.name
+            || (DeploymentStore::is_generation_scoped(spec)
+                && labels["devcoordinator2.generation"] != self.generation.number.to_string())
+        {
+            return Ok(false);
+        }
+        let postgres = spec.kind == ComponentKind::Postgres;
+        let credentials = if postgres {
+            let Some(credentials) = self
+                .service
+                .files
+                .read_postgres_credentials(&self.target.deployment_id, &spec.name)
+                .map_err(file_apply_error)?
+            else {
+                return Ok(false);
+            };
+            Some(credentials)
+        } else {
+            None
+        };
+        let inner = if postgres {
+            Some(5432)
+        } else {
+            spec.container_port
+        };
+        if let Some(inner) = inner {
+            let Some(port) = port else { return Ok(false) };
+            let bindings = &info["HostConfig"]["PortBindings"][format!("{inner}/tcp")];
+            if bindings.as_array().is_none_or(|rows| rows.len() != 1)
+                || bindings[0]["HostIp"] != "127.0.0.1"
+                || bindings[0]["HostPort"] != port.to_string()
+            {
+                return Ok(false);
+            }
+        }
+        match info["State"]["Status"].as_str() {
+            Some("running") => {}
+            Some("exited") => {
+                if self
+                    .service
+                    .docker_preflight_blocker(std::slice::from_ref(spec))
+                    .is_some()
+                    || port.is_some_and(|p| !self.service.port_availability.bindable(p))
+                {
+                    return Ok(false);
+                }
+                docker.start_container(&exact).map_err(runtime_error)?;
+            }
+            _ => return Ok(false),
+        }
+        if docker.container_state(&exact).state != RuntimeState::Running {
+            return Ok(false);
+        }
+        if let Some(credentials) = credentials {
+            return Ok(docker.published_host_port(&exact, "5432/tcp").ok() == port
+                && self
+                    .service
+                    .postgres_ready(&exact, &credentials, Duration::from_millis(650))
+                    .ready
+                && port.is_some_and(|port| {
+                    self.service
+                        .health
+                        .tcp_ready("127.0.0.1", port, Duration::from_millis(300), &|| None)
+                        .ready
+                }));
+        }
+        Ok(self.endpoint_ready(spec, &("container".to_owned(), id.to_owned()), port))
+    }
+
+    /// The borrower has neither a PostgreSQL lease nor permission to create
+    /// credentials. Use the actual owner under its own mutation guard.
+    pub(super) fn shared_postgres(&self, spec: &ComponentSpec) -> Result<bool, ProtocolError> {
+        let Some((id, name)) = spec.shared_from.as_deref().and_then(|s| s.split_once('/')) else {
+            return Ok(false);
+        };
+        let service = self.service;
+        let Ok(_guard) = service.acquire_mutation(id, MutationOwner::Maintenance) else {
+            return Ok(false);
+        };
+        let Some(row) = service.store.get(id)? else {
+            return Ok(false);
+        };
+        let Some(generation) = service.recoverable_generation(&row)? else {
+            return Ok(false);
+        };
+        let declaration = stored_deployment_specification(&row)?;
+        let target = service.saved_site_target(row, declaration, &generation)?;
+        let Some(spec) = target.specification.component(name) else {
+            return Ok(false);
+        };
+        let Some(saved) = service
+            .store
+            .components(id)?
+            .into_iter()
+            .find(|saved| saved.name == name)
+        else {
+            return Ok(false);
+        };
+        if spec.kind != ComponentKind::Postgres
+            || spec.shared_from.is_some()
+            || !spec.depends_on.is_empty()
+            || saved.desired_state != "running"
+            || saved.generation != Some(0)
+            || saved.kind != "postgres"
+            || saved.last_error.is_some()
+            || saved.spec_fingerprint != DeploymentStore::component_fingerprint(spec)
+        {
+            return Ok(false);
+        }
+        let ports = crate::ports::assigned(&service.database, id, 0).map_err(runtime_error)?;
+        SavedSite {
+            service,
+            target: &target,
+            generation: &generation,
+            ports: &ports,
+        }
+        .resume(spec, &saved)
+    }
+
+    pub(super) fn compose(
+        &self,
+        spec: &ComponentSpec,
+        saved: &ComponentRow,
+        port: Option<u16>,
+    ) -> Result<bool, ProtocolError> {
+        let id = &self.target.deployment_id;
+        let number = self.generation.number;
+        let service = self.service;
+        let Some(project) = saved.binding_identity.as_deref() else {
+            return Ok(false);
+        };
+        if saved.binding_kind.as_deref() != Some("compose")
+            || !service.managed_compose_binding(id, &spec.name, project)?
+        {
+            return Ok(false);
+        }
+        let receipts = service.store.compose_completions(id, &spec.name, number)?;
+        if spec.finite_services.iter().any(|name| {
+            !receipts
+                .get(name)
+                .is_some_and(|receipt| receipt.generation == number && receipt.exit_code == 0)
+        }) {
+            return Ok(false);
+        }
+        if spec.is_finite_workload() {
+            return Ok(saved.state == "completed");
+        }
+        let desires = service.store.compose_service_desires(id, &spec.name)?;
+        let context = service.compose_context(self.target, spec, &self.generation.path, number)?;
+        if context.project != project {
+            return Ok(false);
+        }
+        let files = context
+            .files
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let mut start = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut ready = true;
+        for container in service
+            .docker
+            .compose_container_ids(project)
+            .map_err(runtime_error)?
+        {
+            let info = service.docker.inspect(&container).map_err(runtime_error)?;
+            let labels = &info["Config"]["Labels"];
+            let Some(name) = labels["com.docker.compose.service"].as_str() else {
+                return Ok(false);
+            };
+            if info["Id"] != container.as_str()
+                || labels["com.docker.compose.project"] != project
+                || (!spec.services.is_empty() && !spec.services.iter().any(|s| s == name))
+                || labels["com.docker.compose.oneoff"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
+                return Ok(false);
+            }
+            if spec.finite_services.iter().any(|s| s == name)
+                || desires.get(name).is_some_and(|d| d == "stopped")
+            {
+                continue;
+            }
+            seen.insert(name.to_owned());
+            match info["State"]["Status"].as_str() {
+                Some("running") => {
+                    ready &= info
+                        .pointer("/State/Health/Status")
+                        .is_none_or(|state| state == "healthy");
+                }
+                Some("exited") => {
+                    crate::repository::relocation::compose_rebind::owned_compose(
+                        &info,
+                        container.as_str(),
+                        id,
+                        &self.target.repository_id,
+                        &self.target.worktree_id,
+                        &spec.name,
+                        number,
+                        project,
+                        &self.generation.path,
+                        &files,
+                    )?;
+                    start.push(container);
+                }
+                _ => ready = false,
+            }
+        }
+        if seen.is_empty()
+            || spec.services.iter().any(|name| {
+                !spec.finite_services.contains(name)
+                    && !desires.get(name).is_some_and(|s| s == "stopped")
+                    && !seen.contains(name)
+            })
+        {
+            return Ok(false);
+        }
+        if !start.is_empty() {
+            for container in start {
+                service
+                    .docker
+                    .start_container(&container)
+                    .map_err(runtime_error)?;
+            }
+            // Reinspect the project on the next pass. Neither "start" nor an
+            // old completion receipt proves the new listeners are healthy.
+            return Ok(false);
+        }
+        Ok(ready && self.endpoint_ready(spec, &("compose".to_owned(), project.to_owned()), port))
+    }
+}

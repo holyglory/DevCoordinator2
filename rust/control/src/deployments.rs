@@ -3,6 +3,7 @@ mod project_runtime;
 mod recovery;
 mod retirement;
 mod routing_recovery;
+mod site_recovery;
 pub(crate) mod source_rebind;
 mod wait;
 
@@ -92,6 +93,7 @@ pub struct Deployments {
     busy: Arc<MutationLocks>,
     finite_operations: crate::deployment_cancellation::FiniteOperations,
     routes: RouteFilePublisher,
+    startup_routes: Arc<Mutex<site_recovery::StartupRoutes>>,
     events: Arc<Mutex<Option<DeploymentEventSink>>>,
 }
 
@@ -279,6 +281,7 @@ impl Deployments {
             config.routes_path(),
             config.base_domain.clone(),
         );
+        let startup_routes = Arc::new(Mutex::new(site_recovery::StartupRoutes::new(&database)));
         Self {
             configuration: crate::runtime_configuration::RuntimeConfiguration::new(
                 &config,
@@ -299,6 +302,7 @@ impl Deployments {
             busy: Arc::new(MutationLocks::default()),
             finite_operations: crate::deployment_cancellation::FiniteOperations::default(),
             routes,
+            startup_routes,
             events: Arc::new(Mutex::new(None)),
         }
     }
@@ -848,6 +852,7 @@ impl Deployments {
     }
 
     pub fn set_domain(&self, params: SetDomain) -> Result<DomainChanged, ProtocolError> {
+        let _busy = self.acquire_busy(&params.deployment_id)?;
         if let Some(domain) = params.domain.as_deref()
             && let Some(owner) = self.store.domain_owner(domain)?
             && owner != params.deployment_id
@@ -4992,21 +4997,9 @@ impl Deployments {
         let Ok(_busy) = self.acquire_mutation(&id, MutationOwner::Maintenance) else {
             return Ok(next);
         };
-        let recovered = match routing_recovery::restore_route(self, &id) {
-            Ok(routing_recovery::Recovery::Restored) => true,
-            Ok(routing_recovery::Recovery::Deferred) => return Ok(next),
-            Ok(routing_recovery::Recovery::NotApplicable) => false,
-            Err(error) => {
-                tracing::warn!(code=%error.code,deployment_id=%id,"route recovery incomplete");
-                return Ok(next);
-            }
-        };
-        match self.validate_or_withdraw_route(&id) {
-            Ok(true) if recovered => {
-                self.routes.publish_current()?;
-                self.publish_route_event(&id, None);
-            }
-            Ok(_) => {}
+        match self.reconcile_site(&id) {
+            Ok(true) => self.finish_site_recovery(&id),
+            Ok(false) => {}
             Err(error) => {
                 tracing::warn!(code=%error.code,deployment_id=%id,"route reconciliation failed");
             }
@@ -5066,17 +5059,27 @@ impl Deployments {
                 None => return Ok(true),
             },
         };
+        self.withdraw_route(deployment_id, &route, failure)?;
+        Ok(false)
+    }
+
+    fn withdraw_route(
+        &self,
+        deployment_id: &str,
+        route: &ManagedRoute,
+        failure: RouteWithdrawalReason,
+    ) -> Result<(), ProtocolError> {
         let changed = self
             .database
             .transaction(|connection| {
-                crate::ports::withdraw_conflict(connection, deployment_id, &route, failure)
+                crate::ports::withdraw_conflict(connection, deployment_id, route, failure)
             })
             .map_err(database_error)?;
         self.routes.publish_current()?;
         if changed {
-            self.publish_route_event(deployment_id, Some((route.component, failure)));
+            self.publish_route_event(deployment_id, Some((route.component.clone(), failure)));
         }
-        Ok(false)
+        Ok(())
     }
 
     fn route_runtime_failure(
