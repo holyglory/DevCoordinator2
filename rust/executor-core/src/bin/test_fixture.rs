@@ -54,7 +54,28 @@ fn write_valid_junit(path: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+// Capture the state once, before binding the listener. A late database or
+// cache cannot make an out-of-order restart appear to have succeeded.
+fn dependencies_at_start() -> Option<bool> {
+    let database = env::var("DC2_PORT_DB").ok()?;
+    let cache = env::var("DC2_PORT_CACHE").ok()?.parse::<u16>().ok()?;
+    let ready = Command::new("/usr/bin/pg_isready")
+        .args(["-q", "-h", "127.0.0.1", "-p", &database, "-t", "2"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let ping = || -> io::Result<bool> {
+        let mut connection = std::net::TcpStream::connect(("127.0.0.1", cache))?;
+        connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+        connection.write_all(b"PING\r\n")?;
+        let mut reply = [0; 7];
+        connection.read_exact(&mut reply)?;
+        Ok(&reply == b"+PONG\r\n")
+    };
+    Some(ready && ping().unwrap_or(false))
+}
+
 fn serve_http(version: &str) -> Result<i32, String> {
+    let dependencies_ready_at_start = dependencies_at_start();
     let port = environment("PORT")?
         .parse::<u16>()
         .map_err(|_| "invalid PORT".to_owned())?;
@@ -74,6 +95,7 @@ fn serve_http(version: &str) -> Result<i32, String> {
             "version": version,
             "generation": env::var("DC2_GENERATION").ok(),
             "has_db": env::var_os("DATABASE_URL").is_some(),
+            "dependencies_ready_at_start": dependencies_ready_at_start,
             "review_enabled": env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1"),
             "cache_port": env::var("DC2_PORT_CACHE").ok(),
             "port": env::var("PORT").ok(),

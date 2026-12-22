@@ -4752,6 +4752,93 @@ fn case_repository_installer_drain_waits_then_restarts_and_reconnects(
     Ok(())
 }
 
+fn exercise_cold_site_restart(
+    world: &mut World,
+    applied: &Value,
+    route: &Value,
+    database_url: &str,
+    api_port: u16,
+) -> Result<(), String> {
+    let id = applied["deployment_id"].as_str().ok_or("missing site ID")?;
+    let binding = |name| {
+        component(applied, name)?["binding"]["identity"]
+            .as_str()
+            .ok_or_else(|| format!("missing {name} binding"))
+    };
+    let units = world.deployment_units()?;
+    let containers = docker_ids("instance", &world.unit_prefix)?;
+    let api = binding("api")?;
+    let worker = binding("worker")?;
+    let database = binding("db")?;
+    let cache = binding("cache")?;
+    ensure!(
+        fs::read(world.base.join(OWNERSHIP_MARKER)).is_ok_and(|bytes| bytes == b"schema=1\n")
+            && [api, worker]
+                .into_iter()
+                .all(|unit| units.iter().any(|u| u == unit))
+            && [database, cache]
+                .into_iter()
+                .all(|container| containers.iter().any(|c| c == container)),
+        "refusing to stop unverified restart fixtures"
+    );
+    world.stop_daemon(true)?;
+    run_status("systemctl", &["stop", api, worker])?;
+    run_status("docker", &["stop", database, cache])?;
+    ensure!(
+        !tcp_reachable(api_port)
+            && world.deployment_units()?.is_empty()
+            && docker_inspect_json(database, "{{json .State.Running}}")? == false
+            && docker_inspect_json(cache, "{{json .State.Running}}")? == false,
+        "cold restart did not actually lose the site and both dependencies"
+    );
+    world.start_daemon(None, None, None)?;
+    let deadline = (time::OffsetDateTime::now_utc() + time::Duration::seconds(40))
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| error.to_string())?;
+    let response = world.call(
+        "deployment.wait",
+        json!({"deployment_id": id, "state": "ready", "deadline_at": deadline}),
+    )?;
+    let result = data(&response)?;
+    let site = &result["status"];
+    ensure!(
+        result["completed"] == true
+            && result["timed_out"] == false
+            && site["readiness"]["ready"] == true
+            && site["current_generation"] == applied["current_generation"],
+        "automatic cold restart did not restore the complete saved site"
+    );
+    for name in ["db", "cache", "api", "worker"] {
+        let before = component(applied, name)?;
+        let after = component(site, name)?;
+        ensure!(
+            after["state"] == "running"
+                && after["binding"]["identity"] == before["binding"]["identity"]
+                && after["port"] == before["port"]
+                && after["generation"] == before["generation"],
+            "cold restart replaced the {name} binding or left it down"
+        );
+    }
+    let body = http_get_json(api_port)?;
+    ensure!(
+        body["dependencies_ready_at_start"] == true
+            && body["version"] == "v1"
+            && body["generation"] == "1"
+            && body["review_enabled"] == true
+            && route["lease_id"].is_string()
+            && routes(world)?["routes"] == json!([route]),
+        "cold restart exposed the site before its dependencies or changed its route"
+    );
+    ensure!(
+        command_stdout(
+            "/usr/bin/psql",
+            &[database_url, "-tA", "-c", "select x from keep"]
+        )? == "7",
+        "cold restart lost the saved database row"
+    );
+    Ok(())
+}
+
 fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<(), String> {
     // Keep this acceptance independent of the shared default Docker bridge.
     // The feature-gated daemon uses only this marker-bound fixture network.
@@ -4897,6 +4984,17 @@ fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<()
         http_get_json(api_port)?["review_enabled"] == true,
         "applied preview configuration was not available"
     );
+    command_stdout(
+        "/usr/bin/psql",
+        &[
+            &database_url,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            "create table keep(x int); insert into keep values (7)",
+        ],
+    )?;
+    exercise_cold_site_restart(world, &status, route, &database_url, api_port)?;
     // Change only the configuration; a worktree deployment still reads its
     // mutable source files, while restart must preserve the applied settings.
     world.write_config(&web_deployment_config(world, "v2", None)?)?;
@@ -4920,16 +5018,6 @@ fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<()
         fs::read(&credentials).map_err(|error| error.to_string())? == saved_credentials,
         "restart changed stored database credentials"
     );
-    command_stdout(
-        "/usr/bin/psql",
-        &[
-            &database_url,
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-c",
-            "create table keep(x int); insert into keep values (7)",
-        ],
-    )?;
     let database_id = component(&status, "db")?
         .pointer("/binding/identity")
         .and_then(Value::as_str)
