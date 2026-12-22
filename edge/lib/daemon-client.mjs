@@ -41,6 +41,7 @@ export function createDaemonClient({ socketPath, connectTimeoutMs = 5000, timeou
       let bytes = 0;
       let settled = false;
       let connected = false;
+      let submitted = false;
       const onAbort = () => { socket.destroy(); finish(reject, new Error('daemon request cancelled')); };
       const onTimeout = () => {
         socket.destroy();
@@ -52,6 +53,15 @@ export function createDaemonClient({ socketPath, connectTimeoutMs = 5000, timeou
           socket.setTimeout(0);
           socket.off('timeout', onTimeout);
           signal?.removeEventListener('abort', onAbort);
+          // A lost response cannot establish whether the write took effect.
+          // Keep the safe transport reason and leave real daemon refusals intact.
+          if (submitted && fn === reject) {
+            if (operation === 'project.checkout.remove.start') {
+              value.message += '. Do not repeat the start. An administrator can check storage.history without an artifact filter. Match the cleanup job by the original plan and caller, then verify it with project.checkout.remove.job.';
+            } else if (operation === 'project.checkout.remove.job' || operation === 'project.checkout.remove.cancel') {
+              value.message += '. Check the same project and job with project.checkout.remove.job before retiring a branch. Do not repeat a cancellation.';
+            }
+          }
           fn(value);
         }
       };
@@ -59,7 +69,10 @@ export function createDaemonClient({ socketPath, connectTimeoutMs = 5000, timeou
       signal?.addEventListener('abort', onAbort, { once: true });
       socket.once('timeout', onTimeout);
       socket.setTimeout(connectTimeoutMs);
-      socket.on('error', (error) => finish(reject, error));
+      // These errors reach HTTP clients. Socket errors can include the private
+      // daemon path and JSON.parse errors can quote untrusted response bytes.
+      socket.on('error', () => finish(reject, new Error(submitted
+        ? 'daemon connection lost' : 'daemon connection failed before the request was sent')));
       socket.on('connect', () => {
         connected = true;
         const seconds = metadata.responseTimeoutSeconds;
@@ -78,6 +91,7 @@ export function createDaemonClient({ socketPath, connectTimeoutMs = 5000, timeou
           return;
         }
         socket.requestId = requestId;
+        submitted = true;
         if (metadata.passiveWait) socket.write(encoded);
         else socket.end(encoded);
       });
@@ -99,7 +113,7 @@ export function createDaemonClient({ socketPath, connectTimeoutMs = 5000, timeou
           const parsed = JSON.parse(raw.subarray(0, -1).toString('utf8'));
           finish(resolve, responseEnvelope(parsed, socket.requestId));
         } catch (error) {
-          finish(reject, error);
+          finish(reject, error instanceof SyntaxError ? new Error('invalid protocol-v3 daemon JSON') : error);
         }
       });
     });

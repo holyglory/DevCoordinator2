@@ -2,6 +2,25 @@
 #[test]
 #[ignore = "requires root process visibility and an explicit non-root PostgreSQL fixture identity"]
 fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_filesystem_proof() {
+    for (suite, declaration, name, child) in [
+        (
+            "tests",
+            "_TMP = tempfile.mkdtemp(prefix=\"sample-run-\")",
+            "sample-run-1abc2_xy",
+            "jobs",
+        ),
+        (
+            "checks",
+            "cache = tempfile.mkdtemp(\n    prefix = 'Blue_7-',\n)",
+            "Blue_7-m2x9_p3q",
+            "images",
+        ),
+    ] {
+        reviewed_producer_tree(suite, declaration, name, child);
+    }
+}
+
+fn reviewed_producer_tree(suite: &str, declaration: &str, name: &str, child: &str) {
     use devcoordinator2_api::params::{
         RetireAgedCurrentScratch, ReviewedScratchDirectory, ScratchDirectoryIdentity,
     };
@@ -39,18 +58,15 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
         &config,
         previous.replace(
             r#"command=["true"]"#,
-            r#"command=[".venv/bin/python","-m","pytest","tests/test_cases.py"]"#,
+            &format!(r#"command=[".venv/bin/python","-m","pytest","{suite}/test_cases.py"]"#),
         ),
     )
     .unwrap();
-    let source = world.worktree.join("tests");
+    let source = world.worktree.join(suite);
     std::fs::create_dir(&source).unwrap();
     let producer = source.join("conftest.py");
-    std::fs::write(
-        &producer,
-        b"import tempfile\n_TMP = tempfile.mkdtemp(prefix=\"airfoilfoam-tests-\")\n",
-    )
-    .unwrap();
+    let valid_source = format!("import tempfile\n{declaration}\n");
+    std::fs::write(&producer, &valid_source).unwrap();
     let first = world.start();
     clock.0.store(1, Ordering::Release);
     world.systemd.finish(&first.unit);
@@ -58,19 +74,19 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
     clock.0.store(2, Ordering::Release);
     let current = world.worktree.join(".devcoordinator/test/current");
     let scratch = current.join("scratch");
-    let name = "airfoilfoam-tests-1abc2_xy";
     let tree = scratch.join(name);
-    let jobs = tree.join("jobs");
+    let jobs = tree.join(child);
     let written = jobs.join("generated-case");
     let peer = jobs.join("second-name");
     let link = jobs.join("latest-case");
     std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::set_permissions(&tree, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::write(&written, b"temporary test output").unwrap();
     std::fs::hard_link(&written, &peer).unwrap();
     std::os::unix::fs::symlink(&written, &link).unwrap();
     let retained = scratch.join("unrelated-user-input");
     std::fs::write(&retained, b"keep me").unwrap();
-    for p in [&source, &producer, &tree, &jobs, &written, &link] {
+    let age = |p: &Path| {
         assert!(
             std::process::Command::new("chown")
                 .args(["-h", &format!("{uid}:{gid}")])
@@ -87,6 +103,9 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
                 .unwrap()
                 .success()
         );
+    };
+    for p in [&source, &producer, &tree, &jobs, &written, &link] {
+        age(p);
     }
     let hash = |p: &Path| lower_hex(&Sha256::digest(std::fs::read(p).unwrap()));
     let identity = |p: &Path| {
@@ -168,7 +187,8 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
         let id = format!("review-fixture-{seq}");
         let name = root.file_name().unwrap().to_str().unwrap();
         let sealed_plan: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(current.join("check-plan.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(current.join("check-plan.json")).unwrap())
+                .unwrap();
         let body = serde_json::json!({"kind":"terminal_pytest_scratch_tree_v1","worktree_id":registration.worktree_id,"run_id":first.run_id,"name":name,"origin":sealed_plan["worktree_root"],
             "plan_sha256":hash(&current.join("check-plan.json")),"report_sha256":hash(&current.join("check-report.json")),"summary_sha256":hash(&current.join("summary.json")),"conftest_sha256":hash(&producer),"manifest_sha256":lower_hex(&seal.finalize()),"user_consent_source":format!("fixture#user-message-sha256-{}","b".repeat(64)),"device":m.device,"inode":m.inode,"logical_bytes":size});
         let title = format!(
@@ -201,6 +221,131 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
     let mut request = assessment(&tree);
     request.directory.as_mut().unwrap().decision_id = "unknown".into();
     assert_eq!(run(request).status, Status::Unverified);
+    // The title and directory identity alone cannot establish consent or
+    // bind a different producer. Even a fresh review must identify real code.
+    let revoked = assessment(&tree);
+    let successor = assessment(&tree);
+    world
+        .database
+        .transaction(|db| {
+            db.execute(
+                "UPDATE decisions SET superseded_by=$1 WHERE decision_id=$2",
+                devcoordinator2_control::database::params![
+                    successor.directory.as_ref().unwrap().decision_id,
+                    revoked.directory.as_ref().unwrap().decision_id
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(run(revoked).status, Status::Unverified);
+    let mut stale = assessment(&tree);
+    stale.finished_before_ms = 1;
+    assert_eq!(run(stale).status, Status::TooRecent);
+    let lease = devcoordinator2_executor_core::RunLogLease::acquire(
+        &world
+            .worktree
+            .join(".devcoordinator/test/logs/runs")
+            .join(&first.run_id),
+        &first.run_id,
+    )
+    .unwrap();
+    assert_eq!(run(assessment(&tree)).status, Status::Active);
+    drop(lease);
+    let stale = assessment(&tree);
+    std::fs::write(&producer, format!("{valid_source}# changed\n")).unwrap();
+    assert_eq!(run(stale).status, Status::Unverified);
+    let prefix = &name[..name.len() - 8];
+    for invalid in [
+        format!("import tempfile\n# {declaration}\n"),
+        format!("import tempfile\n\"\"\"\n{declaration}\n\"\"\"\n"),
+        format!("import tempfile\nif False:\n    temp = tempfile.mkdtemp(prefix='{prefix}')\n"),
+        format!("import tempfile\ntemp = tempfile.mkdtemp(prefix=f'{prefix}')\n"),
+        format!("import tempfile\np = '{prefix}'\ntemp = tempfile.mkdtemp(prefix=p)\n"),
+        format!("import tempfile\ntemp = tempfile.mkdtemp(prefix='{prefix}',dir='/tmp')\n"),
+        format!("import tempfile\ntemp = tempfile.mkdtemp(prefix='{prefix}extra')\n"),
+        format!(
+            "import tempfile\ntemp = tempfile.mkdtemp(prefix='{}')\n",
+            &prefix[..prefix.len() - 1]
+        ),
+        format!("import tempfile\ntempfile.tempdir = '/tmp'\n{declaration}\n"),
+        format!("import tempfile\ntempfile = Fake()\n{declaration}\n"),
+        format!("{valid_source}extra = tempfile.mkdtemp(prefix='other-')\n"),
+        format!("from another import tempfile\n{declaration}\n"),
+        format!("import tempfile\n{declaration}\nif (\n"),
+    ] {
+        std::fs::write(&producer, &invalid).unwrap();
+        assert_eq!(
+            run(assessment(&tree)).status,
+            Status::Unverified,
+            "{invalid:?}"
+        );
+        assert!(written.is_file());
+    }
+    std::fs::write(&producer, &valid_source).unwrap();
+    age(&producer);
+    let real_source = source.join("held-source");
+    let real_review = assessment(&tree);
+    std::fs::rename(&producer, &real_source).unwrap();
+    std::os::unix::fs::symlink(&real_source, &producer).unwrap();
+    assert_eq!(run(real_review).status, Status::Unverified);
+    std::fs::remove_file(&producer).unwrap();
+    std::fs::rename(&real_source, &producer).unwrap();
+    for danger in [
+        jobs.join(".private"),
+        jobs.join("credentials.json"),
+        jobs.join("messages.jsonl"),
+        jobs.join("signing.pem"),
+        tree.join("loose-output"),
+    ] {
+        std::fs::write(&danger, b"preserve").unwrap();
+        age(&danger);
+        assert_eq!(run(assessment(&tree)).status, Status::Unverified);
+        assert!(danger.is_file() && written.is_file());
+        std::fs::remove_file(danger).unwrap();
+    }
+    for danger in [
+        tree.join("src"),
+        jobs.join(".hidden"),
+        jobs.join("Chat"),
+        tree.join("messages"),
+        jobs.join("credentials"),
+    ] {
+        std::fs::create_dir(&danger).unwrap();
+        age(&danger);
+        assert_eq!(run(assessment(&tree)).status, Status::Unverified);
+        assert!(danger.is_dir());
+        std::fs::remove_dir(danger).unwrap();
+    }
+    let plan_path = current.join("check-plan.json");
+    let original_plan = std::fs::read(&plan_path).unwrap();
+    for command in [
+        serde_json::json!([
+            ".venv/bin/python",
+            "-m",
+            "pytest",
+            "different/test_cases.py"
+        ]),
+        serde_json::json!([
+            ".venv/bin/python",
+            "-m",
+            "pytest",
+            format!("{suite}/test_cases.py"),
+            "--noconftest"
+        ]),
+        serde_json::json!([
+            "unrelated",
+            "-m",
+            "pytest",
+            format!("{suite}/test_cases.py")
+        ]),
+    ] {
+        let mut plan: serde_json::Value = serde_json::from_slice(&original_plan).unwrap();
+        plan["checks"][0]["command"] = command;
+        std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert_eq!(run(assessment(&tree)).status, Status::Unverified);
+    }
+    std::fs::write(&plan_path, original_plan).unwrap();
     // Even an exact digest of an impossible timeline cannot grant disposal.
     let report_path = current.join("check-report.json");
     let bytes = std::fs::read(&report_path).unwrap();
@@ -221,29 +366,11 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
     std::fs::remove_file(external).unwrap();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&retained, &link).unwrap();
-    let reset_link = || {
-        assert!(
-            std::process::Command::new("chown")
-                .args(["-h", &format!("{uid}:{gid}")])
-                .arg(&link)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("touch")
-                .args(["-h", "-d", "2026-09-04T00:00:00Z"])
-                .arg(&link)
-                .status()
-                .unwrap()
-                .success()
-        );
-    };
-    reset_link();
+    age(&link);
     assert_eq!(run(assessment(&tree)).status, Status::Unverified);
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&written, &link).unwrap();
-    reset_link();
+    age(&link);
     let protected = serde_json::json!({"artifact":{"protected":true},"locator":{"type":"evidence","worktree":world.worktree,"run_id":first.run_id,"leaf":"run"}});
     world.database.transaction(|db| { db.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES('sa-pinned-tree-run',$1,'evidence',1,$2,1)",devcoordinator2_control::database::params![registration.repository_id,protected.to_string()])?; Ok(()) }).unwrap();
     let last = assessment(&tree);
@@ -305,12 +432,15 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
     // and the committed receipt must describe exactly the same physical move.
     let origin = world.worktree.with_file_name("historical-pytest-checkout");
     let other = world.worktree.with_file_name("foreign-pytest-checkout");
-    let plan_path = current.join("check-plan.json");
     let mut sealed_plan: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
     sealed_plan["worktree_root"] = serde_json::json!(origin);
     sealed_plan["current_dir"] = serde_json::json!(origin.join(".devcoordinator/test/current"));
-    sealed_plan["log_dir"] = serde_json::json!(origin.join(".devcoordinator/test/logs/runs").join(&first.run_id));
+    sealed_plan["log_dir"] = serde_json::json!(
+        origin
+            .join(".devcoordinator/test/logs/runs")
+            .join(&first.run_id)
+    );
     std::fs::write(&plan_path, serde_json::to_vec(&sealed_plan).unwrap()).unwrap();
     world.database.transaction(|db| {
         db.execute("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by)
@@ -323,7 +453,11 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
             devcoordinator2_control::database::params![origin.to_str().unwrap(),registration.repository_id,registration.worktree_id,world.worktree.to_str().unwrap()])?;
         Ok(())
     }).unwrap();
-    assert_eq!(run(assessment(&pytest)).status, Status::Unverified, "a foreign relocation receipt must preserve scratch");
+    assert_eq!(
+        run(assessment(&pytest)).status,
+        Status::Unverified,
+        "a foreign relocation receipt must preserve scratch"
+    );
     assert!(pytest_current.is_symlink() && pytest_run.is_dir());
     world.database.transaction(|db| {
         db.execute("UPDATE repository_relocations SET old_path=$1 WHERE relocation_id='scratch-source-move'",

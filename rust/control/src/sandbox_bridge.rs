@@ -373,10 +373,10 @@ fn recover_processing(directory: &Path) -> io::Result<()> {
                             ProtocolError::new(ErrorCode::DaemonUnavailable,"registration_outcome_unconfirmed"),
                             crate::storage::registration::target(&request.params))
                     } else {
-                        ProtocolError::new(
+                        crate::client::missing_response(request, ProtocolError::new(
                             ErrorCode::DaemonUnavailable,
                             "request was interrupted by daemon restart; re-query the operation status",
-                        )
+                        ))
                     }
                 },
             );
@@ -456,6 +456,10 @@ mod tests {
                 json!({"artifact_id":"sa0123456789abcdef01234567","expected_revision":1,
                 "effect":"rebuildable","reason":"private-decision"})
             }
+            "project.checkout.remove.start" => json!({
+                "project_id":"product", "plan_id":"plan", "fingerprint":"private-print",
+                "idempotency_key":"private-key"
+            }),
             _ => json!({}),
         };
         fs::write(
@@ -530,6 +534,26 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({"committed":true}))
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_checkout_receipt_does_not_authorize_another_start() {
+        let temporary = tempdir().unwrap();
+        let directory = temporary.path();
+        let path = claimed_request(directory, "abc543", "project.checkout.remove.start");
+        recover_processing(directory).unwrap();
+        assert!(!path.exists());
+        let raw = fs::read(directory.join("abc543.response")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("private-"));
+        let ResponseEnvelope::Failure { error, .. } = serde_json::from_slice(&raw).unwrap() else {
+            panic!("restart cannot confirm an interrupted start");
+        };
+        let guidance = error.recovery.unwrap();
+        assert!(!guidance.retryable && !guidance.waitable);
+        assert_eq!(
+            guidance.options[0].operation.as_deref(),
+            Some("storage.history")
+        );
     }
 
     #[tokio::test]

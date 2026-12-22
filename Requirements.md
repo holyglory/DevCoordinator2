@@ -500,6 +500,11 @@ not contradict them.
   lookup paths and Git return pointers at refresh. Count shared storage once.
   Leave unverified totals unknown. Observation grants no execution or removal
   authority and creates no primary checkout.
+- **REQ-PROJECT-08** (2026-12-22) If a process loses its mount namespace
+  during a cross-device copy check, verify whether it exited. A confirmed
+  exit should allow inspection to continue. Keep live processes, ambiguous
+  identities, unreadable evidence, active file handles and mount aliases
+  protected. Retain the original verification and recovery requirements.
 
 ## Managed cleanup (REQ-CLEANUP)
 
@@ -521,8 +526,12 @@ not contradict them.
   cleanup request. Report item receipts and specific reasons for every hold.
   Keep dependent groups and explicitly atomic reviews together. Ordinary
   authorized edits and file removal remain direct source operations.
-  Return removal results within the normal status request budget. Read
-  the complete current Git worktree list once for each affected store per
+  Give checkout removal start, status and cancellation replies a bounded
+  100-second window for fresh verification. Keep ordinary status deadlines,
+  request admission and access controls unchanged. If a reply is lost,
+  help the caller identify and inspect the same job. A missing reply cannot
+  certify removal or authorize another start or cancellation. Read the
+  complete current Git worktree list once for each affected store per
   status request. Keep separate checks of each target's identity, removal
   receipt and path. Recheck the relevant Git registration and path before
   accepting a removal as proof for branch retirement. A recreated directory
@@ -626,6 +635,19 @@ not contradict them.
   Verify bytes, ownership, permissions, attributes, links and contents again
   before removal. Preserve the recovery copy and reject changed, incomplete,
   active, ambiguous or protected inputs. Keep all other loss checks.
+- **REQ-CLEANUP-15** (2026-12-22) Verify temporary test directories against
+  their actual producer and an independent review for the exact run and
+  checkout. A directory name, a line of text in a fixture or the project
+  identity cannot establish ownership. Never run project code to inspect a
+  fixture. Keep protected files, active runs, younger data, ambiguous inputs
+  and changed trees in place. Recheck the proof after staging and preserve
+  the original consent and recovery path.
+- **REQ-CLEANUP-16** (2026-12-22) Apply the same proof to equivalent public
+  resources in unrelated projects. Verify reviewed bundles in full against
+  the published Git objects, index and working files. Recheck their contents
+  during checkout removal. A folder name, a tracked file or a declaration
+  inside the checkout cannot exempt credentials or private messages from
+  protection. Keep generic storage cleanup and ignored-file review separate.
 
 ## Event notifications (REQ-EVENT)
 

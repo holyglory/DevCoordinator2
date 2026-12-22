@@ -212,7 +212,14 @@ impl GitProbe {
             args,
             INDEX_FLAGS
                 | ["ls-files", "--stage", "-z"]
-                | ["ls-tree", "-r", "-z", "--full-tree", _]
+                | [
+                    "--no-replace-objects",
+                    "ls-tree",
+                    "-r",
+                    "-z",
+                    "--full-tree",
+                    _
+                ]
                 | ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
                 | [
                     "ls-files",

@@ -102,6 +102,7 @@ pub fn validate_dev_coordinator_contract(
             "test.retry",
             "test.wait",
             "test.admission.wait",
+            "test.scratch.retention.retire_aged",
             "replace_run_id",
             "fresh_from_run_id",
             "config_diagnostics",
@@ -187,6 +188,11 @@ pub fn validate_dev_coordinator_contract(
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
             "project.checkout.remove.job",
+            "checkout_removal_unconfirmed",
+            "inspect-checkout-removal",
+            "storage.history",
+            "next_before_ms",
+            "next_before_job_id",
             "refreshed_plan_ids",
             "checkout_git_changed",
             "retained_ignored_copy",
@@ -480,6 +486,10 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "recovery",
             ],
         ),
+        "storage.history" => (
+            &["before_ms", "before_job_id"],
+            &["jobs", "next_before_ms", "next_before_job_id"],
+        ),
         "storage.lease.set" => (
             &["artifact_ids", "lease_id", "duration_seconds"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
@@ -516,6 +526,25 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             (&["repository_id", "message_id"], &["message"])
         }
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
+        "test.scratch.retention.retire_aged" => (
+            &[
+                "path",
+                "run_id",
+                "worktree",
+                "scratch",
+                "summary_sha256",
+                "finished_before_ms",
+                "files",
+                "directory",
+            ],
+            &[
+                "worktree_id",
+                "run_id",
+                "files",
+                "directory",
+                "recovery_directory",
+            ],
+        ),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.checkout.remove.job" => {
             (&["project_id", "job_id"], &["job", "targets", "plan_id"])
@@ -534,6 +563,18 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if name == "test.scratch.retention.retire_aged" {
+        let selection = &observed["inputSchema"]["$defs"]["ReviewedScratchDirectory"];
+        for field in ["name", "decision_id"] {
+            if selection["properties"].get(field).is_none()
+                || !selection["required"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|key| key == field))
+            {
+                return Err(format!("{name} needs a required directory {field}"));
             }
         }
     }
@@ -617,6 +658,24 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 .is_none()
         {
             return Err("checkout review must expose independent ignored-file preservation".into());
+        }
+    }
+    if name == "storage.history" {
+        let history = &observed["outputSchema"];
+        if history["properties"]["jobs"]["items"]["$ref"] != "#/$defs/Job" {
+            return Err("storage.history must return jobs with the original identity".into());
+        }
+        for field in ["job_id", "kind", "actor", "plan_id"] {
+            if history["$defs"]["Job"]["properties"].get(field).is_none() {
+                return Err(format!("missing Job.{field} in {name}"));
+            }
+        }
+        // A newly accepted job can still have no item receipt.
+        if observed["inputSchema"]["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|key| key == "artifact_id"))
+        {
+            return Err("storage.history must allow lookup without artifact_id".into());
         }
     }
     if name == "project.checkout.remove.job" {
@@ -776,6 +835,7 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "deployment.start",
     "test.start",
     "test.retry",
+    "test.scratch.retention.retire_aged",
     "test.capacity.preview",
     "test.capacity.get",
     "test.status",
@@ -784,6 +844,7 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.revalidate",
     "storage.artifact.get",
     "storage.job.status",
+    "storage.history",
     "storage.lease.set",
     "storage.lease.release",
     "agent.runtime.telegram.upload",
@@ -918,7 +979,8 @@ mod tests {
         let help = vec![
             (
                 vec![],
-                "call operations schema mcp materialize emit-event".to_owned(),
+                "call operations schema mcp agent-hub-register-private materialize emit-event"
+                    .to_owned(),
             ),
             (
                 vec!["call"],
@@ -941,6 +1003,13 @@ mod tests {
         assert_eq!(
             validate_dev_coordinator_contract(root, &help).unwrap()["ok"],
             true
+        );
+        let mut missing = help.clone();
+        missing[0].1 = missing[0].1.replace("agent-hub-register-private", "");
+        assert!(
+            validate_dev_coordinator_contract(root, &missing)
+                .unwrap_err()
+                .contains("agent-hub-register-private")
         );
         let mut missing = help.clone();
         missing
@@ -981,6 +1050,7 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "test.scratch.retention.retire_aged" => ("outputSchema", "recovery_directory"),
                 "test.artifact.catalog" => ("outputSchema", "run_status"),
                 "deployment.start" => ("inputSchema", "component"),
                 "deployment.status" => ("outputSchema", "route_component"),
@@ -988,6 +1058,7 @@ mod tests {
                 "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
                 "storage.artifact.get" => ("inputSchema", "artifact_id"),
                 "storage.job.status" => ("outputSchema", "scan_progress"),
+                "storage.history" => ("outputSchema", "next_before_job_id"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "agent.settings.get" => ("inputSchema", "include_repositories"),
                 "agent.settings.save" => ("inputSchema", "expected_repository_id"),
@@ -1039,6 +1110,7 @@ mod tests {
         }
         for required in [
             "execution.release",
+            "test.scratch.retention.retire_aged",
             "exact_output_files",
             "output_files",
             "hold_for_review",
@@ -1098,6 +1170,11 @@ mod tests {
             "wait_ms",
             "binding_digest",
             "project.checkout.remove.job",
+            "checkout_removal_unconfirmed",
+            "inspect-checkout-removal",
+            "storage.history",
+            "next_before_ms",
+            "next_before_job_id",
             "refreshed_plan_ids",
             "checkout_git_changed",
             "retained_ignored_copy",
@@ -1112,6 +1189,33 @@ mod tests {
                 validate_dev_coordinator_contract(temporary.path(), &help)
                     .unwrap_err()
                     .contains(required)
+            );
+        }
+        let mut history = devcoordinator2_api::operation_schema("storage.history").unwrap();
+        history["inputSchema"]["required"] = serde_json::json!(["artifact_id"]);
+        assert!(
+            check_recovery_schema("storage.history", &history)
+                .unwrap_err()
+                .contains("artifact_id")
+        );
+        let mut history = devcoordinator2_api::operation_schema("storage.history").unwrap();
+        history["outputSchema"]["properties"]["jobs"]["items"] = serde_json::json!({});
+        assert!(
+            check_recovery_schema("storage.history", &history)
+                .unwrap_err()
+                .contains("jobs")
+        );
+        for field in ["name", "decision_id"] {
+            let operation = "test.scratch.retention.retire_aged";
+            let mut schema = devcoordinator2_api::operation_schema(operation).unwrap();
+            schema["inputSchema"]["$defs"]["ReviewedScratchDirectory"]["required"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|key| key != field);
+            assert!(
+                check_recovery_schema(operation, &schema)
+                    .unwrap_err()
+                    .contains(field)
             );
         }
         for (name, definition, field) in [
@@ -1144,6 +1248,8 @@ mod tests {
             ("storage.job.status", "ScanProgress", "retry_reason"),
             ("storage.job.status", "ItemReceipt", "code"),
             ("storage.job.status", "RecoveryOption", "target"),
+            ("storage.history", "Job", "actor"),
+            ("storage.history", "Job", "plan_id"),
             (
                 "project.checkout.remove.job",
                 "CheckoutResult",

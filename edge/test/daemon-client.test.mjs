@@ -65,6 +65,10 @@ test('finite test starts are not cut off by the ordinary ten-second read lane', 
 });
 
 test('daemon client rejects old, mismatched, extra, and unframed responses', async () => {
+  await assert.rejects(
+    fixture((socket) => socket.end('private-diagnostic\n'), (client) => client.call('ping')),
+    { message: 'invalid protocol-v3 daemon JSON' },
+  );
   for (const response of [
     (id) => `${JSON.stringify({ protocol: 1, id, ok: true, result: {} })}\n`,
     () => `${JSON.stringify({ protocol: 3, id: 'wrong', ok: true, data: {} })}\n`,
@@ -174,6 +178,55 @@ test('event wait remains open beyond the ordinary timeout and supports cancellat
     /cancelled/,
   );
   assert.equal(getEventListeners(cancellation.signal, 'abort').length, 0);
+});
+
+test('checkout receipts keep slow results and distinguish an unsent call from an unknown outcome', async (t) => {
+  const createConnection = net.createConnection;
+  let connection;
+  t.mock.method(net, 'createConnection', (...args) => {
+    connection = createConnection(...args);
+    return connection;
+  });
+  const reference = { project_id: 'p', job_id: 'job' };
+  const start = { project_id: 'p', plan_id: 'plan', fingerprint: 'private-print', idempotency_key: 'private-key' };
+  for (const action of ['start', 'job', 'cancel']) {
+    const operation = `project.checkout.remove.${action}`;
+    const params = action === 'start' ? start : reference;
+    const invoke = (client) => client.call(operation, params);
+    const reply = action === 'cancel'
+      ? { ok: false, error: { code: 'storage_unavailable', message: 'git_observation_unavailable', detail: '' } }
+      : { ok: true, data: { targets: [{ fully_removed: true, receipt_id: 'job:item' }] } };
+    const result = await fixture((socket, raw) => {
+      const request = JSON.parse(raw);
+      assert.equal(request.operation, operation);
+      assert.deepEqual(request.params, params);
+      assert.equal(connection.timeout, 100_000);
+      setTimeout(() => socket.end(`${JSON.stringify({ protocol: 3, id: request.id, ...reply })}\n`), 30);
+    }, invoke, { timeoutMs: 5 });
+    assert.deepEqual(result.data ?? result.error, reply.data ?? reply.error);
+
+    await assert.rejects(fixture((socket) => {
+      if (action === 'cancel') socket.end();
+      else connection.emit('timeout');
+    }, invoke), (error) => {
+      assert.match(error.message, action === 'start' ? /storage\.history/ : /project\.checkout\.remove\.job/);
+      assert.doesNotMatch(error.message, /private-/);
+      return true;
+    });
+  }
+  await assert.rejects(fixture(() => assert.fail('request was not sent'), (client) => {
+    const pending = client.call('project.checkout.remove.start', start);
+    connection.emit('timeout');
+    return pending;
+  }), { message: 'daemon connect timeout' });
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-unreachable-'));
+  try {
+    const client = createDaemonClient({ socketPath: path.join(directory, 'private.sock') });
+    await assert.rejects(client.call('project.checkout.remove.start', start),
+      { message: 'daemon connection failed before the request was sent' });
+  } finally {
+    await fs.rmdir(directory);
+  }
 });
 
 test('deployment mutations wait for the result while ordinary reads retain their deadline', async () => {
