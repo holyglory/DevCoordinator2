@@ -282,6 +282,29 @@ and deployed databases keep their existing settings. The Coordinator rejects
 `max_connections` when `cases_only = true` and accepts no custom startup
 commands or arguments in the PostgreSQL declaration.
 
+When you combine `storage = "disk"` with an explicit `max_connections` above
+100, the disposable container gets a 1 GiB shared memory limit. PostgreSQL
+can then allocate several temporary segments at once during parallel queries.
+This memory is separate from the data directory. Other configurations keep
+Docker's existing shared memory limit. The repository cannot set a size,
+mount, command or host path.
+
+The Coordinator samples the data directory and both filesystems during the
+run and before cleanup. The peak is the highest observed size of this
+server's directory. Short spikes between samples can be missed. Filesystem
+capacity and minimum free space can reflect other disk users. A missing
+measurement is unknown. The private database cleanup log includes the
+observation even when the test succeeds.
+
+For a failed run, the installation's Telegram agent can review the storage
+mode, measurements, first PostgreSQL error category and error counts together
+with the run, target, project and responsible chat when known. A full data
+directory, full shared memory, permissions and connection failures are
+reported separately. Consumer failures are counted only for that server,
+with incomplete case counts marked. They can have other causes. Unrecognized
+server messages, SQL, paths and connection details are never forwarded.
+The agent decides whether to notify subscribers.
+
 Test-wide PostgreSQL declarations create automatic **Database setup** and
 **Database cleanup** dependency nodes. `test.start` accepts the graph without
 waiting for provisioning; setup is admitted through the existing capacity broker.

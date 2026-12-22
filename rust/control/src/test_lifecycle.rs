@@ -121,6 +121,7 @@ struct LogMaintenanceScope<'a> {
 #[derive(Clone, Debug)]
 pub struct TestLifecycleEvent {
     pub(crate) reply_origin: Option<(u32, String)>,
+    pub database_incidents: Vec<crate::test_databases::DatabaseIncident>,
     pub requester: serde_json::Value,
     pub remote_checks: Vec<(String, u8, devcoordinator2_api::results::RemoteRole)>,
     pub kind: &'static str,
@@ -698,6 +699,7 @@ impl TestLifecycle {
         self.publish_event(TestLifecycleEvent {
             remote_checks: remote_checks(&summary),
             reply_origin: None,
+            database_incidents: Vec::new(),
             requester: crate::telegram::context::attribution(
                 &summary.client,
                 summary.work.as_ref(),
@@ -1356,6 +1358,7 @@ impl TestLifecycle {
                 let started = handle.started(false, superseded_run_id, config_diagnostics);
                 self.publish_event(TestLifecycleEvent {
                     remote_checks: vec![],
+                    database_incidents: Vec::new(),
                     reply_origin: handle.reply_origin.clone(),
                     requester: handle.requester.clone(),
                     kind: "test.started",
@@ -2960,6 +2963,11 @@ impl TestLifecycle {
         self.publish_event(TestLifecycleEvent {
             remote_checks: remote_checks(&summary),
             reply_origin: handle.reply_origin.clone(),
+            database_incidents: handle.fixtures.database_incidents(
+                report
+                    .as_ref()
+                    .filter(|report| report_matches(handle, report)),
+            ),
             requester: handle.requester.clone(),
             kind: "test.finished",
             run_id: handle.run_id.clone(),

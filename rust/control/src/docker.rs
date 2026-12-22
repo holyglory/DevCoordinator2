@@ -340,7 +340,10 @@ pub struct DockerInvocation {
     cancellation: Option<Arc<AtomicBool>>,
     input: Option<File>,
     private_stdout: Option<Arc<Mutex<File>>>,
+    private_stderr: Option<OutputSink>,
 }
+
+type OutputSink = Arc<Mutex<dyn Write + Send>>;
 
 impl DockerInvocation {
     pub fn new(args: Vec<OsString>, timeout: Duration) -> Result<Self, DockerError> {
@@ -358,6 +361,7 @@ impl DockerInvocation {
             cancellation: None,
             input: None,
             private_stdout: None,
+            private_stderr: None,
         })
     }
 
@@ -374,6 +378,13 @@ impl DockerInvocation {
     /// Stream binary/private output only into the already-open service-owned file.
     pub fn with_private_stdout(mut self, file: File) -> Self {
         self.private_stdout = Some(Arc::new(Mutex::new(file)));
+        self
+    }
+
+    /// Consume every server log line in order without retaining arbitrary
+    /// text or mistaking the first error in a truncated tail for the cause.
+    pub(crate) fn with_private_stderr(mut self, sink: OutputSink) -> Self {
+        self.private_stderr = Some(sink);
         self
     }
 
@@ -438,7 +449,7 @@ struct CapturedStream {
 
 fn capture_stream(
     mut source: impl Read,
-    output_log: Option<Arc<Mutex<File>>>,
+    output_log: Option<OutputSink>,
     private: bool,
 ) -> io::Result<CapturedStream> {
     let mut retained = Vec::new();
@@ -529,12 +540,16 @@ fn execute_process(
         source: io::Error::other("stderr pipe was not created"),
     })?;
     let private_stdout = invocation.private_stdout.is_some();
+    let private_stderr = invocation.private_stderr.is_some();
     let stdout_log = invocation
         .private_stdout
-        .or_else(|| invocation.output_log.clone());
-    let stderr_log = invocation.output_log;
+        .or_else(|| invocation.output_log.clone())
+        .map(|file| file as OutputSink);
+    let stderr_log = invocation
+        .private_stderr
+        .or_else(|| invocation.output_log.map(|file| file as OutputSink));
     let stdout_reader = thread::spawn(move || capture_stream(stdout, stdout_log, private_stdout));
-    let stderr_reader = thread::spawn(move || capture_stream(stderr, stderr_log, false));
+    let stderr_reader = thread::spawn(move || capture_stream(stderr, stderr_log, private_stderr));
     let pid = child.id();
     let (sender, receiver) = mpsc::sync_channel(1);
     let waiter = thread::spawn(move || {
@@ -3305,7 +3320,7 @@ mod tests {
         );
         let captured = capture_stream(
             std::io::Cursor::new(text.as_bytes()),
-            Some(Arc::clone(&log)),
+            Some(log.clone()),
             false,
         )
         .unwrap();
@@ -3333,6 +3348,22 @@ mod tests {
         let retained = std::fs::read_to_string(path).unwrap();
         assert!(retained.contains("fixture stdout"));
         assert!(retained.contains("fixture stderr"));
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let invocation = DockerInvocation::new(
+            vec![
+                "-c".into(),
+                "printf 'first' >&2; head -c 300000 /dev/zero >&2".into(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_private_stderr(sink.clone());
+        let output = execute_process(Path::new("/bin/sh"), invocation).unwrap();
+        assert!(output.success() && output.stderr.is_empty() && !output.stderr_truncated);
+        let bytes = sink.lock().unwrap();
+        assert_eq!(bytes.len(), 300005);
+        assert!(bytes.starts_with(b"first"));
     }
 
     #[test]

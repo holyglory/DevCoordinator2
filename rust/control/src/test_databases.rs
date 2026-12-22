@@ -18,6 +18,10 @@ use crate::platform::RandomSource;
 use crate::repository_config::{PostgresSpec, PostgresStorage, PostgresTemplateSpec};
 use crate::test_state::TestRunStore;
 
+mod observations;
+pub(crate) use observations::DatabaseIncident;
+use observations::Monitor;
+
 #[derive(Clone)]
 pub(crate) struct SharedNode {
     pub scope: String,
@@ -28,15 +32,24 @@ pub(crate) struct SharedNode {
 pub(crate) struct SharedFixtures {
     pub specifications: BTreeMap<String, PostgresSpec>,
     pub nodes: BTreeMap<String, SharedNode>,
+    observations: BTreeMap<String, SharedObservation>,
+}
+
+struct SharedObservation {
+    owners: Vec<String>,
+    incident: Arc<Mutex<DatabaseIncident>>,
 }
 
 struct SharedDatabase {
+    // Drop the monitor before its exact container, including setup failures.
+    monitor: Option<Monitor>,
     container: Option<crate::test_containers::OwnedTestContainer>,
     environment: BTreeMap<String, String>,
 }
 
 impl SharedDatabase {
     fn remove(&mut self) -> Result<(), String> {
+        self.monitor.take();
         if let Some(container) = &mut self.container {
             container.remove()?;
             self.container = None;
@@ -228,6 +241,18 @@ pub(crate) fn add_shared_phases(
                 plan.reused.remove(&check.name);
             }
         }
+        let target = if spec.targets.is_empty() {
+            spec.name.clone()
+        } else {
+            scope
+        };
+        result.observations.insert(
+            key.clone(),
+            SharedObservation {
+                owners,
+                incident: Arc::new(Mutex::new(DatabaseIncident::new(target, postgres.storage))),
+            },
+        );
         result.specifications.insert(key, postgres);
     }
     Ok(result)
@@ -276,11 +301,21 @@ impl FixtureRun {
         let mut instance = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observation = &self.shared.observations[&shared.scope].incident;
         let result = (|| {
             if shared.cleanup {
                 if let Some(database) = instance.as_mut() {
                     database.remove()?;
                 }
+                let usage = observation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = writeln!(
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    "postgres_observation {}",
+                    serde_json::json!(&*usage)
+                );
                 *instance = None;
                 return Ok(());
             }
@@ -300,7 +335,7 @@ impl FixtureRun {
                     self.gid,
                     &shared.scope,
                     cancelled.clone(),
-                    Some(log.clone()),
+                    observation.clone(),
                 )?);
             }
             if self.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
@@ -367,6 +402,24 @@ impl FixtureRun {
             closed: AtomicBool::new(false),
             leases: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn database_incidents(
+        &self,
+        report: Option<&devcoordinator2_executor_protocol::ExecutionReport>,
+    ) -> Vec<DatabaseIncident> {
+        self.shared
+            .observations
+            .values()
+            .map(|observation| {
+                observation
+                    .incident
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .with_failures(&observation.owners, report)
+            })
+            .collect()
     }
 
     pub fn containers(&self) -> Vec<ExactContainerId> {
@@ -700,7 +753,7 @@ impl DatabasePool {
         gid: u32,
         scope: &str,
         cancelled: Arc<AtomicBool>,
-        log: Log,
+        observation: Arc<Mutex<DatabaseIncident>>,
     ) -> Result<SharedDatabase, String> {
         if cancelled.load(Ordering::Acquire) {
             return Err("shared database setup cancelled".into());
@@ -769,6 +822,11 @@ impl DatabasePool {
         )?;
         let container = ownership.id().clone();
         let mut database = SharedDatabase {
+            monitor: Some(Monitor::start(
+                self.docker.clone(),
+                container.clone(),
+                observation,
+            )),
             container: Some(ownership),
             environment: BTreeMap::new(),
         };
@@ -787,13 +845,7 @@ impl DatabasePool {
             )
             .is_err()
         {
-            if let Ok(invocation) = DockerInvocation::new(
-                vec!["logs".into(), container.as_str().into()],
-                Duration::from_secs(30),
-            ) {
-                let _ = self.docker.invoke(invocation.with_output_log(log));
-            }
-            return Err("shared database did not become ready; inspect setup diagnostics".into());
+            return Err("shared database did not become ready; inspect its cleanup observation and retained container diagnostics".into());
         }
         if cancelled.load(Ordering::Acquire) {
             return Err("shared database setup cancelled".into());

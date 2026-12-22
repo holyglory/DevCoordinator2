@@ -284,6 +284,9 @@ impl Clock for FinalizationClock {
 }
 
 struct PostgresDocker {
+    disk: bool,
+    usage_unavailable: bool,
+    samples: AtomicU64,
     removed: AtomicU64,
     provisioned: AtomicU64,
     present: AtomicBool,
@@ -306,6 +309,9 @@ struct PostgresDocker {
 impl PostgresDocker {
     fn new() -> Self {
         Self {
+            disk: false,
+            usage_unavailable: false,
+            samples: AtomicU64::new(0),
             removed: AtomicU64::new(0),
             provisioned: AtomicU64::new(0),
             present: AtomicBool::new(false),
@@ -364,8 +370,56 @@ impl DockerControl for PostgresDocker {
         self.present.store(true, Ordering::SeqCst);
         ExactContainerId::parse("d".repeat(64))
     }
-    fn invoke(&self, _invocation: DockerInvocation) -> Result<DockerOutput, DockerError> {
-        Err(DockerError::InvalidRequest("unexpected Docker call".into()))
+    fn invoke(&self, invocation: DockerInvocation) -> Result<DockerOutput, DockerError> {
+        let args = invocation
+            .args()
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        let mut output = DockerOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        match args.as_slice() {
+            [
+                "exec",
+                id,
+                "df",
+                "-Pk",
+                "/var/lib/postgresql/data",
+                "/dev/shm",
+            ] => {
+                assert_eq!(*id, "d".repeat(64));
+                let capacity = if self.disk { 4_194_304 } else { 1_048_576 };
+                output.stdout = format!(
+                    "Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture {capacity} 512 {} 1% /var/lib/postgresql\nshm 65536 64 65472 1% /dev/shm\n",
+                    capacity - 512
+                );
+            }
+            ["exec", id, "du", "-sk", "/var/lib/postgresql/data"] => {
+                assert_eq!(*id, "d".repeat(64));
+                let used = if self.samples.fetch_add(1, Ordering::SeqCst) == 0 {
+                    384
+                } else {
+                    256
+                };
+                output.stdout = format!("{used}\t/var/lib/postgresql/data\n");
+            }
+            ["logs", id] => {
+                assert_eq!(*id, "d".repeat(64));
+                output.stderr = self.diagnostic_logs.lock().unwrap().clone();
+                return Ok(output);
+            }
+            _ => return Err(DockerError::InvalidRequest("unexpected Docker call".into())),
+        }
+        if self.usage_unavailable {
+            output.exit_code = 1;
+            output.stderr = "never-forward".into();
+        }
+        Ok(output)
     }
 
     fn spawn_follow_logs(
@@ -403,9 +457,21 @@ impl DockerControl for PostgresDocker {
         assert_eq!(request.env_values["PGDATA"], "/var/lib/postgresql/data");
         assert_eq!(request.publish, ["127.0.0.1::5432"]);
         assert_eq!(
-            request.tmpfs,
-            ["/var/lib/postgresql/data:rw,size=1g,mode=0700"]
+            request.parallel_postgres,
+            self.disk
+                && request
+                    .command
+                    .last()
+                    .is_some_and(|cmd| cmd == "max_connections=512")
         );
+        if self.disk {
+            assert!(request.tmpfs.is_empty());
+        } else {
+            assert_eq!(
+                request.tmpfs,
+                ["/var/lib/postgresql/data:rw,size=1g,mode=0700"]
+            );
+        }
         assert_eq!(request.label_context.purpose, "test");
         assert_eq!(request.label_context.data_class, "disposable");
         *self.labels.lock().unwrap() = devcoordinator2_control::docker::managed_labels(
@@ -2941,6 +3007,104 @@ fn postgres_18_tag_uses_explicit_disposable_data_directory() {
     world.systemd.finish(&started.unit);
     world.wait_status(TestStatus::Passed);
     assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shared_postgres_capacity_reports_first_error_peak_and_downstream_failures() {
+    for (mode, settings, first, class, unavailable) in [
+        (
+            "memory",
+            "max_connections=512",
+            "could not extend file \"base/42/private\": No space left on device",
+            "data_full",
+            false,
+        ),
+        (
+            "disk",
+            "max_connections=512",
+            "could not resize shared memory segment \"/PostgreSQL.123\" to 33554432 bytes: No space left on device",
+            "shared_memory_full",
+            false,
+        ),
+        (
+            "disk",
+            "max_connections=100",
+            "permission denied to create database",
+            "permission_denied",
+            true,
+        ),
+    ] {
+        let docker = Arc::new(PostgresDocker {
+            disk: mode == "disk",
+            usage_unavailable: unavailable,
+            ..PostgresDocker::new()
+        });
+        let world = LifecycleWorld::with_docker(docker.clone());
+        let path = world.worktree.join(".devcoordinator.toml");
+        let mut config = std::fs::read_to_string(&path).unwrap();
+        config.push_str(&format!(
+            "\n[test.all.postgres]\nimage='postgres:18'\nuser='app'\ndatabase='app_test'\nstorage='{mode}'\n{settings}\n"
+        ));
+        std::fs::write(path, config).unwrap();
+        world.systemd.next_exit.store(1, Ordering::SeqCst);
+        let started = world.start();
+        execute_admitted_database_setup(&world.capacity, &started, &world.worktree);
+        let prefix = "2026-12-22 12:01:02.321 UTC [81]";
+        *docker.diagnostic_logs.lock().unwrap() = format!(
+            "{prefix} STATEMENT:  SELECT 'ERROR: permission denied to create database'\n\
+             {prefix} ERROR:  {first}\n\
+             {prefix} DETAIL:  never-forward\n\
+             {prefix} ERROR:  {first}\n\
+             {prefix} FATAL:  the database system is in recovery mode\n"
+        );
+        world.systemd.finish(&started.unit);
+        let summary = world.wait_status(TestStatus::Failed);
+        assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+        assert!(
+            !serde_json::to_string(&summary)
+                .unwrap()
+                .contains("never-forward")
+        );
+        let events = world
+            .events_changed
+            .wait_timeout_while(
+                world.events.lock().unwrap(),
+                Duration::from_secs(3),
+                |events| !events.iter().any(|e| e.kind == "test.finished"),
+            )
+            .unwrap()
+            .0;
+        let event = events.iter().find(|e| e.kind == "test.finished").unwrap();
+        let facts = devcoordinator2_control::telegram::TelegramEvent::from(event.clone());
+        let entries = serde_json::to_value(&event.database_incidents).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(facts.fields["run_id"], started.run_id);
+        let incident = &entries[0];
+        assert_eq!(incident["storage"], mode);
+        assert_eq!(incident["first_error"], class);
+        assert_eq!(incident["errors"][class], 2);
+        assert_eq!(incident["errors"]["connection_unavailable"], 1);
+        assert_eq!(incident["failed_checks"], 1);
+        if unavailable {
+            assert!(incident["capacity_bytes"].is_null());
+            assert!(incident["peak_data_bytes"].is_null());
+        } else {
+            assert_eq!(
+                incident["capacity_bytes"],
+                if mode == "disk" {
+                    4_u64 << 30
+                } else {
+                    1_u64 << 30
+                }
+            );
+            assert_eq!(incident["peak_data_bytes"], 384 * 1024);
+            assert_eq!(incident["shm_capacity_bytes"], 64 * 1024 * 1024);
+            assert!(docker.samples.load(Ordering::SeqCst) >= 2);
+        }
+        for value in ["private", "never-forward", "PostgreSQL.123", "app_test"] {
+            assert!(!entries.to_string().contains(value));
+        }
+    }
 }
 
 #[test]

@@ -3895,6 +3895,12 @@ psql -XqAt -v ON_ERROR_STOP=1 -U app -d app_test -c 'SELECT count(*), max(sessio
         stderr
     );
     ensure!(stdout.contains("42"), "real SQL result was missing");
+    database_lifecycle::verify_storage_observation(
+        world,
+        &final_status,
+        disk,
+        max_connections.is_some(),
+    )?;
     ensure!(
         !final_status.to_string().contains("PGPASSWORD"),
         "status disclosed the PostgreSQL password"

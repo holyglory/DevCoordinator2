@@ -11,6 +11,7 @@ impl From<crate::test_lifecycle::TestLifecycleEvent> for TelegramEvent {
     fn from(event: crate::test_lifecycle::TestLifecycleEvent) -> Self {
         Self {
             reply_origin: event.reply_origin,
+            database_incidents: event.database_incidents,
             ..Self::new(event.kind)
         }
         .with("requester", event.requester)
@@ -280,6 +281,9 @@ impl Facts {
                 run["remote_checks"] = json!(checks);
             }
             run["cleanup_failed"] = json!(cleanup_failed(event));
+            if !event.database_incidents.is_empty() {
+                run["database_incidents"] = json!(event.database_incidents);
+            }
             self.runs.push(run);
         }
     }

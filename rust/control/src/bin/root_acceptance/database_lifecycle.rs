@@ -185,6 +185,31 @@ timeout_seconds=10
     // The harness owns this exact container in its isolated namespace. Write
     // non-secret PostgreSQL log lines through its real logging driver, then stop
     // PostgreSQL after readiness without asking governed cleanup to cause it.
+    // Put a real privilege error before more than one capture buffer of
+    // unrelated logs. The private tail will no longer contain the error.
+    let denied = Command::new("docker")
+        .args([
+            "exec",
+            id,
+            "psql",
+            "-XqAt",
+            "-U",
+            "app",
+            "-d",
+            "app_test",
+            "-c",
+            "SET ROLE pg_read_all_data",
+            "-c",
+            "CREATE DATABASE never_created",
+        ])
+        .output()
+        .map_err(|_| "could not submit the controlled database error")?;
+    ensure!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr)
+                .contains("permission denied to create database"),
+        "the controlled test role did not encounter the expected permission error"
+    );
     run_status(
         "docker",
         &[
@@ -196,7 +221,7 @@ timeout_seconds=10
             "-d",
             "app_test",
             "-c",
-            "DO $$ BEGIN FOR i IN 1..900 LOOP RAISE LOG 'fixture post-readiness diagnostic %', repeat('x', 180); END LOOP; END $$;",
+            "DO $$ BEGIN FOR i IN 1..2000 LOOP RAISE LOG 'fixture post-readiness diagnostic %', repeat('x', 180); END LOOP; END $$;",
         ],
     )?;
     run_status("docker", &["kill", "--signal=KILL", id])?;
@@ -216,7 +241,18 @@ timeout_seconds=10
         thread::sleep(Duration::from_millis(10));
     }
     gate.write_all(b"1").map_err(|error| error.to_string())?;
-    world.wait_run_status(&started, &["failed"], Duration::from_secs(30))?;
+    let status = world.wait_run_status(&started, &["failed"], Duration::from_secs(30))?;
+    let usage = storage_observation(world, &status)?;
+    ensure!(
+        usage["storage"] == "memory"
+            && usage["first_error"] == "permission_denied"
+            && usage["errors"]["permission_denied"] == 1
+            && !usage.to_string().contains("never_created")
+            && !usage
+                .to_string()
+                .contains("fixture post-readiness diagnostic"),
+        "the sanitized first PostgreSQL error was lost or leaked private evidence"
+    );
     ensure!(
         !DockerCli::default()
             .container_present(&exact)
@@ -279,6 +315,73 @@ timeout_seconds=10
         data(&retry)?["record"] == *record,
         "completed cleanup retry changed retained diagnostic evidence"
     );
+    Ok(())
+}
+
+fn storage_observation(world: &World, status: &Value) -> Result<Value, String> {
+    let check = status["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|check| check["phase"] == "cleanup"))
+        .and_then(|check| check["name"].as_str())
+        .filter(|name| {
+            name.strip_prefix("postgres-cleanup-")
+                .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .ok_or("missing shared database cleanup phase")?;
+    let path = world
+        .repo
+        .join(".devcoordinator/test/current/scratch")
+        .join(check)
+        .join("native.log");
+    let log = fs::read_to_string(path).map_err(|_| "shared database cleanup log missing")?;
+    let line = log
+        .lines()
+        .find_map(|line| line.strip_prefix("postgres_observation "))
+        .ok_or("shared database measurements missing")?;
+    serde_json::from_str(line).map_err(|_| "malformed shared database measurements".to_string())
+}
+
+pub(super) fn verify_storage_observation(
+    world: &mut World,
+    status: &Value,
+    disk: bool,
+    parallel: bool,
+) -> Result<(), String> {
+    let usage = storage_observation(world, status)?;
+    let capacity = usage["capacity_bytes"]
+        .as_u64()
+        .ok_or("no data filesystem reading")?;
+    let peak = usage["peak_data_bytes"]
+        .as_u64()
+        .ok_or("no data directory reading")?;
+    let shm = usage["shm_capacity_bytes"]
+        .as_u64()
+        .ok_or("no shared memory reading")?;
+    ensure!(
+        usage["storage"] == if disk { "disk" } else { "memory" }
+            && usage["server_log_available"] == true
+            && usage["data_samples"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            && peak > 0
+            && peak <= capacity
+            && if disk {
+                capacity > 1 << 30
+            } else {
+                capacity == 1 << 30
+            },
+        "the measured data directory or its capacity did not match the fixture"
+    );
+    ensure!(
+        shm > 0 && (!parallel || shm == 1 << 30),
+        "the observed PostgreSQL shared memory limit is wrong"
+    );
+    world
+        .measurements
+        .insert("postgres_peak_data_bytes".into(), u128::from(peak));
+    world
+        .measurements
+        .insert("postgres_observed_shm_bytes".into(), u128::from(shm));
     Ok(())
 }
 
