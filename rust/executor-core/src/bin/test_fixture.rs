@@ -74,6 +74,38 @@ fn dependencies_at_start() -> Option<bool> {
     Some(ready && ping().unwrap_or(false))
 }
 
+fn saved_fixture_row() -> Option<i32> {
+    let url = env::var("DATABASE_URL").ok()?;
+    let (credentials, endpoint) = url.strip_prefix("postgresql://")?.split_once('@')?;
+    let (user, password) = credentials.split_once(':')?;
+    let port = env::var("DC2_PORT_DB").ok()?.parse::<u16>().ok()?;
+    if user != "app" || endpoint != format!("127.0.0.1:{port}/app") {
+        return None;
+    }
+    let output = Command::new("/usr/bin/psql")
+        .env("PGPASSWORD", password)
+        .env("PGCONNECT_TIMEOUT", "2")
+        .args([
+            "-X",
+            "-w",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port.to_string(),
+            "-U",
+            "app",
+            "-d",
+            "app",
+            "-tA",
+            "-c",
+            "select x from keep",
+        ])
+        .output()
+        .ok()?;
+    output.status.success().then_some(())?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
 fn serve_http(version: &str) -> Result<i32, String> {
     let dependencies_ready_at_start = dependencies_at_start();
     let port = environment("PORT")?
@@ -98,21 +130,8 @@ fn serve_http(version: &str) -> Result<i32, String> {
         // Keep health probes and all other fixtures independent of psql.
         let saved_row = if request[..count].starts_with(b"GET /saved-row ")
             && env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1")
-            && let Ok(url) = env::var("DATABASE_URL")
         {
-            Command::new("/usr/bin/psql")
-                .env("PGDATABASE", url)
-                .env("PGCONNECT_TIMEOUT", "2")
-                .args(["-X", "-tA", "-c", "select x from keep"])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .and_then(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .parse::<i32>()
-                        .ok()
-                })
+            saved_fixture_row()
         } else {
             None
         };
