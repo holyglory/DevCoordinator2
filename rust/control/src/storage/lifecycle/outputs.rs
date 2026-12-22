@@ -17,11 +17,10 @@ pub(crate) struct BoundOutput {
 }
 
 impl BoundOutput {
-    pub(crate) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> Result<&Path, ProtocolError> {
         match &self.locator {
-            Locator::Directory { path, .. } => path,
-            Locator::Mount { target, .. } => target,
-            _ => unreachable!("checked build allocation"),
+            Locator::Directory { path, .. } | Locator::Mount { target: path, .. } => Ok(path),
+            _ => Err(blocked("checkout_artifact_identity_unverified")),
         }
     }
 
@@ -135,6 +134,25 @@ fn bind_output(
                     && !record.disposal_approved)
             {
                 blockers.push("checkout_output_revalidation_required".into());
+            }
+            if c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM storage_artifacts peer
+                 WHERE peer.removed_at_ms IS NULL AND peer.artifact_id<>$1 AND (
+                    peer.projection_resource_key=$2 OR (
+                      peer.projection_dependencies @> jsonb_build_array($1::text)
+                      AND NOT EXISTS (SELECT 1 FROM project_checkout_artifacts p
+                         WHERE p.project_id=$3 AND p.worktree_id=$4 AND p.active
+                           AND p.artifact_id=peer.artifact_id AND p.ownership='exclusive'
+                           AND p.provenance='explicit' AND peer.kind='build_output'))))",
+                params![
+                    a.artifact_id,
+                    record.resource_key,
+                    b.project_id,
+                    b.worktree_id
+                ],
+                |r| r.get::<_, bool>(0),
+            )? {
+                blockers.push("checkout_output_shared".into());
             }
             if c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_checkouts

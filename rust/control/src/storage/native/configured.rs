@@ -36,7 +36,7 @@ fn unknown() -> ProtocolError {
 
 /// Registration alone cannot rule out a nearer unregistered repository.
 /// A symlink, unreadable marker or stale registration is never "outside Git".
-fn enclosing_checkouts<'a>(
+pub(super) fn enclosing_checkouts<'a>(
     root: &'a Path,
     context: &Context,
 ) -> Result<Vec<&'a Path>, ProtocolError> {

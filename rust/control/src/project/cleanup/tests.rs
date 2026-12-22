@@ -4709,6 +4709,8 @@ fn exact_cleanup_rechecks_exclusive_outputs_before_and_after_the_first_receipt()
         "lease",
         "ownership",
         "new-child",
+        "consumer",
+        "git-owner",
         "rewrite",
         "cancel",
         "partial",
@@ -4760,6 +4762,22 @@ fn exact_cleanup_rechecks_exclusive_outputs_before_and_after_the_first_receipt()
                 let child =
                     checkout_build_record(&fixture, &template, &path.join("nested"), "nested");
                 bind_checkout_build(&fixture, &child, "primary", "shared");
+            }
+            "consumer" => {
+                checkout_build_record(
+                    &fixture,
+                    &template,
+                    &path.with_file_name("other"),
+                    "consumer",
+                );
+                fixture.fixture.database.call(|c| {
+                    c.execute("UPDATE storage_artifacts SET record_json=jsonb_set(record_json,
+                        '{artifact,dependencies}',jsonb_build_array('owned-build'::text)) WHERE artifact_id='consumer'", [])?;
+                    Ok(())
+                }).unwrap();
+            }
+            "git-owner" => {
+                git(path.parent().unwrap(), &["init", "-q", "-b", "main"]);
             }
             "rewrite" => fs::write(path.join("check-report.json"), "newer work").unwrap(),
             "cancel" => {

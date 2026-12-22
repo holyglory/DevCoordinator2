@@ -474,6 +474,11 @@ impl Backend for HostBackend {
                 if fs::identity(path)? != (*device, *inode) {
                     return Err(blocked("identity_changed"));
                 }
+                if external_checkout_build(r, context)
+                    && !configured::enclosing_checkouts(path, context)?.is_empty()
+                {
+                    return Err(blocked("checkout_output_overlaps_source"));
+                }
                 if native_backup {
                     self.native_backup_root_identity(r, root, context)?;
                     if path
@@ -662,6 +667,7 @@ impl Backend for HostBackend {
         } = &r.locator
             && generated_kind(r.artifact.kind)
             && (r.cargo_build.is_some()
+                || external_checkout_build(r, context)
                 || r.next_output_baseline.is_some()
                 || revalidate::adopted_generated(r, context)
                 || revalidate::adopted_cargo_target(r)
@@ -681,6 +687,11 @@ impl Backend for HostBackend {
                     // checkout need not change a single observed file.
                     if r.artifact.group_id.is_some() {
                         self.require_configured_proof(r, context)?;
+                    }
+                    if external_checkout_build(r, context)
+                        && !configured::enclosing_checkouts(path, context)?.is_empty()
+                    {
+                        return Err(blocked("checkout_output_overlaps_source"));
                     }
                     if processes_reference_with_identities(&r.private_aliases, identities)? {
                         return Err(blocked("active_process"));
@@ -835,6 +846,16 @@ pub(super) fn validate_path(
     }
     if path.components().any(|p|matches!(p,std::path::Component::Normal(s) if s==".git" || fs::protected_metadata_name(s))) {return Err(blocked("protected_source_or_credentials"));}
     Ok(())
+}
+
+fn external_checkout_build(record: &Record, context: &Context) -> bool {
+    context.checkout_removals.values().any(|target| {
+        target.selected_outputs().any(|output| {
+            output.id == record.artifact.artifact_id
+                && output.disposition
+                    == devcoordinator2_api::project::cleanup::ArtifactDisposition::Remove
+        })
+    })
 }
 
 fn generated_kind(kind: api::Kind) -> bool {

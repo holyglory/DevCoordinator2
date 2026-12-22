@@ -823,7 +823,7 @@ impl ProjectService {
                     }
                     if let Some((id, revision)) = &output.link {
                         let changed = connection.execute(
-                            "UPDATE project_checkout_artifacts p SET active=false,revision=revision+1,updated_at=$1,updated_by=$2
+                            "UPDATE project_checkout_artifacts p SET active=false,revision=p.revision+1,updated_at=$1,updated_by=$2
                              FROM storage_artifacts s
                              WHERE p.project_id=$3 AND p.worktree_id=$4 AND p.artifact_id=$5 AND p.active
                                AND p.association_id=$6 AND p.revision=$7 AND p.ownership='exclusive'
@@ -848,7 +848,25 @@ impl ProjectService {
                         WHERE project_id=$1 AND physical_repository_id=$2 AND kind='shared' AND accounting_id=$3",
                         params![project_id,physical,key])?;
                 }
-                connection.execute("UPDATE project_checkouts c SET record_json=c.record_json || jsonb_build_object('source_bytes',0,'build_bytes',(SELECT CASE WHEN count(*)=count(allocated_bytes) THEN COALESCE(sum(allocated_bytes),0) ELSE NULL END FROM project_storage WHERE project_id=$1 AND worktree_id=$2 AND kind='build'),'local_bytes',(SELECT CASE WHEN count(*)=count(allocated_bytes) THEN COALESCE(sum(allocated_bytes),0) ELSE NULL END FROM project_storage WHERE project_id=$1 AND worktree_id=$2 AND kind='build'),'locations',COALESCE((SELECT jsonb_agg(location) FROM jsonb_array_elements(COALESCE(c.record_json->'locations','[]'::jsonb)) location WHERE EXISTS(SELECT 1 FROM project_storage p WHERE p.project_id=$1 AND p.worktree_id=$2 AND p.kind='build' AND p.artifact_id=location->>'artifact_id')),'[]'::jsonb),'artifact_ids',COALESCE((SELECT jsonb_agg(artifact_id) FROM project_storage WHERE project_id=$1 AND worktree_id=$2 AND kind='build'),'[]'::jsonb)) WHERE c.project_id=$1 AND c.worktree_id=$2",params![project_id,worktree_id])?;
+                connection.execute(
+                    "WITH remaining AS MATERIALIZED (
+                        SELECT artifact_id,allocated_bytes FROM project_storage
+                        WHERE project_id=$1 AND worktree_id=$2 AND kind='build'
+                     ), totals AS (
+                        SELECT CASE WHEN count(*)=count(allocated_bytes) THEN coalesce(sum(allocated_bytes),0) END AS bytes,
+                            coalesce(jsonb_agg(artifact_id ORDER BY artifact_id),'[]'::jsonb) AS ids FROM remaining
+                     )
+                     UPDATE project_checkouts c SET record_json=c.record_json || jsonb_build_object(
+                        'source_bytes',0,'build_bytes',t.bytes,'local_bytes',t.bytes,'artifact_ids',t.ids,
+                        'locations',coalesce((
+                            SELECT jsonb_agg(location || jsonb_build_object('allocated_bytes',r.allocated_bytes) ORDER BY n)
+                            FROM jsonb_array_elements(coalesce(c.record_json->'locations','[]'::jsonb))
+                                WITH ORDINALITY AS entry(location,n)
+                            JOIN remaining r ON r.artifact_id=location->>'artifact_id'
+                        ),'[]'::jsonb))
+                     FROM totals t WHERE c.project_id=$1 AND c.worktree_id=$2",
+                    params![project_id,worktree_id],
+                )?;
                 connection.execute("UPDATE projects SET revision=revision+1,updated_at=$1,updated_by=$2 WHERE project_id=$3",params![at,actor,project_id])?;
                 connection.execute("INSERT INTO project_events(project_id,repository_id,physical_repository_id,target_id,kind,summary,actor,at) VALUES($1,$2,$3,$4,'checkout_removed','The local checkout and its Git registration were removed; tasks and history were retained.',$5,$6)",params![project_id,repository,physical,worktree_id,actor,at])?;
             }
@@ -896,7 +914,7 @@ fn verified_outputs(
             || (receipt.removed_at_ms != Some(removed_at)
                 && !(output.disposition == removal::ArtifactDisposition::RemoveWithCheckout
                     && receipt.removed_at_ms.is_some_and(|at| removed_at < at)))
-            || !crate::storage::fs::absent(output.path())?
+            || !crate::storage::fs::absent(output.path()?)?
         {
             continue;
         }
