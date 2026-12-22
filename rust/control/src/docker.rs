@@ -781,6 +781,9 @@ pub struct RunDetachedRequest {
     pub env_values: BTreeMap<String, String>,
     pub publish: Vec<String>,
     pub tmpfs: Vec<String>,
+    /// Only the shared, disk-backed PostgreSQL fixture can opt into this
+    /// fixed profile. The repository never supplies a Docker size or path.
+    pub parallel_postgres: bool,
     pub command: Vec<String>,
     /// A persisted owner reconciles failures instead of deleting by name.
     pub retain_on_failure: bool,
@@ -1224,6 +1227,9 @@ pub trait DockerControl: Send + Sync {
         for tmpfs in &request.tmpfs {
             argv.push("--tmpfs".into());
             argv.push(tmpfs.into());
+        }
+        if request.parallel_postgres {
+            argv.push("--shm-size=1g".into());
         }
         argv.push(request.image.clone().into());
         argv.extend(request.command.iter().map(OsString::from));
@@ -3418,6 +3424,7 @@ mod tests {
                 env_values: BTreeMap::from([("POSTGRES_PASSWORD".into(), "top-secret".into())]),
                 publish: vec!["127.0.0.1::5432".into()],
                 tmpfs: vec!["/tmp:rw,noexec".into()],
+                parallel_postgres: false,
                 command: vec!["postgres".into()],
                 retain_on_failure: false,
             })
@@ -3425,6 +3432,7 @@ mod tests {
         assert_eq!(container, id('a'));
         let call = &fake.calls()[0];
         assert!(call.args.contains(&"--pull".into()));
+        assert!(!call.args.iter().any(|arg| arg.starts_with("--shm-size")));
         assert!(call.args.contains(&"devcoordinator2.instance=test".into()));
         assert!(
             !call
@@ -3467,6 +3475,7 @@ mod tests {
                 env_values: BTreeMap::from([("POSTGRES_PASSWORD".into(), "fixture-value".into())]),
                 publish: vec!["127.0.0.1::5432".into()],
                 tmpfs: vec!["/tmp:rw,noexec".into()],
+                parallel_postgres: false,
                 command: vec!["postgres".into()],
                 retain_on_failure: false,
             })
@@ -3496,11 +3505,18 @@ mod tests {
                 env_values: BTreeMap::from([("POSTGRES_PASSWORD".into(), "fixture-value".into())]),
                 publish: Vec::new(),
                 tmpfs: Vec::new(),
+                parallel_postgres: true,
                 command: vec!["postgres".into()],
                 retain_on_failure: true,
             })
             .expect_err("owned failure needs durable reconciliation");
         assert_eq!(failure.command_details().0, Some(125));
+        assert!(
+            owned.calls()[0]
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--shm-size=1g", "postgres:16-alpine"])
+        );
         assert!(failure.to_string().contains("owned-reconciliation-pending"));
         assert!(!failure.to_string().contains("fixture-value"));
         assert_eq!(
@@ -3532,6 +3548,7 @@ mod tests {
                 env_values: BTreeMap::from([("POSTGRES_PASSWORD".into(), "fixture-value".into())]),
                 publish: vec!["127.0.0.1::5432".into()],
                 tmpfs: vec!["/tmp:rw,noexec".into()],
+                parallel_postgres: false,
                 command: vec!["postgres".into()],
                 retain_on_failure: false,
             })

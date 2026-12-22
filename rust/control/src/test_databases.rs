@@ -752,6 +752,10 @@ impl DatabasePool {
                     }
                     PostgresStorage::Disk => Vec::new(),
                 },
+                // Concurrent maintenance can require several 32 MiB dynamic
+                // segments even when the data volume has ample free space.
+                parallel_postgres: spec.storage == PostgresStorage::Disk
+                    && spec.max_connections.is_some_and(|limit| limit > 100),
                 command: match spec.max_connections {
                     Some(limit) => vec![
                         "postgres".into(),
@@ -1086,6 +1090,7 @@ impl DatabasePool {
                 ]),
                 publish: vec!["127.0.0.1::5432".into()],
                 tmpfs: vec!["/var/lib/postgresql/data:rw,size=1g,mode=0700".into()],
+                parallel_postgres: false,
                 command: Vec::new(),
                 retain_on_failure: true,
             },
