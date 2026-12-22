@@ -349,11 +349,16 @@ fn visit(
     Ok(())
 }
 
-pub fn check_file(root: &Path, path: &str) -> io::Result<()> {
+/// Read a single-link regular file without following redirects under the private root.
+pub fn open_file(root: &Path, path: &str) -> io::Result<File> {
     if !valid_relative(path) || is_link(&root.symlink_metadata()?) {
         return Err(invalid());
     }
-    file_at(root, path, None).map(drop)
+    file_at(root, path, None)
+}
+
+pub fn check_file(root: &Path, path: &str) -> io::Result<()> {
+    open_file(root, path).map(drop)
 }
 
 pub fn append_file<W: Write>(
@@ -362,10 +367,10 @@ pub fn append_file<W: Write>(
     path: &str,
     name: &str,
 ) -> io::Result<()> {
-    if !valid_relative(path) || !valid_relative(name) || is_link(&root.symlink_metadata()?) {
+    if !valid_relative(name) {
         return Err(invalid());
     }
-    let file = file_at(root, path, None)?;
+    let file = open_file(root, path)?;
     let meta = file.metadata()?;
     #[cfg(unix)]
     let executable = {

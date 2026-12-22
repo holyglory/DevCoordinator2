@@ -51,6 +51,43 @@ It preserves local work, accepted reservations and running jobs.
 A Coordinator advertises only local project names. Its projects cannot be
 managed through another installation's **Servers** page.
 
+### Put remote work on a dedicated disk
+
+Mount the job filesystem at the destination account's
+`~/.devcoordinator2/worker-data`. Keep the worker executable and login
+definition on the system disk. Both the resident and the SSH client use
+the same mount. It holds the queue, incoming files, workspaces, disposable
+profiles, results and the recovery records for existing tickets.
+
+Pause new work, wait for the queue to empty and collect all outstanding
+results before moving a store. Check for active transport claims and stop
+only the idle resident. Preserve the entire private directory, including
+`config.json`, history and release receipts. Copy it with permissions intact,
+compare it before switching and retain a rollback copy. Never initialize
+an empty store for an existing identity. Make the underlying empty mount
+point unwritable so an absent disk leaves the worker offline. Confirm the
+same worker ID, queue, disk size and free space in `execution.list` before
+reopening admission. Eject a removable disk only after draining and
+stopping the worker and unmounting its job filesystem.
+
+On macOS, use a private APFS volume with ownership enabled. For removable
+media that cannot preserve Unix permissions and links, a growing APFS
+sparse bundle can keep the existing disk format. Leave room on the physical
+disk for image metadata and other files. The reported capacity is the
+mounted filesystem's capacity. Monitor the space on the backing disk too.
+See [mounting a macOS worker volume](../deploy/worker/macos-volume.md)
+for the login and reconnection helper.
+
+Ordinary jobs always use a private temporary directory. To give native jobs
+the same placement, create a regular `job-temp` file in the mounted
+`worker-data` directory as the worker owner. Its exact contents are
+`per-job` followed by one line feed. Use mode `0600` on Unix and a single
+link. When enabled, the worker sets `TMPDIR`, `TEMP` and `TMP` to the job's
+own `tmp` directory and keeps the native profile. A malformed setting
+prevents native launch. An absent setting preserves the normal native
+environment. Applications that explicitly select other paths, including
+their own caches, and independent SSH scripts control those paths themselves.
+
 ## Submit work
 
 Read `devcoordinator2 call execution.list`. Its top-level `contract` describes

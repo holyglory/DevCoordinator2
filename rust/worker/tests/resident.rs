@@ -27,10 +27,36 @@ fn job_binary() {
         .open(root.join("starts"))
         .unwrap();
     writeln!(counter, "started").unwrap();
-    assert_eq!(
-        std::env::var_os("WORKER_NATIVE_FIXTURE").is_some(),
-        mode == "native"
-    );
+    let native = matches!(mode.as_str(), "native" | "native-temp");
+    assert_eq!(std::env::var_os("WORKER_NATIVE_FIXTURE").is_some(), native);
+    let work = std::env::current_dir().unwrap();
+    let job_dir = work.parent().unwrap();
+    let home = if native {
+        root.clone()
+    } else {
+        job_dir.join("home")
+    };
+    let temp = if mode == "native" {
+        root.clone()
+    } else {
+        job_dir.join("tmp")
+    };
+    for (name, expected) in [
+        ("HOME", &home),
+        ("TMPDIR", &temp),
+        ("TEMP", &temp),
+        ("TMP", &temp),
+    ] {
+        let actual = PathBuf::from(std::env::var_os(name).unwrap());
+        assert_eq!(
+            actual.canonicalize().unwrap(),
+            expected.canonicalize().unwrap(),
+            "{name}"
+        );
+    }
+    if mode == "native-temp" {
+        fs::write(std::env::temp_dir().join("scratch"), b"job data").unwrap();
+    }
     if mode == "slow" {
         let start = Instant::now();
         while !root.join("ready").exists() {
@@ -160,6 +186,10 @@ fn start(root: &Path) -> (Service, Session) {
             .args(["serve", "--root"])
             .arg(root)
             .env("WORKER_NATIVE_FIXTURE", "private-test-value")
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("TEMP", root)
+            .env("TMP", root)
             .spawn()
             .unwrap(),
     );
@@ -655,6 +685,84 @@ fn unsafe_sources_cannot_launch_or_write_outside_the_snapshot() {
         id: job.id,
         sha256: status.result_sha256,
     });
+}
+
+#[test]
+fn malformed_native_temp_settings_never_fall_back_to_host_storage() {
+    let (temp, mut job, bytes) = fixture("native-temp");
+    job.native = true;
+    let root = temp.path();
+    let (_server, mut session) = start(root);
+    let marker = root.join("worker-data/job-temp");
+    let mut rejected = |id: &str| {
+        job.id = id.into();
+        session.submit(&job, &bytes);
+        let status = session.await_phase(&job, "failed");
+        assert_eq!(status.exit_code, None, "{id}");
+        assert!(!root.join("starts").exists(), "{id}");
+    };
+    fs::write(&marker, b"per-job\nextra").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    rejected("trailing-data");
+    fs::write(&marker, b"per-job\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        rejected("wrong-mode");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let target = root.join("unrelated");
+    fs::hard_link(&marker, &target).unwrap();
+    rejected("hard-link");
+    fs::remove_file(&marker).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        rejected("symlink");
+        fs::remove_file(&marker).unwrap();
+    }
+    fs::create_dir(&marker).unwrap();
+    rejected("directory");
+    assert_eq!(fs::read(target).unwrap(), b"per-job\n");
+}
+
+#[test]
+fn native_temp_follows_worker_storage_until_verified_cleanup() {
+    let (temp, mut job, bytes) = fixture("native-temp");
+    job.native = true;
+    let root = temp.path();
+    let (_server, mut session) = start(root);
+    let data = root.join("worker-data");
+    let marker = data.join("job-temp");
+    fs::write(&marker, b"per-job\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    session.submit(&job, &bytes);
+    let status = session.await_phase(&job, "complete");
+    let report = verify(root, &status, &session.read(&job, 0));
+    assert_eq!(report["exit_code"], 0);
+    let dir = fs::read_dir(data.join("jobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(dir.join("tmp/scratch")).unwrap(), b"job data");
+    assert!(!root.join("scratch").exists());
+    session.call(Request::Ack {
+        id: job.id,
+        sha256: status.result_sha256,
+    });
+    assert!(!dir.exists());
+    assert!(marker.is_file());
 }
 
 #[test]
