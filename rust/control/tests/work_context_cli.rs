@@ -5,6 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[path = "work_context_cli/telegram.rs"]
 mod telegram;
+#[path = "work_context_cli/telegram_process.rs"]
+mod telegram_process;
 
 #[tokio::test]
 async fn work_context_real_cli_environment_is_bounded_nonfatal_and_session_aware() {
