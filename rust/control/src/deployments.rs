@@ -9302,6 +9302,18 @@ depends_on=["db"]
             owner.components[0].lease_id
         );
 
+        // A web listener may stay up when its database has gone away.
+        // A healthy TCP port alone must not strand that dependency.
+        docker.set_state(&db, RuntimeState::Stopped);
+        docker.actions.lock().unwrap().clear();
+        service.reconcile_routes().unwrap();
+        assert_eq!(
+            *docker.actions.lock().unwrap(),
+            [format!("start:{db}")],
+            "a live web listener masked a stopped PostgreSQL owner"
+        );
+        assert_eq!(status().route_port, review.route_port);
+
         deployments
             .control("stop", None, None, Some(&owner_id), None, &caller)
             .unwrap();
