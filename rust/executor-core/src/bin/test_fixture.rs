@@ -88,14 +88,41 @@ fn serve_http(version: &str) -> Result<i32, String> {
             .map_err(|error| error.to_string())?;
         // TCP readiness probes close without an HTTP request. A disconnected
         // client must not terminate the server used to test live ownership.
-        if !matches!(stream.read(&mut request), Ok(count) if count > 0) {
+        let Ok(count) = stream.read(&mut request) else {
+            continue;
+        };
+        if count == 0 {
             continue;
         }
+        // Only the test-specific route queries the disposable database.
+        // Keep health probes and all other fixtures independent of psql.
+        let saved_row = if request[..count].starts_with(b"GET /saved-row ")
+            && env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1")
+            && let Ok(url) = env::var("DATABASE_URL")
+        {
+            Command::new("/usr/bin/psql")
+                .env("PGDATABASE", url)
+                .env("PGCONNECT_TIMEOUT", "2")
+                .args(["-X", "-tA", "-c", "select x from keep"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                })
+        } else {
+            None
+        };
         let body = serde_json::to_vec(&json!({
             "version": version,
             "generation": env::var("DC2_GENERATION").ok(),
             "has_db": env::var_os("DATABASE_URL").is_some(),
             "dependencies_ready_at_start": dependencies_ready_at_start,
+            "saved_row": saved_row,
+            "server_pid": std::process::id(),
             "review_enabled": env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1"),
             "cache_port": env::var("DC2_PORT_CACHE").ok(),
             "port": env::var("PORT").ok(),

@@ -1566,12 +1566,19 @@ fn routes(world: &World) -> Result<Value, String> {
 }
 
 fn http_get_json(port: u16) -> Result<Value, String> {
+    http_fixture_request(port, "/")
+}
+
+fn http_fixture_request(port: u16, path: &str) -> Result<Value, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|error| error.to_string())?;
     stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .map_err(|error| error.to_string())?;
     let mut response = Vec::new();
     stream
@@ -4842,6 +4849,43 @@ fn exercise_cold_site_restart(
             &[database_url, "-tA", "-c", "select x from keep"]
         )? == "7",
         "cold restart lost the saved database row"
+    );
+    let serving = http_fixture_request(api_port, "/saved-row")?;
+    ensure!(
+        serving["saved_row"] == 7 && serving["server_pid"].is_number(),
+        "cold restart did not serve the original database row through the web application"
+    );
+    ensure!(
+        docker_ids("instance", &world.unit_prefix)?
+            .iter()
+            .any(|c| c == database)
+            && component(site, "db")?["binding"]["identity"] == database,
+        "lost ownership of the disposable database before its outage check"
+    );
+    run_status("docker", &["stop", database])?;
+    ensure!(
+        http_fixture_request(api_port, "/saved-row")?["saved_row"].is_null(),
+        "fixture did not expose a database outage behind a live web listener"
+    );
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        if docker_inspect_json(database, "{{json .State.Running}}")? == true
+            && http_fixture_request(api_port, "/saved-row")?["saved_row"] == 7
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < until,
+            "live site did not regain its saved database row"
+        );
+        thread::sleep(Duration::from_secs(1));
+    }
+    let resumed = http_fixture_request(api_port, "/saved-row")?;
+    ensure!(
+        resumed["server_pid"] == serving["server_pid"]
+            && resumed["saved_row"] == 7
+            && routes(world)?["routes"] == json!([route]),
+        "database recovery replaced the running application, data or route"
     );
     Ok(())
 }

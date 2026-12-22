@@ -133,9 +133,7 @@ impl Deployments {
             .map_err(database_error)?;
         let Some(route) = route else { return Ok(true) };
         let startup = self.startup_site(id, &route)?;
-        if !startup && published {
-            return Ok(true);
-        }
+        let check_database = !startup && published;
         let original = match withdrawal.as_ref() {
             Some(receipt)
                 if matches!(
@@ -176,7 +174,12 @@ impl Deployments {
                 endpoint.kind,
                 ComponentKind::Process | ComponentKind::Docker | ComponentKind::Compose
             )
-            || (!startup && endpoint.kind != ComponentKind::Process)
+            || (!startup && !published && endpoint.kind != ComponentKind::Process)
+            || (check_database
+                && !spec
+                    .components
+                    .iter()
+                    .any(|c| c.kind == ComponentKind::Postgres))
             || DeploymentStore::effective_domain(Some(&row), &spec, &row.source).as_deref()
                 != Some(&route.domain)
             || row.domain.as_deref() != Some(&route.domain)
@@ -248,6 +251,23 @@ impl Deployments {
             generation: &generation,
             ports: &ports,
         };
+        if check_database {
+            // A live listener can mask an exited database. Inspect only
+            // managed PostgreSQL here. Never turn this periodic check into
+            // an implicit restart of ordinary Docker or Compose services.
+            for component in &target.specification.components {
+                let saved = &components[&component.name];
+                if component.kind == ComponentKind::Postgres
+                    && component.depends_on.is_empty()
+                    && saved.desired_state == "running"
+                    && let Err(error) = site.resume(component, saved)
+                {
+                    tracing::warn!(code=%error.code, deployment_id=%id, component=%component.name,
+                        "saved database could not resume");
+                }
+            }
+            return Ok(true);
+        }
         let mut ready = BTreeSet::new();
         let mut retry = false;
         // The configuration compiler requires depends_on to reference an
