@@ -164,7 +164,7 @@ window.DevCoordinatorProjectShell = (() => {
         const group = expanded.get(id);
         const name = repositoryDisplayName(row);
         const current = selected && !route.tree && id === route.repositoryId;
-        const mark = active => active ? treeIcon('circle-check') : '';
+        const mark = active => active ? treeIcon('check') : '';
         const trees = group?.items || [];
         const menuRows = trees.map(tree => {
           const key = tree.worktree_id;
@@ -193,7 +193,7 @@ window.DevCoordinatorProjectShell = (() => {
         header.firstElementChild.className = 'pe-icon pe-icon-chevron-' + (group ? 'down' : 'right');
         container.querySelector('[data-worktree-results]').innerHTML = group
           ? `<button type="button" class="worktree-row" data-pick-all data-tree-focus="all-${esc(id)}" aria-current="${current}">
-            ${mark(current)}${treeIcon('file-text')}<span>${i18n.markup('shell.allTrees')}</span></button>
+            ${mark(current)}${treeIcon('file')}<span>${i18n.markup('shell.allTrees')}</span></button>
             ${menuRows}${action}` : '';
       }
       if (focus && !focused.isConnected) choices.querySelector('[data-tree-focus="' + CSS.escape(focus) + '"]')?.focus({preventScroll:true});
