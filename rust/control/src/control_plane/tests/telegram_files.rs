@@ -74,7 +74,7 @@ impl Fixture {
         bytes: &[u8],
     ) -> Value {
         let request = json!({"chat_id":77,"request_key":key,"kind":kind,"filename":name,
-            "bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))});
+            "bytes":bytes.len(),"sha256":Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>()});
         let receipt = self.call(plane, UPLOAD, request);
         assert_eq!(receipt["state"], "uploading");
         for (i, piece) in bytes.chunks(32768).enumerate() {
