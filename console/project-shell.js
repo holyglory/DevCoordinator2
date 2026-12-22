@@ -148,13 +148,18 @@ window.DevCoordinatorProjectShell = (() => {
       return '<span class="pe-icon pe-icon-' + name + '" aria-hidden="true"></span>';
     }
 
-    function drawTrees() {
+    function drawTrees(changedId) {
       const focused = document.activeElement;
       const focus = choices.contains(focused) && focused.dataset.treeFocus;
       const query = searchTree.value.trim().toLocaleLowerCase();
       const rows = sourceRows().filter(row => nav.visible(route.view, identity(), row.permissions));
-      choices.innerHTML = rows.map(row => {
+      // An in-flight lookup may finish between pointerdown and click on a
+      // sibling. Keep the repository buttons and unrelated results mounted.
+      const groups = new Map([...choices.children].map(node => [node.dataset.worktreeGroup, node]));
+      for (const row of rows) {
         const id = row.repository_id;
+        let container = groups.get(id);
+        if (container && changedId && changedId !== id) continue;
         const selected = id === route.sourceRepositoryId;
         const group = expanded.get(id);
         const name = repositoryDisplayName(row);
@@ -175,16 +180,23 @@ window.DevCoordinatorProjectShell = (() => {
           : group?.loading ? '<span role="status" tabindex="-1" ' + actionFocus + '>' + i18n.markup('shell.loading_ba3bbb') + '</span>'
           : group?.cursor ? '<button type="button" data-worktree-more ' + actionFocus + '>' + i18n.markup('projects.moreCopies') + '</button>'
           : group && !trees.length ? '<span role="status" data-no-worktrees>' + i18n.markup(query ? 'shell.noMatchingTrees' : 'projects.noCopies') + '</span>' : '';
-        return `<div data-worktree-group="${esc(id)}">
-          <button type="button" class="worktree-repository" data-worktree-repository="${esc(id)}" data-tree-focus="repo-${esc(id)}" aria-expanded="${!!group}">
-            ${treeIcon(group ? 'chevron-down':'chevron-right')}${treeIcon('database')}<strong>${esc(name)}</strong>
-          </button>
-          ${group ? `<button type="button" class="worktree-row" data-pick-all data-tree-focus="all-${esc(id)}" aria-current="${current}">
+        if (!container) {
+          container = document.createElement('div');
+          container.dataset.worktreeGroup = id;
+          container.innerHTML = `<button type="button" class="worktree-repository" data-worktree-repository="${esc(id)}" data-tree-focus="repo-${esc(id)}">
+            ${treeIcon('chevron-right')}${treeIcon('database')}<strong>${esc(name)}</strong>
+          </button><div data-worktree-results></div>`;
+          choices.append(container);
+        }
+        const header = container.querySelector('[data-worktree-repository]');
+        header.setAttribute('aria-expanded', String(!!group));
+        header.firstElementChild.className = 'pe-icon pe-icon-chevron-' + (group ? 'down' : 'right');
+        container.querySelector('[data-worktree-results]').innerHTML = group
+          ? `<button type="button" class="worktree-row" data-pick-all data-tree-focus="all-${esc(id)}" aria-current="${current}">
             ${mark(current)}${treeIcon('file-text')}<span>${i18n.markup('shell.allTrees')}</span></button>
-            ${menuRows}${action}` : ''}
-        </div>`;
-      }).join('');
-      if (focus) choices.querySelector('[data-tree-focus="' + CSS.escape(focus) + '"]')?.focus({preventScroll:true});
+            ${menuRows}${action}` : '';
+      }
+      if (focus && !focused.isConnected) choices.querySelector('[data-tree-focus="' + CSS.escape(focus) + '"]')?.focus({preventScroll:true});
     }
 
     async function readTrees(id, more = false) {
@@ -195,7 +207,7 @@ window.DevCoordinatorProjectShell = (() => {
       expanded.set(id, group);
       group.loading = true;
       group.error = false;
-      drawTrees();
+      drawTrees(id);
       const signal = routeSignal;
       const active = () => !signal.aborted && expanded.get(id) === group && query === searchTree.value.trim();
       try {
@@ -218,7 +230,7 @@ window.DevCoordinatorProjectShell = (() => {
         if (active()) {
           const pending = document.activeElement?.dataset.treeFocus === 'page-' + id;
           group.loading = false;
-          drawTrees();
+          drawTrees(id);
           if (pending && !group.error) {
             const first = group.items.find(row => !previous.has(row.worktree_id));
             const key = first ? 'tree-' + first.worktree_id : (group.cursor ? 'page-' : 'repo-') + id;
@@ -250,6 +262,7 @@ window.DevCoordinatorProjectShell = (() => {
       expanded.clear();
       trigger.setAttribute('aria-expanded', String(event.newState === 'open'));
       if (event.newState === 'closed') return;
+      choices.replaceChildren();
       searchTree.value = '';
       void readTrees(route.sourceRepositoryId);
     });
@@ -288,7 +301,7 @@ window.DevCoordinatorProjectShell = (() => {
       const id = button.closest('[data-worktree-group]').dataset.worktreeGroup;
       const group = expanded.get(id);
       if (button.hasAttribute('data-worktree-repository')) {
-        if (expanded.delete(id)) drawTrees();
+        if (expanded.delete(id)) drawTrees(id);
         else void readTrees(id);
         return;
       }

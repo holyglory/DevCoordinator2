@@ -163,6 +163,36 @@ async function verifyWorktreePicker({page, daemon, scenario, baseUrl, verify, ou
   await page.locator('main [role="alert"], main .error, main .notice').first().waitFor();
   verify('foreign worktree cannot borrow the parent scope', !await page.locator('[data-test-worktree]').count()
     && daemon.calls.filter(c=>c.operation==='test.list').length===prior);
+
+  await isolateScenario(page, daemon, {...scenario, pickerReview:true});
+  await page.goto(start);
+  await page.locator('[data-test-worktree="w1"]').waitFor();
+  const contextRoute = '**/api/v3/project.context';
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const deferList = async route => {
+    if (route.request().postDataJSON().worktree_scope?.repository_id === repo) await gate;
+    await route.continue();
+  };
+  await page.route(contextRoute, deferList);
+  try {
+    await trigger.click();
+    const sibling = page.locator('[data-worktree-repository="r-atlas-web"]');
+    await sibling.focus();
+    const button = await sibling.elementHandle();
+    release();
+    await row('w1').waitFor();
+    verify('finishing a worktree lookup keeps the other repository button in place',
+      await button.evaluate(el=>el.isConnected && document.activeElement===el));
+    await sibling.press('Enter');
+    await row('w4').waitFor();
+    verify('expanding a sibling preserves both lists and keyboard focus',
+      await row('w1').isVisible() && await sibling.evaluate(el=>el===document.activeElement));
+    await search.press('Escape');
+  } finally {
+    release();
+    await page.unroute(contextRoute, deferList);
+  }
 }
 
 export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
