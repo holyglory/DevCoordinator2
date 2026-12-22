@@ -262,10 +262,16 @@ impl Deployments {
             {
                 continue;
             }
-            if site.resume(component, saved)? {
-                ready.insert(component.name.clone());
-            } else {
-                retry = true;
+            match site.resume(component, saved) {
+                Ok(true) => {
+                    ready.insert(component.name.clone());
+                }
+                Ok(false) => retry = true,
+                Err(error) => {
+                    tracing::warn!(code=%error.code, deployment_id=%id, component=%component.name,
+                        "saved component could not resume");
+                    retry = true;
+                }
             }
         }
         if !ready.contains(&route.component) {
@@ -369,7 +375,7 @@ impl Deployments {
         }
         self.ensure_project_runtime(&target)?;
         // A rollback records a new number at the retained generation path.
-        if generation.path != source
+        if (target.source != "worktree" || generation.path != source)
             && self
                 .files
                 .owned_generation(&target.deployment_id, &generation.path)
@@ -448,6 +454,9 @@ impl SavedSite<'_> {
             if port.is_some_and(|port| !service.port_availability.bindable(port)) {
                 return Ok(false);
             }
+            // A missing saved input is a hold, never an instruction to issue
+            // credentials, create a replacement environment or start a unit.
+            service.saved_environment_path(self.target, spec, self.generation.number)?;
             service.store.set_component_runtime(
                 &self.target.deployment_id,
                 &spec.name,

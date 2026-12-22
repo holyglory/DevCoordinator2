@@ -9157,6 +9157,18 @@ components=["db"]
 [deployment.consumer.component.db]
 type="postgres"
 shared_from="{owner_id}/db"
+[deployment.review]
+source="worktree"
+domain="review"
+components=["db","api"]
+[deployment.review.component.db]
+type="postgres"
+shared_from="{owner_id}/db"
+[deployment.review.component.api]
+type="docker"
+image="example/site:1"
+port=8080
+depends_on=["db"]
 "#
             ),
         )
@@ -9188,7 +9200,7 @@ shared_from="{owner_id}/db"
             config.clone(),
             database.clone(),
             Registry::new(database.clone()),
-            docker,
+            docker.clone(),
             Arc::new(FakeSystemd),
             Arc::new(ReadyNetwork),
             Arc::new(FixtureGit),
@@ -9237,6 +9249,76 @@ shared_from="{owner_id}/db"
         assert_eq!(consumer.components[0].port, None);
         assert!(!consumer.components[0].owned);
         assert_eq!(consumer.components[0].health, "healthy");
+
+        let review = deployments
+            .apply(
+                Some(worktree.to_str().unwrap()),
+                Some("review"),
+                None,
+                &caller,
+            )
+            .unwrap();
+        let container = |site: &DeploymentStatus, name: &str| {
+            let component = site.components.iter().find(|c| c.name == name).unwrap();
+            ExactContainerId::parse(component.binding.identity.clone().unwrap()).unwrap()
+        };
+        let db = container(&owner, "db");
+        let api = container(&review, "api");
+        let id = review.deployment_id.as_str();
+        let reboot = || {
+            let mut service = deployments.clone();
+            service.startup_routes =
+                Arc::new(Mutex::new(site_recovery::StartupRoutes::new(&database)));
+            service
+        };
+        let status = || deployments.status(None, None, Some(id), &caller).unwrap();
+        docker.set_state(&db, RuntimeState::Stopped);
+        docker.set_state(&api, RuntimeState::Stopped);
+        docker.actions.lock().unwrap().clear();
+        let service = reboot();
+        {
+            let _guard = deployments.acquire_busy(&owner_id).unwrap();
+            service.reconcile_routes().unwrap();
+            assert!(docker.actions.lock().unwrap().is_empty());
+            assert!(status().route_port.is_none());
+        }
+        service.reconcile_routes().unwrap();
+        assert_eq!(
+            *docker.actions.lock().unwrap(),
+            [format!("start:{db}"), format!("start:{api}")]
+        );
+        assert!(status().readiness.unwrap().ready);
+        assert!(
+            !crate::ports::assigned(&database, id, 0)
+                .unwrap()
+                .contains_key("db")
+        );
+        assert_eq!(
+            deployments
+                .status(None, None, Some(&owner_id), &caller)
+                .unwrap()
+                .components[0]
+                .lease_id,
+            owner.components[0].lease_id
+        );
+
+        deployments
+            .control("stop", None, None, Some(&owner_id), None, &caller)
+            .unwrap();
+        docker.set_state(&api, RuntimeState::Stopped);
+        docker.actions.lock().unwrap().clear();
+        let service = reboot();
+        service.reconcile_routes().unwrap();
+        assert!(docker.actions.lock().unwrap().is_empty());
+        assert!(status().route_port.is_none());
+        deployments
+            .control("start", None, None, Some(&owner_id), None, &caller)
+            .unwrap();
+        service.reconcile_routes().unwrap();
+        assert_eq!(status().route_port, review.route_port);
+        deployments
+            .remove(None, None, Some(id), false, &caller)
+            .unwrap();
 
         let declaration = worktree.join(".devcoordinator.toml");
         let original = std::fs::read(&declaration).unwrap();

@@ -2255,6 +2255,19 @@ fn restoring_only_a_route_keeps_the_original_process_log_identity() {
         .database
         .transaction(|connection| withdraw_process_route(connection, id))
         .unwrap();
+    let withdrawal = || {
+        fixture
+            .world
+            .database
+            .read(|database| {
+                ManagedRoute::read(database, id)?
+                    .unwrap()
+                    .withdrawal(database, id)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let original = withdrawal();
     crate::ports::release(&fixture.world.database, id, Some(0), Some("api")).unwrap();
     let port = crate::ports::lease_with_availability(
         &fixture.world.database,
@@ -2267,6 +2280,15 @@ fn restoring_only_a_route_keeps_the_original_process_log_identity() {
     )
     .unwrap();
     assert_eq!(Some(port), first.route_port);
+    // A changed lease between a successful probe and the final transaction
+    // must also leave the original refusal intact.
+    let stale = fixture
+        .deployments
+        .store
+        .restore_withdrawn_route(id, &original.route)
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::RouteLeaseConflict);
+    assert_eq!(withdrawal(), original);
     fixture.reopen().reconcile_routes().unwrap();
     let replaced = fixture.status(id);
     assert_ne!(
@@ -2277,8 +2299,7 @@ fn restoring_only_a_route_keeps_the_original_process_log_identity() {
 }
 
 #[test]
-fn cold_restart_rechecks_an_implicit_docker_site_after_delayed_network_and_refuses_a_foreign_binding()
- {
+fn cold_restart_rechecks_docker_after_delayed_network_and_refuses_a_foreign_binding() {
     let mut fixture = RouteWorld::new("worktree");
     let docker = Arc::new(MutationDocker::new());
     fixture.deployments.docker = docker.clone();
@@ -2358,7 +2379,10 @@ fn restart_preserves_a_stopped_component_an_expired_preview_and_a_failed_update(
     let fixture = RouteWorld::new("worktree");
     let declaration = fixture.world.worktree.join(".devcoordinator.toml");
     let original = std::fs::read_to_string(&declaration).unwrap();
-    let site = original.replace("components=[\"api\"]","components=[\"worker\",\"api\"]\n[deployment.web.component.worker]\ntype='process'\ncommand=['work']\n");
+    let site = original.replace(
+        "components=[\"api\"]",
+        "components=[\"worker\",\"api\"]\n[deployment.web.component.worker]\ntype='process'\ncommand=['work']\n",
+    );
     std::fs::write(&declaration, site).unwrap();
     let first = fixture.apply().unwrap();
     let id = first.deployment_id.as_str();
@@ -2371,6 +2395,39 @@ fn restart_preserves_a_stopped_component_an_expired_preview_and_a_failed_update(
         .identity
         .clone()
         .unwrap();
+    let worker = first
+        .components
+        .iter()
+        .find(|c| c.name == "worker")
+        .unwrap()
+        .binding
+        .identity
+        .clone()
+        .unwrap();
+    let input = fixture
+        .deployments
+        .files
+        .environment_path(id, "worker", first.current_generation.unwrap())
+        .unwrap();
+    let offline = input.with_extension("offline");
+    std::fs::rename(&input, &offline).unwrap();
+    fixture.systemd.states.lock().unwrap().remove(&worker);
+    fixture.systemd.states.lock().unwrap().remove(&api);
+    fixture.systemd.actions.lock().unwrap().clear();
+    let reboot = fixture.reopen();
+    reboot.reconcile_routes().unwrap();
+    assert!(!input.exists());
+    assert_eq!(fixture.status(id).route_port, first.route_port);
+    assert_eq!(
+        *fixture.systemd.actions.lock().unwrap(),
+        [format!("start:{api}")]
+    );
+    std::fs::rename(offline, input).unwrap();
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(
+        *fixture.systemd.actions.lock().unwrap(),
+        [format!("start:{api}"), format!("start:{worker}")]
+    );
     fixture
         .deployments
         .control(
@@ -2567,6 +2624,43 @@ fn unrecorded_checkout_path_is_preserved_and_generation_mismatch_is_not_ready() 
     let recovered = fixture.apply().unwrap();
     assert_eq!(recovered.current_generation, Some(3));
     assert!(orphan.join("retained-evidence").is_file());
+    // A checkout assignment cannot fall back to the mutable worktree after
+    // losing its unit. Only the retained, owned generation may run.
+    let id = first.deployment_id.as_str();
+    let saved = fixture
+        .deployments
+        .store
+        .generation(id, 3)
+        .unwrap()
+        .unwrap();
+    let set_path = |path: &Path| {
+        fixture
+            .world
+            .database
+            .transaction(|db| {
+                db.execute(
+                    "UPDATE generations SET path=$1 WHERE deployment_id=$2 AND number=3",
+                    [path.to_str().unwrap(), id],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    set_path(&fixture.world.worktree);
+    fixture
+        .systemd
+        .states
+        .lock()
+        .unwrap()
+        .remove(recovered.components[0].binding.identity.as_ref().unwrap());
+    fixture.systemd.actions.lock().unwrap().clear();
+    let reboot = fixture.reopen();
+    reboot.reconcile_routes().unwrap();
+    assert!(fixture.systemd.actions.lock().unwrap().is_empty());
+    assert!(fixture.status(id).route_port.is_none());
+    set_path(&saved.path);
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(fixture.status(id).route_port, first.route_port);
     fixture
         .deployments
         .store
