@@ -27,7 +27,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    fn new(runtime: &tokio::runtime::Runtime) -> Self {
         let root = tempdir().unwrap();
         let database = Database::open(root.path().join("authority.sqlite3")).unwrap();
         database.call(|db|{
@@ -35,7 +35,9 @@ impl Fixture {
              INSERT INTO telegram_chats(chat_id,email,label,linked_at) VALUES (77,'owner@example.test','Owner','2026-01-01T00:00:00Z')")?;
             Ok(())
         }).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
         let mut cfg = config(root.path());
         let path = root.path().join("test-sender");
         std::fs::write(&path, "fixture").unwrap();
@@ -130,9 +132,13 @@ fn accepted(id: i64) -> Value {
     json!({"ok":true,"result":{"message_id":id,"chat":{"type":"private","id":77}}})
 }
 
-#[tokio::test]
-async fn three_private_renders_retain_individual_receipts_after_restart() {
-    let f = Fixture::new().await;
+#[test]
+fn three_private_renders_retain_individual_receipts_after_restart() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = Fixture::new(&runtime);
     let images = IMAGES.map(|b| STANDARD.decode(b).unwrap());
     {
         let plane = f.start();
@@ -157,11 +163,14 @@ async fn three_private_renders_retain_individual_receipts_after_restart() {
                 .await;
             }
         };
-        let (sent, _) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
-            tokio::join!(plane.telegram().deliver_once(), receive)
-        })
-        .await
-        .unwrap();
+        let (sent, _) = runtime
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(12), async {
+                    tokio::join!(plane.telegram().deliver_once(), receive)
+                })
+                .await
+            })
+            .unwrap();
         assert_eq!(sent.unwrap(), 3);
     }
     let plane = f.start();
@@ -177,7 +186,10 @@ async fn three_private_renders_retain_individual_receipts_after_restart() {
         );
         assert!(!receipt.to_string().contains(".png"));
     }
-    assert_eq!(plane.telegram().deliver_once().await.unwrap(), 0);
+    assert_eq!(
+        runtime.block_on(plane.telegram().deliver_once()).unwrap(),
+        0
+    );
     let routed:i64=f.database.read(|db|db.query_row("SELECT count(*) FROM telegram_visible_history h JOIN telegram_codex_routes r USING(history_id)
         WHERE h.chat_id=77 AND h.status='sent' AND h.message_id BETWEEN 41 AND 43 AND h.media='[\"photo\"]'::jsonb AND r.thread_id=$1",[THREAD],|r|r.get(0)).map_err(Into::into)).unwrap();
     assert_eq!(routed, 3);
