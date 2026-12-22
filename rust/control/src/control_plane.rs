@@ -2672,6 +2672,7 @@ mod tests {
     use time::macros::datetime;
 
     mod messages;
+    mod telegram_files;
 
     fn config(root: &Path) -> Config {
         Config {
