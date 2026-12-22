@@ -415,6 +415,7 @@ impl CheckoutFixture {
             .unwrap()
     }
     fn execute(&self, start: removal::Start) -> removal::RemovalJob {
+        let project_id = start.project_id.clone();
         let job = self
             .service
             .checkout_remove_start(start, &caller())
@@ -425,7 +426,7 @@ impl CheckoutFixture {
         self.service
             .checkout_remove_job(
                 removal::JobReference {
-                    project_id: "product".into(),
+                    project_id,
                     job_id: job.job.job_id,
                 },
                 &caller(),
@@ -4558,6 +4559,7 @@ fn check_cleanup_projection(reconciled: bool) {
                 "product",
                 "project-alpha",
                 &row,
+                true,
                 "t",
                 "refresh",
             )
@@ -4904,6 +4906,11 @@ fn exact_cleanup_removes_exclusive_outputs_freezes_ownership_and_clears_only_rem
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate_them() {
+    check_retirement_after_refresh(false);
+    check_retirement_after_refresh(true);
+}
+
+fn check_retirement_after_refresh(recreate_git_entry: bool) {
     let fixture = CheckoutFixture::new();
     own_fixture_tree(fixture.fixture._temporary.path());
     let registered = fixture
@@ -5037,7 +5044,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         .plan
         .expect("unchanged refresh must permit a complete real native review");
     assert!(plan.ready, "{plan:?}");
-    fixture
+    let edited = fixture
         .service
         .configure(
             configuration(
@@ -5048,7 +5055,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
             &caller(),
         )
         .unwrap();
-    let mut stale = request;
+    let mut stale = request.clone();
     stale.idempotency_key = "review-after-real-metadata-edit".into();
     let rejected = fixture
         .service
@@ -5059,7 +5066,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         .service
         .checkout_remove_start(
             removal::Start {
-                project_id: project,
+                project_id: project.clone(),
                 plan_id: plan.plan_id,
                 fingerprint: plan.fingerprint,
                 idempotency_key: "start-after-real-metadata-edit".into(),
@@ -5071,6 +5078,88 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
     assert_eq!(rejected_start.code, ErrorCode::StorageConflict);
     assert_eq!(rejected_start.message, "project_changed");
     assert!(fixture.checkout.join("source.txt").is_file());
+
+    // A real removal leaves one receipt. Re-reading Git and storage must not
+    // turn the missing, retired copy back into an unknown allocation.
+    let reviewed = fixture.review(
+        removal::Plan {
+            idempotency_key: "review-after-edit".into(),
+            expected_project_revision: u64::from(edited.revision),
+            ..request
+        },
+        &caller(),
+    );
+    let plan = reviewed.plan.unwrap();
+    assert!(plan.ready && !plan.requires_approval, "{plan:?}");
+    let result = fixture.execute(removal::Start {
+        project_id: project.clone(),
+        ..fixture.start(&plan, None)
+    });
+    assert!(result.targets[0].fully_removed, "{:?}", result.job);
+    let status = || {
+        fixture
+            .service
+            .status(
+                api::Reference {
+                    project_id: project.clone(),
+                },
+                &caller(),
+            )
+            .unwrap()
+    };
+    assert_eq!(status().storage.unmeasured_count, 0);
+    for pass in ["after-removal", "still-removed"] {
+        refresh(pass);
+        let view = status();
+        let retired = view
+            .checkouts
+            .iter()
+            .find(|row| row.worktree_id == target.worktree_id)
+            .unwrap();
+        assert_eq!(retired.lifecycle, "retired");
+        assert_eq!(retired.exists, Some(false));
+        assert_eq!(retired.source_bytes, Some(0));
+        assert_eq!(view.storage.unmeasured_count, 0, "{pass}");
+        assert_eq!(
+            view.storage.allocated_bytes,
+            Some(
+                crate::storage::fs::measure(&fixture.fixture.repository)
+                    .unwrap()
+                    .bytes
+            )
+        );
+        assert_eq!(view.project.local_bytes, view.storage.allocated_bytes);
+    }
+
+    // Seeing content at the same pathname invalidates the old removal.
+    // Its later disappearance must not silently restore that credit.
+    if recreate_git_entry {
+        let path = fixture.checkout.to_str().unwrap();
+        git(
+            &fixture.fixture.repository,
+            &["worktree", "add", "-q", "--detach", path],
+        );
+        let elsewhere = fixture.checkout.with_file_name("temporarily-away");
+        fs::rename(&fixture.checkout, &elsewhere).unwrap();
+        // The physical path is absent but Git lists its registration again.
+        refresh("replacement-git-entry");
+        assert!(status().storage.allocated_bytes.is_none());
+        fs::rename(&elsewhere, &fixture.checkout).unwrap();
+        git(&fixture.fixture.repository, &["worktree", "remove", path]);
+    } else {
+        fs::write(&fixture.checkout, b"unrelated replacement").unwrap();
+        refresh("replacement-file");
+        assert!(status().storage.allocated_bytes.is_none());
+        assert_eq!(
+            fs::read(&fixture.checkout).unwrap(),
+            b"unrelated replacement"
+        );
+        fs::remove_file(&fixture.checkout).unwrap();
+    }
+    refresh("replacement-disappeared");
+    let after = status();
+    assert!(after.storage.source_bytes.is_none());
+    assert_eq!(after.storage.unmeasured_count, 1);
 }
 
 #[test]

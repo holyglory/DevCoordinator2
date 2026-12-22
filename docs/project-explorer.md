@@ -326,6 +326,12 @@ removal time stays intact. Removing a linked checkout leaves its repository's
 shared Git storage in place. A missing source without a receipt has an
 unknown size.
 
+Project totals keep counting a verified retirement as zero source bytes
+while refreshes confirm that the path and its Git registration stay absent.
+If Git lists the copy again or a directory, file or link appears at the same
+path, the original receipt stays in history. A later disappearance alone
+cannot establish that the replacement was removed safely.
+
 ### Build outputs in a checkout removal
 
 Read `project.checkout.artifact.list` to see the explicit ownership links.

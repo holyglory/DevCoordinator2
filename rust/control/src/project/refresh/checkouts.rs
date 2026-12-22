@@ -15,7 +15,9 @@ const SAVE: &str = r#"
         branch_id=excluded.branch_id, branch_name=excluded.branch_name, head=excluded.head,
         dirty=excluded.dirty, exists_on_disk=excluded.exists_on_disk,
         lifecycle=excluded.lifecycle, revision=excluded.revision, record_json=excluded.record_json,
-        observed_at=excluded.observed_at, updated_at=excluded.updated_at, updated_by=excluded.updated_by,
+        observed_at=excluded.observed_at,
+        updated_at=CASE WHEN $20 AND c.updated_by LIKE 'storage:%' THEN c.updated_at ELSE excluded.updated_at END,
+        updated_by=CASE WHEN $20 AND c.updated_by LIKE 'storage:%' THEN c.updated_by ELSE excluded.updated_by END,
         registration_state=excluded.registration_state
     WHERE $19 AND c.physical_repository_id=excluded.physical_repository_id
         AND c.repository_id=excluded.repository_id AND c.absolute_path=excluded.absolute_path"#;
@@ -74,6 +76,7 @@ impl<'a> Checkouts<'a> {
         &mut self,
         mut row: api::Checkout,
         previous: Option<api::Checkout>,
+        absent: bool,
     ) -> Result<(), DatabaseError> {
         // Only update rows locked before this observation. A concurrent new
         // registration must keep its own identity and administrator edits.
@@ -93,6 +96,19 @@ impl<'a> Checkouts<'a> {
         // reasons from previous scans while preserving every distinct hold.
         let mut reasons = BTreeSet::new();
         row.protection_reasons.retain(|r| reasons.insert(r.clone()));
+        // The last removal writer links this exact retirement to its receipt.
+        // Keep it only across consecutive observations of absence. Once a Git
+        // entry or a filesystem object returns, a later disappearance cannot
+        // recover that writer from history.
+        let unchanged_removal = absent
+            && row.exists == Some(false)
+            && !row.immutable_generation
+            && previous.as_ref().is_some_and(|old| {
+                old.lifecycle == "retired"
+                    && old.exists == Some(false)
+                    && old.registration_state == row.registration_state
+                    && old.role == row.role
+            });
         if let Some(current) = previous {
             row.intent = current.intent;
             row.outcome = current.outcome;
@@ -142,7 +158,8 @@ impl<'a> Checkouts<'a> {
             self.now,
             self.actor,
             row.registration_state,
-            locked
+            locked,
+            unchanged_removal && protected.is_none()
         ])?;
         if updated != 1 {
             return Err(conflict().into());
@@ -152,17 +169,19 @@ impl<'a> Checkouts<'a> {
 }
 
 impl ProjectService {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::project) fn persist_checkout(
         &self,
         c: &Connection,
         project: &str,
         physical: &str,
         row: &api::Checkout,
+        absent: bool,
         now: &str,
         actor: &str,
     ) -> Result<(), DatabaseError> {
         let mut writer = Checkouts::new(self, c, project, physical, now, actor)?;
         let current = writer.locked(&row.worktree_id)?;
-        writer.save(row.clone(), current)
+        writer.save(row.clone(), current, absent)
     }
 }

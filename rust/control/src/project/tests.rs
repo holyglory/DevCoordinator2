@@ -2027,6 +2027,7 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
                 &status.project.project_id,
                 "project-alpha",
                 &checkout,
+                false,
                 &timestamp(),
                 "delayed-filesystem-observation",
             )?;

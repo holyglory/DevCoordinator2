@@ -757,7 +757,7 @@ impl ProjectService {
                 let primary = row.role == "primary";
                 if primary { row.protection_reasons.push("primary checkout".into()); }
                 row.can_remove = false;
-                checkouts.save(row, current)?;
+                checkouts.save(row, current, false)?;
                 if primary {
                     c.execute("UPDATE project_sources SET primary_checkout_id=$3 WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source,wid])?;
                 }
@@ -779,7 +779,7 @@ impl ProjectService {
                 row.relative_path=relative;row.root_kind=kind;row.head=Some(head);row.revision+=1;
                 decorate_deployment_checkout(&mut references,physical,&mut row,&retained_data)?;
                 row.can_remove=false;
-                checkouts.save(row, current)?;
+                checkouts.save(row, current, false)?;
                 seen.insert(wid);
             }
             // Preserve registered and metadata-only checkouts missing from Git's list.
@@ -794,7 +794,7 @@ impl ProjectService {
                 row.protection_reasons.push(ABSENT_FROM_GIT.into());
                 row.can_remove=false;
                 row.revision+=1;
-                checkouts.save(row, current)?;
+                checkouts.save(row, current, true)?;
             }
             c.execute("UPDATE project_sources SET refresh_state='local' WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source])?;
             observed(c,&p.project,&p.actor,&now)?;Ok(())
@@ -1040,22 +1040,24 @@ impl ProjectService {
         row.revision += 1;
         let now = timestamp();
         let roots = self.root_inputs(&p.project)?;
-        if !unavailable
-            && !installer_source
-            && let Err(error) =
-                self.attach_storage(&p.project, &p.id, physical, &mut row, &roots, &now, budget)
-        {
-            p.fail(
-                Some(&physical.source),
-                &physical.id,
-                Some(&row.worktree_id),
-                "storage inspection",
-                &error,
-            );
-            unavailable = true;
-            row.can_remove = false;
-            row.protection_reasons
-                .push("checkout storage inspection unavailable".into());
+        let mut absent = false;
+        if !unavailable && !installer_source {
+            match self.attach_storage(&p.project, &p.id, physical, &mut row, &roots, &now, budget) {
+                Ok(verified_absence) => absent = verified_absence,
+                Err(error) => {
+                    p.fail(
+                        Some(&physical.source),
+                        &physical.id,
+                        Some(&row.worktree_id),
+                        "storage inspection",
+                        &error,
+                    );
+                    unavailable = true;
+                    row.can_remove = false;
+                    row.protection_reasons
+                        .push("checkout storage inspection unavailable".into());
+                }
+            }
         }
         // Private copies are deliberately not traversed or measured as developer storage.
         if unavailable || installer_source {
@@ -1071,7 +1073,7 @@ impl ProjectService {
                 if unavailable || installer_source {
                     c.execute("UPDATE project_storage SET allocated_bytes=NULL,measured_at=NULL WHERE project_id=$1 AND worktree_id=$2",params![p.project,row.worktree_id])?;
                 }
-                self.persist_checkout(c, &p.project, &physical.id, &row, &now, &p.actor)?;
+                self.persist_checkout(c, &p.project, &physical.id, &row, absent, &now, &p.actor)?;
                 observed(c, &p.project, &p.actor, &now)
             })
             .map_err(database_error)?;
@@ -1373,7 +1375,7 @@ impl ProjectService {
         roots: &[api::RootInput],
         now: &str,
         budget: &Budget,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<bool, ProtocolError> {
         use crate::storage::model::{Locator, Record};
         use devcoordinator2_api::storage::Kind;
         let checkout = Path::new(
@@ -1381,6 +1383,8 @@ impl ProjectService {
                 .as_deref()
                 .ok_or_else(|| invalid("checkout path is unavailable"))?,
         );
+        // A non-directory or dangling link may look like a missing checkout.
+        // Only the no-follow walk can confirm its allocation is still gone.
         let absent = crate::storage::fs::absent(checkout).unwrap_or(false);
         if row.immutable_generation {
             let observed = if absent {
@@ -1415,7 +1419,7 @@ impl ProjectService {
                 if !absent{c.execute("INSERT INTO project_storage(project_id,repository_id,physical_repository_id,accounting_id,artifact_id,worktree_id,kind,allocated_bytes,measured_at) VALUES($1,$2,$3,$4,'',$5,'build',$6,$7) ON CONFLICT(project_id,accounting_id) DO UPDATE SET allocated_bytes=excluded.allocated_bytes,measured_at=excluded.measured_at",params![project,physical.source,physical.id,accounting,row.worktree_id,bytes,observed.as_ref().map(|_|now)])?;}
                 Ok(())
             }).map_err(database_error)?;
-            return Ok(());
+            return Ok(absent);
         }
         // Bound each checkout's own observations. Other copies and evidence
         // for the same repository cannot consume this copy's page. Explicit
@@ -1613,7 +1617,7 @@ impl ProjectService {
             c.execute("INSERT INTO project_storage(project_id,repository_id,physical_repository_id,accounting_id,artifact_id,kind,allocated_bytes,measured_at) VALUES($1,$2,$3,$4,'','shared',$5,$6) ON CONFLICT(project_id,accounting_id) DO UPDATE SET allocated_bytes=excluded.allocated_bytes,measured_at=excluded.measured_at",params![project,physical.source,physical.id,shared_key,shared_bytes,shared_measured_at])?;
             Ok(())
         }).map_err(database_error)?;
-        Ok(())
+        Ok(absent)
     }
 }
 
