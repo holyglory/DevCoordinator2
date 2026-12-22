@@ -501,10 +501,15 @@ not contradict them.
   Leave unverified totals unknown. Observation grants no execution or removal
   authority and creates no primary checkout.
 - **REQ-PROJECT-08** (2026-12-22) If a process loses its mount namespace
-  during a cross-device copy check, verify whether it exited. A confirmed
-  exit should allow inspection to continue. Keep live processes, ambiguous
-  identities, unreadable evidence, active file handles and mount aliases
-  protected. Retain the original verification and recovery requirements.
+  during copy or mount inspection, allow a bounded recheck of the same
+  process within the original deadline. A confirmed exit permits inspection
+  to continue. A timeout or an exit in progress cannot establish that the
+  process has finished. Keep live processes, ambiguous identities, unreadable
+  evidence, active file handles and mount aliases protected. Retain the
+  original verification and recovery requirements.
+  During cleanup, relocation and terminal runtime inspection, account for
+  worker threads that outlive their main thread. An empty list of handles
+  on the exited main thread cannot prove that the workers released the files.
 
 ## Managed cleanup (REQ-CLEANUP)
 
