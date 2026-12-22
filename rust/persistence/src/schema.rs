@@ -211,6 +211,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "project_bare_worktrees",
         include_str!("../migrations/0041_project_bare_worktrees.sql"),
     ),
+    (
+        42,
+        "maintenance_retries",
+        include_str!("../migrations/0042_maintenance_retries.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

@@ -544,6 +544,52 @@ fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
 }
 
 #[test]
+fn maintenance_upgrade_preserves_deadlines_leases_and_known_failures() {
+    let cluster = FixtureCluster::start().unwrap();
+    let db = origin_upgrade_fixture(&cluster, "maintenance_retries", 41);
+    db.transaction::<_, Error, _>(|tx| {
+        tx.execute_batch(
+            "INSERT INTO coordinator_maintenance
+             (job_key,attempts,last_status,due_at_ms,lease_until_ms,last_error_code,cursor)
+             VALUES ('healthy',123,'complete',1000,0,NULL,'null'),
+                    ('waiting',456,'retry',2000,0,'job_failed','\"page\"'),
+                    ('claimed',789,'running',3000,4000,'job_failed','\"page\"')",
+        )
+    })
+    .unwrap();
+    let snapshot = |database: &Persistence| {
+        database
+            .read::<_, Error, _>(|c| {
+                c.query_row(
+                    "SELECT jsonb_agg(to_jsonb(m) - 'consecutive_retries' ORDER BY job_key)
+                     FROM coordinator_maintenance m",
+                    [],
+                    |r| r.get::<_, serde_json::Value>(0),
+                )
+            })
+            .unwrap()
+    };
+    let before = snapshot(&db);
+    db.migrate().unwrap();
+    let reopened = Persistence::connect(db.config()).unwrap();
+    reopened.migrate().unwrap();
+    assert_eq!(snapshot(&reopened), before);
+    let retries = reopened
+        .read::<_, Error, _>(|c| {
+            c.query_row(
+                "SELECT jsonb_object_agg(job_key,consecutive_retries) FROM coordinator_maintenance",
+                [],
+                |r| r.get::<_, serde_json::Value>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        retries,
+        serde_json::json!({"healthy":0,"waiting":1,"claimed":1})
+    );
+}
+
+#[test]
 fn authority_schema_pools_timeouts_rollback_and_restart() {
     let cluster = FixtureCluster::start().expect("real PostgreSQL fixture");
     let mut config = cluster.create_database("boundary").unwrap();
