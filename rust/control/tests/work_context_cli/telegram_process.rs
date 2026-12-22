@@ -342,8 +342,8 @@ fn private_files_cross_the_normal_cli_and_daemon_and_survive_a_lost_ack_and_rest
             }
             assert_eq!(system.status(key)["state"], "sending");
             system.stop();
-            // Only expire the in-flight claim in this owned disposable database.
-            db.transaction::<_,Error,_>(|tx|tx.execute_batch("UPDATE telegram_file_transfers SET send_deadline='2001-01-01T00:00:00Z' WHERE state='sending'")).unwrap();
+            // Restart with the original live deadlines, including the
+            // maintenance lease left behind by the killed delivery worker.
             system.start();
             assert_eq!(
                 system.wait(key, "unconfirmed")["reason"],

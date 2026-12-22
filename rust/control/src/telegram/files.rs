@@ -240,12 +240,16 @@ pub(super) fn expire(tx: &Transaction<'_>, now: &str, cutoff: &str) -> DbResult<
             UPDATE telegram_file_transfers SET state='failed', reason='expired',filename=NULL,caption=NULL
             WHERE state IN ('uploading','queued') AND created_at<$1 RETURNING id)
         DELETE FROM telegram_file_chunks c USING expired e WHERE c.transfer_id=e.id",[cutoff])?;
+    finish_interrupted(tx, Some(now))
+}
+
+fn finish_interrupted(tx: &Transaction<'_>, deadline: Option<&str>) -> DbResult<()> {
     tx.execute("WITH timed_out AS (
            UPDATE telegram_file_transfers SET state='unconfirmed', reason='delivery_uncertain',
                send_deadline=NULL,filename=NULL,caption=NULL
-           WHERE state='sending' AND send_deadline<=$1 RETURNING id)
+           WHERE state='sending' AND ($1::text IS NULL OR send_deadline<=$1) RETURNING id)
         UPDATE telegram_history h SET acknowledged=true
-        FROM telegram_outbox b JOIN timed_out t ON b.file_transfer_id=t.id WHERE h.outbox_id=b.message_id",[now])?;
+        FROM telegram_outbox b JOIN timed_out t ON b.file_transfer_id=t.id WHERE h.outbox_id=b.message_id",[deadline])?;
     tx.execute(
         "DELETE FROM telegram_outbox b USING telegram_file_transfers t
         WHERE b.file_transfer_id=t.id AND t.state IN ('failed','unconfirmed')",
@@ -267,6 +271,16 @@ pub(super) fn forget(tx: &Transaction<'_>, chat: i64) -> DbResult<()> {
 }
 
 impl TelegramService {
+    /// Called once by the daemon after it owns the endpoint and activation
+    /// has committed, before the first delivery worker can claim new work.
+    /// An inherited maintenance lease can outlive the interrupted HTTP call.
+    pub fn recover_file_deliveries(&self) -> Result<(), ProtocolError> {
+        self.inner
+            .database
+            .transaction(|tx| finish_interrupted(tx, None))
+            .map_err(database_error)
+    }
+
     pub(crate) fn begin_upload(
         &self,
         caller: &Caller,

@@ -553,12 +553,22 @@ async fn run_daemon(config: &Config) -> ExitCode {
     let periodic = devcoordinator2_control::maintenance::jobs::periodic(&plane);
     let periodic_scheduler = scheduler.clone();
     let recovery_plane = plane.clone();
+    let delivery_recovery = plane.telegram().clone();
     let maintenance_fence = installation_fence.clone();
     let maintenance_shutdown = shutdown_rx.clone();
     services.spawn(async move {
         let mut shutdown = maintenance_shutdown;
         if !wait_for_activation(&maintenance_fence, &mut shutdown).await {
             return ("maintenance scheduler", Ok(()));
+        }
+        let interrupted = tokio::task::spawn_blocking(move || {
+            devcoordinator2_control::database::maintenance_context(|| {
+                delivery_recovery.recover_file_deliveries()
+            })
+        })
+        .await;
+        if !matches!(interrupted, Ok(Ok(()))) {
+            tracing::error!("Telegram recovery deferred to the next delivery scan");
         }
         if recovery_deferred {
             let recovery = tokio::task::spawn_blocking(move || {
