@@ -678,20 +678,57 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
         p.setDefaultTimeout(30000);
         await check(name,async()=>{
           await p.goto(`${route}?checkout=${worktreeId}`);
+          const review=p.waitForResponse(r=>r.url().endsWith('/api/v3/project.checkout.remove.plan'));
           await p.locator(`[data-project-explorer][data-pe-checkout="${worktreeId}"] [data-pe-remove]`).click();
-          await run(p);
+          const reply=await(await review).json();
+          assert.equal(reply.ok,true);
+          await run(p,reply.data.job.job_id);
         },p);
       } finally {await context.close();}
     }
-    await checkRemoval('Operator removes a remotely preserved temporary checkout through Console',
-      'operator@example.test',fixture.safe_worktree_id,async p=>{
-        await p.locator('.pe-removal-dialog[data-removal-result=ready]').waitFor();
+    await checkRemoval('Operator removes a remotely preserved temporary checkout and its exclusive build through Console',
+      'operator@example.test',fixture.safe_worktree_id,async (p,reviewId)=>{
+        const dialog=p.locator('.pe-removal-dialog[data-removal-result=ready]');
+        await dialog.waitFor();
+        const {exclusive,shared}=fixture.cleanup_outputs;
+        const {plan}=await call('project.checkout.remove.plan.status',{project_id:id,job_id:reviewId},'operator@example.test');
+        const target=plan.targets.find(t=>t.worktree_id===fixture.safe_worktree_id);
+        assert.equal(target.artifacts.find(a=>a.artifact_id===exclusive.id).disposition,'remove');
+        assert.equal(target.artifacts.find(a=>a.artifact_id===shared.id).disposition,'retain');
+        assert.equal(target.retained_external_artifacts,1);
+        assert.equal(target.retained_external_bytes,shared.bytes);
+        assert.ok(target.estimated_reclaimable_bytes>=exclusive.bytes);
+        assert.equal(plan.estimated_reclaimable_bytes,target.estimated_reclaimable_bytes);
+        const size=bytes=>{
+          assert.ok(Number.isSafeInteger(bytes) && bytes>=0);
+          const units=['B','KiB','MiB','GiB','TiB'];
+          let i=0;
+          while(bytes>=1024 && i<units.length-1){bytes/=1024;i++;}
+          return `${bytes.toLocaleString('en-US',{maximumFractionDigits:i?1:0})} ${units[i]}`;
+        };
+        const text=await dialog.innerText();
+        assert.ok(text.includes(plan.effect) && text.includes(exclusive.id));
+        assert.ok(text.includes(`Separate build outputs will remain: 1 (${size(shared.bytes)})`));
+        assert.ok(text.includes(`Estimated space to reclaim: ${size(plan.estimated_reclaimable_bytes)}`));
         const started=p.waitForResponse(r=>r.url().endsWith('/api/v3/project.checkout.remove.start'));
         await p.locator('.pe-removal-dialog [data-start]').click();const reply=await(await started).json();assert.equal(reply.ok,true);
         await p.locator('[data-pe-job]').filter({hasText:'Removal verified'}).waitFor();
         await assert.rejects(fs.stat(fixture.safe),{code:'ENOENT'});
         const result=await call('project.checkout.remove.job',{project_id:id,job_id:reply.data.job.job_id},'operator@example.test');
         assert.equal(result.targets.find(t=>t.worktree_id===fixture.safe_worktree_id).fully_removed,true);
+        assert.equal(result.plan_id,plan.plan_id);
+        const receipts=result.job.receipts.filter(r=>r.artifact_id===exclusive.id);
+        assert.equal(receipts.length,1);
+        assert.equal(receipts[0].status,'removed');
+        assert.ok(!result.job.receipts.some(r=>r.artifact_id===shared.id));
+        assert.ok((await p.locator('[data-pe-job]').innerText()).includes(size(result.job.reclaimed_bytes)));
+        await assert.rejects(fs.stat(exclusive.path),{code:'ENOENT'});
+        assert.deepEqual(JSON.parse(await fs.readFile(path.join(shared.path,'check-report.json'),'utf8')),{output:'shared'});
+        const row=await call('project.checkout.get',{project_id:id,worktree_id:fixture.safe_worktree_id},'operator@example.test');
+        assert.equal(row.source_bytes,0);
+        assert.equal(row.build_bytes,shared.bytes);
+        assert.equal(row.local_bytes,shared.bytes);
+        assert.deepEqual(row.artifact_ids,[shared.id]);
         assert.ok(await fs.stat(fixture.primary));
       });
     await checkRemoval('Dirty local data requires the explicit administrator approval shown in Console',

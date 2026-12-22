@@ -220,6 +220,95 @@ fn repo(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     git(path, &["commit", "-q", "-m", "Initial source"])?;
     Ok(())
 }
+
+/// Seed real build allocations on the separate build drive. The storage
+/// worker starts after fixture creation, so finish the two targeted reads
+/// here and let the browser launch the actual removal through the worker.
+fn cleanup_outputs(
+    plane: &ControlPlane,
+    caller: &Caller,
+    project_id: &str,
+    repository_id: &str,
+    worktree_id: &str,
+    build: &Path,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use devcoordinator2_api::storage::{
+        BuildAction, BuildPurpose, BuildRequest, JobState, Revalidate,
+    };
+    let storage = plane.storage();
+    let mut result = json!({});
+    for (index, ownership) in ["exclusive", "shared"].into_iter().enumerate() {
+        let path = build
+            .join("builds")
+            .join(format!("cargo--{repository_id}--{ownership}"));
+        std::fs::create_dir_all(&path)?;
+        own_tree(&path, caller.uid, caller.gid)?;
+        let request = BuildRequest {
+            repository_id: repository_id.to_owned(),
+            path: path.to_str().ok_or("fixture build path")?.to_owned(),
+            run_id: format!("{:032x}", index + 1),
+            purpose: BuildPurpose::Reusable,
+            action: BuildAction::Begin,
+        };
+        storage.build(request.clone(), caller)?;
+        std::fs::write(
+            path.join("check-report.json"),
+            json!({"output":ownership}).to_string(),
+        )?;
+        own_tree(&path, caller.uid, caller.gid)?;
+        let artifact = storage.build(
+            BuildRequest {
+                action: BuildAction::Succeeded,
+                ..request
+            },
+            caller,
+        )?;
+        let job = storage.revalidate(
+            Revalidate {
+                artifact_id: artifact.artifact_id.clone(),
+                expected_revision: artifact.revision,
+                idempotency_key: format!("measure-{ownership}"),
+            },
+            caller,
+        )?;
+        storage.execute_job(&job.job_id)?;
+        let job = storage.job(&job.job_id)?;
+        if !matches!(job.state, JobState::Completed) {
+            return Err(format!("fixture build measurement failed: {:?}", job.error_code).into());
+        }
+        let artifact = storage.artifact(&artifact.artifact_id)?;
+        let bytes = artifact
+            .allocated_bytes
+            .ok_or("fixture build measurement missing")?;
+        let checkout = plane.execute(
+            "project.checkout.get",
+            json!({"project_id":project_id,"worktree_id":worktree_id}),
+            caller,
+        )?;
+        plane.execute(
+            "project.checkout.artifact.adopt",
+            json!({
+                "project_id": project_id, "worktree_id": worktree_id,
+                "artifact_id": artifact.artifact_id, "ownership": ownership,
+                "expected_checkout_revision": checkout["revision"],
+                "expected_artifact_revision": artifact.revision, "expected_revision": 0,
+                "idempotency_key": format!("adopt-{ownership}"),
+            }),
+            caller,
+        )?;
+        result[ownership] = json!({"path":path, "id":artifact.artifact_id, "bytes":bytes});
+    }
+    plane.execute(
+        "project.refresh",
+        json!({
+            "project_id":project_id,"include_remote":false,"idempotency_key":"fixture-build-refresh"
+        }),
+        caller,
+    )?;
+    run_jobs(plane)?;
+    Ok(result)
+}
+
 pub fn seed(
     root: &Path,
     plane: &ControlPlane,
@@ -349,6 +438,20 @@ pub fn seed(
     })?;
     let job=plane.execute("project.refresh",json!({"project_id":project_id,"include_remote":false,"idempotency_key":"fixture-seed-refresh"}),&caller)?;
     run_jobs(plane)?;
+    let outputs = if unsafe { libc::geteuid() } == 0 {
+        let result = cleanup_outputs(
+            plane,
+            &caller,
+            &project_id,
+            &registered.repository_id,
+            &safe_record.worktree_id,
+            &build,
+        )?;
+        own_tree(&root.join("build"), uid, gid)?;
+        Some(result)
+    } else {
+        None
+    };
     let status = plane.execute("project.status", json!({"project_id":project_id}), &caller)?;
     if let Some(branch) = status["branches"].as_array().and_then(|rows| {
         rows.iter()
@@ -357,7 +460,7 @@ pub fn seed(
         plane.execute("project.branch.update",json!({"project_id":project_id,"branch_id":branch["branch_id"],"expected_revision":branch["revision"],"intent":"Make clock dividers easier to reposition","outcome":"Dragging preserves connections and labels","owner":"UI agent","lifecycle":"ready"}),&caller)?;
     }
     Ok(
-        json!({"project_id":project_id,"repository_id":registered.repository_id,"feature_worktree_id":feature_record.worktree_id,"primary":primary,"feature":feature,"build":build,"refresh_job":job,"safe_worktree_id":safe_record.worktree_id,"dirty_worktree_id":dirty_record.worktree_id,"safe":safe,"dirty":dirty,"native":unsafe{libc::geteuid()}==0}),
+        json!({"project_id":project_id,"repository_id":registered.repository_id,"feature_worktree_id":feature_record.worktree_id,"primary":primary,"feature":feature,"build":build,"refresh_job":job,"safe_worktree_id":safe_record.worktree_id,"dirty_worktree_id":dirty_record.worktree_id,"safe":safe,"dirty":dirty,"cleanup_outputs": outputs,"native":unsafe{libc::geteuid()}==0}),
     )
 }
 // The fixture bridge serves requests serially. Advance one maintenance unit on
