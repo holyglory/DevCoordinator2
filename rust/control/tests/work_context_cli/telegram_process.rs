@@ -1,6 +1,7 @@
 //! End-to-end private message transport through the normal CLI, daemon,
 //! PostgreSQL and a loopback Bot API. Use only a disposable same-user fixture.
 use super::*;
+use devcoordinator2_api::persistent_agent::TELEGRAM_MAX_BYTES;
 use devcoordinator2_persistence::{Error, Persistence, fixture::FixtureDatabase};
 use serde_json::Value;
 use std::fs;
@@ -35,7 +36,7 @@ struct Bot {
 }
 
 impl Bot {
-    fn start() -> Self {
+    fn start(maximum: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -46,7 +47,7 @@ impl Bot {
         let worker = thread::spawn(move || {
             while !done.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((socket, _)) => Self::serve(socket, &count),
+                    Ok((socket, _)) => Self::serve(socket, &count, maximum),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10))
                     }
@@ -61,7 +62,7 @@ impl Bot {
             worker: Some(worker),
         }
     }
-    fn serve(mut socket: TcpStream, sent: &AtomicUsize) {
+    fn serve(mut socket: TcpStream, sent: &AtomicUsize, maximum: bool) {
         socket
             .set_read_timeout(Some(Duration::from_secs(8)))
             .unwrap();
@@ -75,7 +76,7 @@ impl Bot {
                 return;
             }
             data.extend_from_slice(&chunk[..n]);
-            assert!(data.len() < 2 * 1024 * 1024);
+            assert!(data.len() <= TELEGRAM_MAX_BYTES as usize + 16 * 1024);
             let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
                 continue;
             };
@@ -90,7 +91,8 @@ impl Bot {
                 break;
             }
         }
-        let request = String::from_utf8_lossy(&data);
+        // Only the envelope is text. Keep the opaque file bytes intact.
+        let request = String::from_utf8_lossy(&data[..data.len().min(16 * 1024)]);
         let method = request
             .split_whitespace()
             .nth(1)
@@ -111,9 +113,21 @@ impl Bot {
                 ][i];
                 assert_eq!(method, expected);
                 assert!(request.contains("name=\"chat_id\"\r\n\r\n77\r\n"));
-                assert!(request.contains(&format!("name=\"{field}\"; filename=\"{name}\"")));
+                let part = request
+                    .find(&format!("name=\"{field}\"; filename=\"{name}\""))
+                    .expect("file part");
                 assert!(request.contains("name=\"caption\"\r\n\r\nprivate fixture caption\r\n"));
-                assert!(data.windows(64).any(|w| w == [i as u8; 64]));
+                let start = part + request[part..].find("\r\n\r\n").unwrap() + 4;
+                let boundary = request
+                    .lines()
+                    .find_map(|line| line.split_once("boundary="))
+                    .unwrap()
+                    .1;
+                let end = format!("\r\n--{boundary}--\r\n");
+                let payload = data[start..]
+                    .strip_suffix(end.as_bytes())
+                    .expect("complete multipart file");
+                assert!(payload == content(i, maximum));
                 if i == 4 {
                     // The client has uploaded the entire file. Do not send an ack.
                     let mut unused = [0u8; 1];
@@ -293,8 +307,39 @@ impl Drop for Installation<'_> {
     }
 }
 
+fn document(size: usize) -> Vec<u8> {
+    let mut bytes = vec![0; size];
+    for (n, block) in bytes.chunks_mut(32 * 1024).enumerate() {
+        block.fill(n as u8);
+        block[..4].copy_from_slice(&(n as u32).to_be_bytes());
+    }
+    bytes
+}
+
+fn content(i: usize, maximum: bool) -> Vec<u8> {
+    if i == 0 {
+        document(if maximum {
+            TELEGRAM_MAX_BYTES as usize
+        } else {
+            131_076
+        })
+    } else {
+        vec![i as u8; 110]
+    }
+}
+
 #[test]
 fn private_files_cross_the_normal_cli_and_daemon_and_survive_a_lost_ack_and_restart() {
+    exercise_files(false);
+}
+
+#[test]
+#[ignore = "release check with a 50 MiB private file and 1,600 real upload chunks"]
+fn maximum_private_document_reaches_the_bot_intact_once() {
+    exercise_files(true);
+}
+
+fn exercise_files(maximum: bool) {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let fixture = FixtureDatabase::for_path(&dir.join("file-bot")).unwrap();
@@ -315,7 +360,7 @@ fn private_files_cross_the_normal_cli_and_daemon_and_survive_a_lost_ack_and_rest
     let mut system = Installation {
         root: dir,
         program,
-        bot: Bot::start(),
+        bot: Bot::start(maximum),
         daemon: None,
     };
     system.start();
@@ -328,11 +373,15 @@ fn private_files_cross_the_normal_cli_and_daemon_and_survive_a_lost_ack_and_rest
     ];
     for (i, key) in items.iter().enumerate() {
         let path = dir.join(key);
-        private(&path, &vec![i as u8; if i == 0 { 131_076 } else { 110 }]);
+        let bytes = content(i, maximum);
+        private(&path, &bytes);
+        let expected = bytes.len() as u64;
+        drop(bytes);
         let request =
             json!({"chat_id":77,"request_key":key,"path":path,"caption":"private fixture caption"});
         let queued = system.call(&["telegram-send-file"], request.clone());
         assert_eq!(queued["state"], "queued");
+        assert_eq!(queued["received"], expected);
         if i == 4 {
             let deadline = Instant::now() + Duration::from_secs(20);
             while system.bot.sent.load(Ordering::Acquire) < 5 {
