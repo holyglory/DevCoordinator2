@@ -3,6 +3,109 @@
 use super::*;
 use devcoordinator2_control::docker::{DockerCli, DockerControl, ExactContainerId};
 
+/// Hold both parallel hash joins after they allocate dynamic segments. The
+/// advisory lock makes the observation independent of query execution speed.
+pub(super) fn parallel_shared_memory(world: &mut World, container: &str) -> Result<(), String> {
+    let setup = r#"
+SET statement_timeout = '30s';
+CREATE EXTENSION dblink;
+CREATE TABLE shared_probe AS
+ SELECT n, repeat('x', 48) AS payload FROM generate_series(1, 900000) AS n;
+ALTER TABLE shared_probe SET (parallel_workers = 1);
+ANALYZE shared_probe;
+CREATE FUNCTION hold_join(n integer) RETURNS integer LANGUAGE plpgsql PARALLEL RESTRICTED AS $$
+BEGIN
+ PERFORM pg_advisory_xact_lock_shared(72625);
+ RETURN n;
+END $$;
+"#;
+    let measure = r#"
+DO $$
+DECLARE
+    conn text;
+    client text;
+    query text := 'SELECT hold_join(a.n + length(b.payload)) FROM shared_probe a JOIN shared_probe b USING (n) LIMIT 1';
+BEGIN
+    conn := 'dbname=app_test user=app';
+    PERFORM pg_advisory_lock(72625);
+    FOREACH client IN ARRAY ARRAY['first','second'] LOOP
+        PERFORM dblink_connect(client, conn);
+        PERFORM dblink_exec(client, $settings$
+          SET statement_timeout='30s';
+          SET max_parallel_workers_per_gather=1;
+          SET min_parallel_table_scan_size=0;
+          SET parallel_setup_cost=0;
+          SET parallel_tuple_cost=0;
+          SET enable_mergejoin=off;
+          SET enable_nestloop=off;
+          SET work_mem='128MB';
+        $settings$);
+        PERFORM dblink_send_query(client, query);
+    END LOOP;
+    WHILE (SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=72625 AND NOT granted) < 2 LOOP
+        IF dblink_is_busy('first')=0 OR dblink_is_busy('second')=0 THEN
+            RAISE EXCEPTION 'parallel query returned before the join barrier';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
+SELECT sum((pg_stat_file('/dev/shm/' || name, true)).size)
+FROM pg_ls_dir('/dev/shm') name WHERE name LIKE 'PostgreSQL.%';
+"#;
+    let finish = r#"
+DO $$
+DECLARE
+    client text;
+    result integer;
+BEGIN
+    PERFORM pg_advisory_unlock(72625);
+    FOREACH client IN ARRAY ARRAY['first','second'] LOOP
+        SELECT n INTO STRICT result FROM dblink_get_result(client) AS r(n integer);
+        IF result NOT BETWEEN 49 AND 900048 THEN RAISE EXCEPTION 'shared query returned the wrong value'; END IF;
+        PERFORM dblink_disconnect(client);
+    END LOOP;
+END $$;
+DROP FUNCTION hold_join(integer);
+DROP TABLE shared_probe;
+DROP EXTENSION dblink;
+"#;
+    let observed = docker_exec(
+        container,
+        &[
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "app",
+            "-d",
+            "app_test",
+            "-c",
+            setup,
+            "-c",
+            measure,
+            "-c",
+            finish,
+        ],
+    )?;
+    let allocated = observed
+        .parse::<u128>()
+        .map_err(|_| "missing PostgreSQL shared memory measurement")?;
+    ensure!(
+        allocated > 64 * 1024 * 1024,
+        "simultaneous PostgreSQL joins did not exceed the default shared memory ceiling"
+    );
+    let limit = docker_inspect_json(container, "{{json .HostConfig.ShmSize}}")?;
+    ensure!(
+        limit == 1024 * 1024 * 1024,
+        "parallel disk test did not use the bounded shared memory profile"
+    );
+    world
+        .measurements
+        .insert("postgres_shared_bytes".into(), allocated);
+    Ok(())
+}
+
 pub(super) fn retained_exit_diagnostics(world: &mut World) -> Result<(), String> {
     let (listener, gate) = database_case_gate(world)?;
     let command = command_json(&fixture_command(

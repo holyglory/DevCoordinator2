@@ -3792,6 +3792,7 @@ psql -XqAt -v ON_ERROR_STOP=1 -U app -d app_test -c 'SELECT count(*), max(sessio
         world
             .measurements
             .insert("postgres_concurrent_sessions".into(), 128);
+        database_lifecycle::parallel_shared_memory(world, container)?;
     }
     let volume = if disk {
         let name = postgres_disk_volume(container)?;
