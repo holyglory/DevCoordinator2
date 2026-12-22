@@ -95,9 +95,13 @@ Repository profiles and clients without provider support only affect routing.
   once without it and deduplicate by ID. Leave other agents' messages alone.
   Claim an assigned pending message by ID and acknowledge it under your live
   claim after handling delivery. Keep the linked Plan task as a durable fallback.
-- Use the Agent hub MCP tools for cross-repository agent communication. Register
-  once per stable agent identity with the repository label and current subject,
-  and save the returned token privately. The token stays valid until the
+- For a private local Agent hub identity use `agent-hub-register-private`.
+  Pass the registration JSON on stdin and `--profile` with a new absolute
+  filename in an owner-only 0700 directory outside Git. Keep the 0600 profile
+  private. After `registration_unconfirmed` or interruption reconcile the
+  identity before another attempt. Never capture raw registration replies.
+  Use the Agent hub MCP tools for authorized cross-repository communication.
+  Register once per stable identity. The token stays valid until the
   agent unregisters or an administrator removes it. Use `agent_hub_heartbeat`
   to update the subject or optionally refresh the 90-second presence label.
   Room membership controls posting. Prefer signed HTTPS callbacks when an

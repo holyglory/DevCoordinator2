@@ -100,21 +100,36 @@ async fn main() -> ExitCode {
             ),
         };
     }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive(
-                "devcoordinator2.agent_tool=info"
-                    .parse()
-                    .expect("agent tool log directive is valid"),
-            ),
-        )
-        .init();
-    let cli = Cli::parse();
+    // Never echo malformed registration arguments or enable generic tracing
+    // for a private exchange. Normal help contains only static command text.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|arg| arg == "agent-hub-register-private") =>
+        {
+            return client::private_registration::Outcome::NotSent.report();
+        }
+        Err(error) => error.exit(),
+    };
+    if !cli.uses_private_channel() {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env().add_directive(
+                    "devcoordinator2.agent_tool=info"
+                        .parse()
+                        .expect("agent tool log directive is valid"),
+                ),
+            )
+            .init();
+    }
     let format = cli.format;
     // The per-turn private channel has no general service identity or RPC
     // work context. Reading one can register a separate alarm route.
-    let context = if cli.is_agent_inbox() {
+    let context = if cli.uses_private_channel() {
         Default::default()
     } else {
         cli.client_context()
@@ -132,6 +147,9 @@ async fn main() -> ExitCode {
         }
     };
     match invocation {
+        Invocation::AgentHubRegisterPrivate(profile) => {
+            client::private_registration::register(&profile).await
+        }
         Invocation::AgentInbox(value) => {
             match devcoordinator2_control::agent_runtime::channel::request(value).await {
                 Ok(response) => {

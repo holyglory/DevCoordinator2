@@ -79,16 +79,7 @@ impl AgentHubService {
         request: api::Register,
         _caller: &Caller,
     ) -> Result<api::RegisterResult, ProtocolError> {
-        validate_name(&request.display_name)?;
-        validate_optional_label(request.repository_label.as_deref())?;
-        validate_optional_label(request.domain_label.as_deref())?;
-        validate_optional_label(request.current_subject.as_deref())?;
-        validate_capabilities(&request.capabilities)?;
-        let callback_url = request
-            .callback_url
-            .as_deref()
-            .map(validate_callback_url)
-            .transpose()?;
+        let callback_url = validate_registration(&request)?;
         if request.space == api::Space::Public && !self.public_available()? {
             return Err(hub_disabled());
         }
@@ -1573,6 +1564,21 @@ fn parse_state(value: &str) -> Result<api::AgentState, DatabaseError> {
         "unregistered" => Ok(api::AgentState::Unregistered),
         _ => Err(DatabaseError::Domain(internal("invalid hub agent state"))),
     }
+}
+
+pub(crate) fn validate_registration(
+    request: &api::Register,
+) -> Result<Option<String>, ProtocolError> {
+    validate_name(&request.display_name)?;
+    validate_optional_label(request.repository_label.as_deref())?;
+    validate_optional_label(request.domain_label.as_deref())?;
+    validate_optional_label(request.current_subject.as_deref())?;
+    validate_capabilities(&request.capabilities)?;
+    request
+        .callback_url
+        .as_deref()
+        .map(validate_callback_url)
+        .transpose()
 }
 
 fn validate_name(value: &str) -> Result<(), ProtocolError> {

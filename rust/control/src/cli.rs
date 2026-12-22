@@ -63,6 +63,12 @@ pub struct Cli {
 enum Command {
     Daemon,
     Mcp,
+    /// Read private Agent Hub registration JSON from stdin and save credentials outside Git.
+    AgentHubRegisterPrivate {
+        /// New absolute profile path in an existing owner-only directory.
+        #[arg(long)]
+        profile: PathBuf,
+    },
     /// Read or reply through this Telegram agent turn. Use --params-file - for private JSON on stdin.
     AgentInbox {
         /// JSON object. Defaults to an unread inbox query.
@@ -148,6 +154,7 @@ enum LocalProjectAction {
 pub enum Invocation {
     Daemon,
     Mcp,
+    AgentHubRegisterPrivate(PathBuf),
     AgentInbox(Value),
     PreflightProject(String),
     ObserveProject {
@@ -219,14 +226,20 @@ fn parameters_file(path: &std::path::Path) -> Result<Value, CliValidationError> 
     bounded_input(file)
 }
 impl Cli {
-    pub fn is_agent_inbox(&self) -> bool {
-        matches!(&self.command, Command::AgentInbox { .. })
+    pub fn uses_private_channel(&self) -> bool {
+        matches!(
+            &self.command,
+            Command::AgentInbox { .. } | Command::AgentHubRegisterPrivate { .. }
+        )
     }
 
     pub fn into_invocation(self) -> Result<Invocation, CliValidationError> {
         Ok(match self.command {
             Command::Daemon => Invocation::Daemon,
             Command::Mcp => Invocation::Mcp,
+            Command::AgentHubRegisterPrivate { profile } => {
+                Invocation::AgentHubRegisterPrivate(profile)
+            }
             Command::AgentInbox {
                 params,
                 params_file,
