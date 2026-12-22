@@ -1058,6 +1058,11 @@ journey. The typed registry is the schema authority:
   produces a `blocked` item with its reason and no `space_change`. Earlier
   removals keep their receipts. Inspect a `partial` item for effects before
   preparing a new review.
+  The removal start, job and cancel operations share a 100-second client
+  response limit. On `error.recovery.state = checkout_removal_unconfirmed`,
+  follow the inspection option. [Recover the original job](project-explorer.md#checking-an-unconfirmed-removal)
+  and verify it before retiring a branch. Never repeat a start or
+  cancellation to find out whether it was accepted.
 
 Mutations require the current revision where specified. Plans expire after
 five minutes. Changed identities, active consumers, policy changes, protected

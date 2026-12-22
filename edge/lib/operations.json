@@ -1368,7 +1368,7 @@
         "role": "operator",
         "scope": "repository"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": 100
     },
     "project.checkout.remove.job": {
       "passiveWait": false,
@@ -1378,7 +1378,7 @@
         "role": "viewer",
         "scope": "server"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": 100
     },
     "project.checkout.remove.plan": {
       "passiveWait": false,
@@ -1418,7 +1418,7 @@
         "role": "operator",
         "scope": "repository"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": 100
     },
     "project.checkout.update": {
       "passiveWait": false,

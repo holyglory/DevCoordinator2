@@ -370,6 +370,22 @@ If Git lists the copy again or a directory, file or link appears at the same
 path, the original receipt stays in history. A later disappearance alone
 cannot establish that the replacement was removed safely.
 
+### Checking an unconfirmed removal
+
+If Git cannot finish checking a worktree list, or the reply is lost,
+keep the original job. A start or cancellation may already have taken
+effect. Do not repeat either operation to learn its outcome. With the
+original project and job IDs, read `project.checkout.remove.job` once the
+service can complete verification. Keep every branch until its own
+`fully_removed` and matching `receipt_id` are confirmed.
+
+If the start reply never supplied a job ID, a trusted local caller or
+administrator can page through `storage.history` without an artifact filter.
+Queued work can have no item receipts yet. Match the `cleanup` job by the
+original `plan_id` and caller. Leave missing or ambiguous matches
+unresolved. A stored item receipt alone cannot establish that its path
+and Git registration are still absent.
+
 ### Build outputs in a checkout removal
 
 Read `project.checkout.artifact.list` to see the explicit ownership links.

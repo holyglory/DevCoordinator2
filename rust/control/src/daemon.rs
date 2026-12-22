@@ -847,9 +847,28 @@ mod tests {
             let available = app.action_slots.available_permits() as u32;
             let slots = app.action_slots.clone();
             let hold = slots.clone().acquire_many_owned(available).await.unwrap();
+            let reads = app.read_slots.clone();
+            let mutations = app.request_slots.clone();
             let (stop, mut shutdown) = watch::channel(false);
             let server = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
             let call = |op, params| crate::client::call(socket, op, params, ClientContext::default());
+            // A longer receipt deadline must not consume a test start slot.
+            // With that pool full, only each operation's own pool can refuse
+            // admission. Otherwise the real service must see the missing ID.
+            for (operation, params, pool) in [
+                ("project.checkout.remove.job", json!({"project_id":"product","job_id":"missing"}), &reads),
+                ("project.checkout.remove.cancel", json!({"project_id":"product","job_id":"missing"}), &mutations),
+                ("project.checkout.remove.start", json!({"project_id":"product","plan_id":"missing",
+                    "fingerprint":"fixture","idempotency_key":"fixture"}), &mutations),
+            ] {
+                let admitted = call(operation, params.clone()).await.unwrap();
+                assert!(matches!(&admitted, ResponseEnvelope::Failure {error,..}
+                    if error.code == ErrorCode::StorageNotFound), "{operation}: {admitted:?}");
+                let _full = pool.try_acquire_many(pool.available_permits() as u32).unwrap();
+                let busy = call(operation, params).await.unwrap();
+                assert!(matches!(&busy, ResponseEnvelope::Failure {error,..}
+                    if error.code == ErrorCode::Busy), "{operation}: {busy:?}");
+            }
             let refused = call("test.start", json!({"path":fixture.repository,"test":"all","wait_for_slot":false})).await.unwrap();
             let status = call("test.admission.status", json!({})).await.unwrap();
             let wait = |ms| call("test.admission.wait", json!({

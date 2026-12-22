@@ -102,8 +102,6 @@ async fn attempt(
     let definition = devcoordinator2_api::operation(&operation)
         .ok_or_else(|| ProtocolError::new(ErrorCode::OperationUnknown, "unknown operation"))?;
     (definition.validate_params)(&params)?;
-    let blocking_wait = definition.passive_wait();
-    let response_timeout = definition.response_timeout_seconds();
     let request = RequestEnvelope {
         protocol: PROTOCOL_VERSION,
         id: request_id(),
@@ -111,20 +109,14 @@ async fn attempt(
         params,
         client,
     };
-    let mut stream = match timeout(Duration::from_secs(5), UnixStream::connect(socket_path)).await {
+    let stream = match timeout(Duration::from_secs(5), UnixStream::connect(socket_path)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) if error.raw_os_error() == Some(libc::EPERM) => {
             if input.is_some() {
                 return Err(crate::supervised::refuse());
             }
             let bridge_directory = crate::config::sandbox_bridge_directory(socket_path);
-            return call_via_sandbox_bridge(
-                &request,
-                &bridge_directory,
-                blocking_wait,
-                response_timeout,
-            )
-            .await;
+            return call_via_sandbox_bridge(&request, &bridge_directory, definition).await;
         }
         Ok(Err(error)) => {
             let failed = ProtocolError::new(
@@ -156,7 +148,34 @@ async fn attempt(
             .with_detail(error.to_string())
     })?;
     encoded.push(b'\n');
-    timeout(Duration::from_secs(5), stream.write_all(&encoded))
+    exchange(stream, &encoded, &request, definition, input)
+        .await
+        .map_err(|error| missing_response(&request, error))
+}
+
+/// After submission a transport error cannot rule out an accepted write.
+/// Connection failures and real daemon replies keep their own diagnostics.
+pub(crate) fn missing_response(request: &RequestEnvelope, error: ProtocolError) -> ProtocolError {
+    if devcoordinator2_api::operation(&request.operation)
+        .is_some_and(|op| op.execution == devcoordinator2_api::ExecutionProfile::CheckoutReceipt)
+    {
+        return crate::project::cleanup::unconfirmed_receipt(
+            error,
+            request.params["job_id"].as_str(),
+        );
+    }
+    error
+}
+
+async fn exchange(
+    mut stream: UnixStream,
+    encoded: &[u8],
+    request: &RequestEnvelope,
+    definition: &devcoordinator2_api::OperationDefinition,
+    input: Option<&Handoff>,
+) -> Result<ResponseEnvelope, ProtocolError> {
+    let blocking_wait = definition.passive_wait();
+    timeout(Duration::from_secs(5), stream.write_all(encoded))
         .await
         .map_err(|_| {
             ProtocolError::new(
@@ -186,23 +205,23 @@ async fn attempt(
     if blocking_wait {
         if let Err(error) = read.await {
             return Err(reconnectable_wait_error(
-                &request,
+                request,
                 &format!(
                     "Coordinator wait connection failed before returning a result: {error}; reconnect the same wait using its original identity"
                 ),
             ));
         }
-    } else if let Some(reply_seconds) = response_timeout {
+    } else if let Some(reply_seconds) = definition.response_timeout_seconds() {
         timeout(Duration::from_secs(reply_seconds), read)
             .await
-            .map_err(|_| response_timeout_error(&request, "daemon response timed out"))?
+            .map_err(|_| response_timeout_error(request, "daemon response timed out"))?
             .map_err(transport_error)?;
     } else {
         read.await.map_err(transport_error)?;
     }
     if blocking_wait && response.iter().all(u8::is_ascii_whitespace) {
         return Err(reconnectable_wait_error(
-            &request,
+            request,
             "Coordinator closed the wait connection before returning a result; reconnect the same wait using its original identity",
         ));
     }
@@ -304,8 +323,7 @@ pub(crate) fn reconnectable_wait_error(request: &RequestEnvelope, reason: &str) 
 async fn call_via_sandbox_bridge(
     request: &RequestEnvelope,
     directory: &Path,
-    blocking_wait: bool,
-    response_timeout: Option<u64>,
+    definition: &devcoordinator2_api::OperationDefinition,
 ) -> Result<ResponseEnvelope, ProtocolError> {
     let id = &request.id;
     let request_path = directory.join(format!("{id}.request"));
@@ -322,23 +340,35 @@ async fn call_via_sandbox_bridge(
         ));
     }
     write_bridge_request(directory, &request_path, &encoded)?;
-    let deadline = response_timeout.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    wait_for_bridge_response(request, &response_path, definition)
+        .await
+        .map_err(|error| missing_response(request, error))
+}
+
+async fn wait_for_bridge_response(
+    request: &RequestEnvelope,
+    response_path: &Path,
+    definition: &devcoordinator2_api::OperationDefinition,
+) -> Result<ResponseEnvelope, ProtocolError> {
+    let deadline = definition
+        .response_timeout_seconds()
+        .map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let mut delay = Duration::from_millis(10);
     loop {
-        match read_bridge_response(&response_path) {
+        match read_bridge_response(response_path) {
             Ok(bytes) => {
-                let _ = tokio::fs::remove_file(&response_path).await;
-                if blocking_wait && bytes.iter().all(u8::is_ascii_whitespace) {
+                let _ = tokio::fs::remove_file(response_path).await;
+                if definition.passive_wait() && bytes.iter().all(u8::is_ascii_whitespace) {
                     return Err(reconnectable_wait_error(
                         request,
                         "Coordinator returned an empty wait response; reconnect the same wait using its original identity",
                     ));
                 }
-                return decode_bridge_response(&bytes, id);
+                return decode_bridge_response(&bytes, &request.id);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                let _ = std::fs::remove_file(&response_path);
+                let _ = std::fs::remove_file(response_path);
                 return Err(ProtocolError::new(
                     ErrorCode::ProtocolInvalid,
                     error.to_string(),
@@ -492,9 +522,13 @@ mod tests {
             params: serde_json::json!({}),
             client: ClientContext::default(),
         };
-        let response = call_via_sandbox_bridge(&request, &directory, false, Some(10))
-            .await
-            .unwrap();
+        let response = call_via_sandbox_bridge(
+            &request,
+            &directory,
+            devcoordinator2_api::operation("ping").unwrap(),
+        )
+        .await
+        .unwrap();
         assert!(response.is_ok());
         signal.send(true).unwrap();
         bridge.await.unwrap().unwrap();
@@ -603,6 +637,16 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_bridge_keeps_waiting_for_the_same_accepted_request() {
+        delayed_bridge_reply("deployment.recovery", serde_json::json!({}), 11).await;
+        delayed_bridge_reply(
+            "project.checkout.remove.cancel",
+            serde_json::json!({"project_id":"product","job_id":"sj0123456789abcdef01234567"}),
+            61,
+        )
+        .await;
+    }
+
+    async fn delayed_bridge_reply(operation: &str, params: Value, seconds: u64) {
         let temporary = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o1777))
             .unwrap();
@@ -611,12 +655,13 @@ mod tests {
         let request = RequestEnvelope {
             protocol: PROTOCOL_VERSION,
             id: "recovery1234".into(),
-            operation: "deployment.recovery".into(),
-            params: serde_json::json!({}),
+            operation: operation.into(),
+            params,
             client: ClientContext::default(),
         };
         let pending = tokio::spawn(async move {
-            call_via_sandbox_bridge(&request, &pending_directory, false, None).await
+            let definition = devcoordinator2_api::operation(&request.operation).unwrap();
+            call_via_sandbox_bridge(&request, &pending_directory, definition).await
         });
         for _ in 0..1024 {
             if directory.join("recovery1234.request").exists() {
@@ -626,7 +671,7 @@ mod tests {
         }
         assert!(directory.join("recovery1234.request").exists());
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::task::yield_now().await;
         assert!(!pending.is_finished());
         let response =
@@ -771,13 +816,74 @@ mod tests {
             response_sender.send(()).unwrap();
             pending.await.unwrap()
         } else {
-            let result = pending.await.unwrap();
+            let result = timeout(Duration::from_secs(1), pending)
+                .await
+                .expect("client did not enforce its response deadline")
+                .unwrap();
             tokio::time::resume();
             response_sender.send(()).unwrap();
             result
         };
         server.await.unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn checkout_receipt_deadline_covers_slow_probes_but_never_replays_a_write() {
+        use devcoordinator2_api::recovery::Action;
+        use serde_json::json;
+        let job = "sj0123456789abcdef01234567";
+        let reference = json!({"project_id":"fixture","job_id":job});
+        let start = json!({"project_id":"fixture","plan_id":"plan","fingerprint":"private-fingerprint",
+            "idempotency_key":"private-key","approval_receipt_id":"private-receipt"});
+        let read = "project.checkout.remove.job";
+        let cancel = "project.checkout.remove.cancel";
+        let submit = "project.checkout.remove.start";
+        for (operation, params, inspect, target) in [
+            (read, reference.clone(), read, Some(job)),
+            (cancel, reference, read, Some(job)),
+            (submit, start.clone(), "storage.history", None),
+        ] {
+            let result = delayed_reply(operation, params.clone(), 61, true)
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, ResponseEnvelope::Success {data,..} if data["partial"] == true)
+            );
+            let error = delayed_reply(operation, params, 101, false)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+            assert!(!format!("{error:?}").contains("private-"));
+            let guidance = error.recovery.unwrap();
+            assert!(!guidance.retryable && !guidance.waitable);
+            assert_eq!(
+                guidance.state.as_deref(),
+                Some("checkout_removal_unconfirmed")
+            );
+            assert_eq!(guidance.options.len(), 1);
+            let option = &guidance.options[0];
+            assert_eq!(option.action, Action::Inspect);
+            assert_eq!(option.operation.as_deref(), Some(inspect));
+            assert_eq!(option.target.as_deref(), target);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let failed = call(
+            &temp.path().join("missing.sock"),
+            submit,
+            start,
+            ClientContext::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failed.code, ErrorCode::DaemonUnavailable);
+        assert!(failed.message.contains("cannot reach daemon"));
+        assert!(failed.recovery.is_none(), "connect failed before any write");
+        let ordinary = delayed_reply("storage.job.status", json!({"job_id":job}), 11, false)
+            .await
+            .unwrap_err();
+        assert_eq!(ordinary.code, ErrorCode::DaemonUnavailable);
+        assert!(ordinary.recovery.is_none());
     }
 
     #[tokio::test]

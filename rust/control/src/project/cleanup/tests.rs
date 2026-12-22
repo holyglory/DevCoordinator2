@@ -1887,15 +1887,40 @@ fn cancelled_cleanup_and_recreated_directory_never_issue_verified_removal() {
         .service
         .checkout_remove_start(fixture.start(&plan, None), &caller())
         .unwrap();
-    fixture
+    // A caller missing the start reply can identify this cleanup before
+    // any item receipt exists. The review job has the same plan ID.
+    let history = fixture
         .storage
-        .cancel(
-            storage_api::JobReference {
-                job_id: queued.job.job_id.clone(),
-            },
-            &caller(),
-        )
+        .history(storage_api::HistoryRequest::default())
         .unwrap();
+    let matches = history
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.kind == "cleanup"
+                && job.actor == caller().actor()
+                && job.plan_id.as_ref() == Some(&plan.plan_id)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].receipts.is_empty());
+    assert_eq!(matches[0].job_id, queued.job.job_id);
+    let reference = removal::JobReference {
+        project_id: plan.project_id.clone(),
+        job_id: matches[0].job_id.clone(),
+    };
+    let found = fixture
+        .service
+        .checkout_remove_job(reference.clone(), &caller())
+        .unwrap();
+    assert_eq!(found.job.job_id, queued.job.job_id);
+    assert!(matches!(found.job.state, storage_api::JobState::Queued));
+    let cancelled = fixture
+        .service
+        .checkout_remove_cancel(reference, &caller())
+        .unwrap();
+    assert_eq!(cancelled.job.job_id, queued.job.job_id);
+    assert!(!cancelled.targets[0].fully_removed);
     fixture
         .storage
         .execute_queued_job_for_fixture(&queued.job.job_id)

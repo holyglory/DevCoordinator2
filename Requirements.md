@@ -526,8 +526,12 @@ not contradict them.
   cleanup request. Report item receipts and specific reasons for every hold.
   Keep dependent groups and explicitly atomic reviews together. Ordinary
   authorized edits and file removal remain direct source operations.
-  Return removal results within the normal status request budget. Read
-  the complete current Git worktree list once for each affected store per
+  Give checkout removal start, status and cancellation replies a bounded
+  100-second window for fresh verification. Keep ordinary status deadlines,
+  request admission and access controls unchanged. If a reply is lost,
+  help the caller identify and inspect the same job. A missing reply cannot
+  certify removal or authorize another start or cancellation. Read the
+  complete current Git worktree list once for each affected store per
   status request. Keep separate checks of each target's identity, removal
   receipt and path. Recheck the relevant Git registration and path before
   accepting a removal as proof for branch retirement. A recreated directory
