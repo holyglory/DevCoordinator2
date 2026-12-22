@@ -400,11 +400,41 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "agent.runtime.telegram.chunk": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "append",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "agent.runtime.telegram.send": {
       "passiveWait": false,
       "policy": {
         "effect": "append",
         "idempotent": false,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "agent.runtime.telegram.status": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "agent.runtime.telegram.upload": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "append",
+        "idempotent": true,
         "role": "administrator",
         "scope": "server"
       },

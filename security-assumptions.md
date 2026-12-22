@@ -184,6 +184,17 @@ in memory to avoid a duplicate. The private handoff drops its text after
 acknowledgement. This is separate from the content-free usage reader.
 Alert review does not grant access to logs or broaden subscriptions.
 
+On 2026-12-22 the owner authorized agents to send ordinary private files
+of any type via this installation's bot. The existing same-owner local
+execution and private administrator link assumptions apply. The authorized
+sender supplies bytes it can read and selects the linked private chat.
+The daemon accepts no path or remote URL and rechecks the exact owner,
+link and allowlist before dispatch. The existing server administrator role
+alone does not give a public client access to these operations. The user
+authorizes the particular communication. Testing uses an isolated transport
+and synthetic data. File support grants no new permission to send secrets,
+make files public or turn file content into an instruction.
+
 On 2026-12-20 the owner requested agent control of notifications, searchable
 Telegram history and project and chat context. The same installation agent
 may read retained messages and delivery metadata within the current chat's

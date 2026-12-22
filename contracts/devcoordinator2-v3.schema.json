@@ -2756,11 +2756,393 @@
         "routes": [
           {
             "dispatch": "protocol",
+            "route": "call agent.runtime.telegram.upload"
+          }
+        ]
+      },
+      "description": "Begin or resume one private file for a linked administrator. Use a distinct opaque request_key per item. Never pass a path or URL.",
+      "inputSchema": {
+        "$defs": {
+          "TelegramKind": {
+            "description": "Document preserves arbitrary bytes. Other kinds request Telegram playback.",
+            "enum": [
+              "photo",
+              "audio",
+              "video",
+              "voice",
+              "animation",
+              "video_note",
+              "sticker",
+              "document"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint64",
+            "maximum": 52428800,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "caption": {
+            "default": "",
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "chat_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "filename": {
+            "description": "Outgoing basename only. No path, URL, file ID or server-side read.",
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/TelegramKind"
+          },
+          "request_key": {
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_id",
+          "request_key",
+          "kind",
+          "filename",
+          "bytes",
+          "sha256"
+        ],
+        "title": "TelegramUpload",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "TelegramKind": {
+                "description": "Document preserves arbitrary bytes. Other kinds request Telegram playback.",
+                "enum": [
+                  "photo",
+                  "audio",
+                  "video",
+                  "voice",
+                  "animation",
+                  "video_note",
+                  "sticker",
+                  "document"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "maximum": 52428800,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "caption": {
+                "default": "",
+                "maxLength": 1024,
+                "type": "string"
+              },
+              "chat_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "filename": {
+                "description": "Outgoing basename only. No path, URL, file ID or server-side read.",
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/TelegramKind"
+              },
+              "request_key": {
+                "maxLength": 96,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sha256": {
+                "maxLength": 64,
+                "minLength": 64,
+                "type": "string"
+              }
+            },
+            "required": [
+              "chat_id",
+              "request_key",
+              "kind",
+              "filename",
+              "bytes",
+              "sha256"
+            ],
+            "title": "TelegramUpload",
+            "type": "object"
+          },
+          "name": "agent_runtime_telegram_upload",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.telegram.upload",
+      "outputSchema": {
+        "$defs": {
+          "TelegramReason": {
+            "enum": [
+              "rejected",
+              "expired",
+              "access_changed",
+              "content_mismatch",
+              "delivery_uncertain",
+              "capacity"
+            ],
+            "type": "string"
+          },
+          "TelegramState": {
+            "enum": [
+              "uploading",
+              "queued",
+              "sending",
+              "accepted",
+              "failed",
+              "unconfirmed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A durable per-item receipt, never the file contents, caption or private path.",
+        "properties": {
+          "message_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TelegramReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "received": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_key": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/TelegramState"
+          }
+        },
+        "required": [
+          "request_key",
+          "received",
+          "state"
+        ],
+        "title": "TelegramReceipt",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "append",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.telegram.chunk"
+          }
+        ]
+      },
+      "description": "Append one base64 chunk at the receipt offset. Use 32 KiB of original bytes except for the final chunk.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "base64": {
+            "maxLength": 43692,
+            "minLength": 4,
+            "type": "string"
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_key": {
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_key",
+          "offset",
+          "base64"
+        ],
+        "title": "TelegramChunk",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "base64": {
+                "maxLength": 43692,
+                "minLength": 4,
+                "type": "string"
+              },
+              "offset": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "request_key": {
+                "maxLength": 96,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "request_key",
+              "offset",
+              "base64"
+            ],
+            "title": "TelegramChunk",
+            "type": "object"
+          },
+          "name": "agent_runtime_telegram_chunk",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.telegram.chunk",
+      "outputSchema": {
+        "$defs": {
+          "TelegramReason": {
+            "enum": [
+              "rejected",
+              "expired",
+              "access_changed",
+              "content_mismatch",
+              "delivery_uncertain",
+              "capacity"
+            ],
+            "type": "string"
+          },
+          "TelegramState": {
+            "enum": [
+              "uploading",
+              "queued",
+              "sending",
+              "accepted",
+              "failed",
+              "unconfirmed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A durable per-item receipt, never the file contents, caption or private path.",
+        "properties": {
+          "message_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TelegramReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "received": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_key": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/TelegramState"
+          }
+        },
+        "required": [
+          "request_key",
+          "received",
+          "state"
+        ],
+        "title": "TelegramReceipt",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "append",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
             "route": "call agent.runtime.telegram.send"
           }
         ]
       },
-      "description": "Send a message through the installation-owned Telegram bot.",
+      "description": "Queue text as before, or provide chat_id and request_key to commit a verified private upload. Check the file receipt before assuming acceptance.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2769,15 +3151,26 @@
             "format": "int64",
             "type": "integer"
           },
+          "request_key": {
+            "maxLength": 96,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "text": {
+            "description": "Send text, or supply request_key to commit a complete private upload.",
             "maxLength": 4000,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "chat_id",
-          "text"
+          "chat_id"
         ],
         "title": "TelegramSend",
         "type": "object"
@@ -2793,15 +3186,26 @@
                 "format": "int64",
                 "type": "integer"
               },
+              "request_key": {
+                "maxLength": 96,
+                "minLength": 1,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "text": {
+                "description": "Send text, or supply request_key to commit a complete private upload.",
                 "maxLength": 4000,
                 "minLength": 1,
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "chat_id",
-              "text"
+              "chat_id"
             ],
             "title": "TelegramSend",
             "type": "object"
@@ -2812,14 +3216,217 @@
       ],
       "name": "agent.runtime.telegram.send",
       "outputSchema": {
+        "$defs": {
+          "EmptyParams": {
+            "additionalProperties": false,
+            "type": "object"
+          },
+          "TelegramReason": {
+            "enum": [
+              "rejected",
+              "expired",
+              "access_changed",
+              "content_mismatch",
+              "delivery_uncertain",
+              "capacity"
+            ],
+            "type": "string"
+          },
+          "TelegramReceipt": {
+            "additionalProperties": false,
+            "description": "A durable per-item receipt, never the file contents, caption or private path.",
+            "properties": {
+              "message_id": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TelegramReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "received": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "request_key": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/TelegramState"
+              }
+            },
+            "required": [
+              "request_key",
+              "received",
+              "state"
+            ],
+            "type": "object"
+          },
+          "TelegramState": {
+            "enum": [
+              "uploading",
+              "queued",
+              "sending",
+              "accepted",
+              "failed",
+              "unconfirmed"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
-        "title": "EmptyParams",
-        "type": "object"
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TelegramReceipt"
+          },
+          {
+            "$ref": "#/$defs/EmptyParams"
+          }
+        ],
+        "title": "TelegramSendResult"
       },
       "policy": {
         "effect": "append",
         "idempotent": false,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.telegram.status"
+          }
+        ]
+      },
+      "description": "Check one private upload or delivery. Only accepted with a message_id proves Telegram acceptance. Never replay an unconfirmed send.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "request_key": {
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_key"
+        ],
+        "title": "TelegramStatus",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "request_key": {
+                "maxLength": 96,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "request_key"
+            ],
+            "title": "TelegramStatus",
+            "type": "object"
+          },
+          "name": "agent_runtime_telegram_status",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.telegram.status",
+      "outputSchema": {
+        "$defs": {
+          "TelegramReason": {
+            "enum": [
+              "rejected",
+              "expired",
+              "access_changed",
+              "content_mismatch",
+              "delivery_uncertain",
+              "capacity"
+            ],
+            "type": "string"
+          },
+          "TelegramState": {
+            "enum": [
+              "uploading",
+              "queued",
+              "sending",
+              "accepted",
+              "failed",
+              "unconfirmed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A durable per-item receipt, never the file contents, caption or private path.",
+        "properties": {
+          "message_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TelegramReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "received": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_key": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/TelegramState"
+          }
+        },
+        "required": [
+          "request_key",
+          "received",
+          "state"
+        ],
+        "title": "TelegramReceipt",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
         "role": "administrator",
         "scope": "server"
       },

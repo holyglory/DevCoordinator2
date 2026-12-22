@@ -4,6 +4,8 @@ use super::*;
 use crate::database::params;
 
 pub(super) fn forget(tx: &Transaction<'_>, chat: i64) -> Result<(), DatabaseError> {
+    // Two links may have the same timestamp. A relink is always a new grant.
+    files::forget(tx, chat)?;
     tx.execute(
         "DELETE FROM telegram_history WHERE chat_id=$1 OR owner_chat=$1",
         [chat],

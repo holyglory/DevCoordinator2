@@ -119,6 +119,8 @@ live in root-only 0600 files under the instance secrets directory.
 | `telegram_agent_routes` | outbox ID, exact delivered Telegram chat and message IDs, invited room for replies | done |
 | `telegram_hub_origins` | original local Codex sender and both private room memberships | done |
 | `telegram_codex_routes` | private outbound history entry, sender account and thread, optional original Hub message | done |
+| `telegram_file_transfers` | local sender and originating thread, unique request key, private link, manifest digest, upload progress, delivery claim and individual Telegram receipt. Clear the filename and caption at completion | done |
+| `telegram_file_chunks` | private binary parts with exact offsets, removed on completion, failure, eviction, revocation or expiry | done |
 | `sketch_conversation_deliveries` | ordered, retryable Codex handoffs for a sketch or private message, one per update, body removed on confirmation | done |
 | `agent_runtime_notifications` | pending private agent reviews, bounded event facts, original subscriber bindings and retry times | done |
 | `telegram_repository_inbox` | installation agent's independent observer references to project messages | done |

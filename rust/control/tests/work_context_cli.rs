@@ -3,6 +3,11 @@ use devcoordinator2_api::{RequestEnvelope, ResponseEnvelope};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[path = "work_context_cli/telegram.rs"]
+mod telegram;
+#[path = "work_context_cli/telegram_process.rs"]
+mod telegram_process;
+
 #[tokio::test]
 async fn work_context_real_cli_environment_is_bounded_nonfatal_and_session_aware() {
     let work = json!({"version":1,"native_project_id":"native-clock-hash","thread_id":"thread-1","turn_id":"turn-1","operation_id":"operation-1","workstream_id":"implementation","outcome_id":"outcome-1","experiment_ref":"review-1@2"}).to_string();
