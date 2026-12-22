@@ -1417,11 +1417,21 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 252);
-        assert_eq!(tools.len(), 220);
+        assert_eq!(OPERATIONS.len(), 255);
+        assert_eq!(tools.len(), 223);
         for (name, policy) in [
             ("execution.release", DESTRUCTIVE_SERVER_ADMIN),
             ("agent.runtime.model.save", REVERSIBLE_SERVER_ADMIN),
+            (
+                "agent.runtime.telegram.upload",
+                IDEMPOTENT_APPEND_SERVER_ADMIN,
+            ),
+            (
+                "agent.runtime.telegram.chunk",
+                IDEMPOTENT_APPEND_SERVER_ADMIN,
+            ),
+            ("agent.runtime.telegram.send", APPEND_SERVER_ADMIN),
+            ("agent.runtime.telegram.status", READ_SERVER_ADMIN),
             ("test.capacity.preview", READ_REPOSITORY_ADMIN),
             ("test.scratch.hold", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
