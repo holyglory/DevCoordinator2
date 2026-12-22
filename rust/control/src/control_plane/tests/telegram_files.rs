@@ -194,3 +194,339 @@ fn three_private_renders_retain_individual_receipts_after_restart() {
         WHERE h.chat_id=77 AND h.status='sent' AND h.message_id BETWEEN 41 AND 43 AND h.media='[\"photo\"]'::jsonb AND r.thread_id=$1",[THREAD],|r|r.get(0)).map_err(Into::into)).unwrap();
     assert_eq!(routed, 3);
 }
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn info(key: &str, bytes: &[u8]) -> Value {
+    json!({"chat_id":77,"request_key":key,"filename":"sample.bin","kind":"document","bytes":bytes.len(),
+           "sha256":crate::storage::hex(&Sha256::digest(bytes))})
+}
+
+impl Fixture {
+    fn status(&self, plane: &ControlPlane, key: &str) -> Value {
+        self.call(plane, STATUS, json!({"request_key":key}))
+    }
+    fn change(&self, sql: &str) {
+        self.database
+            .call(|db| {
+                db.execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap()
+    }
+    fn retained(&self) -> (i64, i64, i64) {
+        self.database.read(|db|Ok(db.query_row("SELECT (SELECT count(*) FROM telegram_file_chunks),
+                 (SELECT count(*) FROM telegram_file_transfers WHERE filename IS NOT NULL OR caption IS NOT NULL),
+                 (SELECT count(*) FROM telegram_outbox WHERE file_transfer_id IS NOT NULL)",[],
+             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)).unwrap()
+    }
+}
+
+#[test]
+fn private_mixed_files_survive_partial_failure_without_overstating_or_replaying_delivery() {
+    let rt = runtime();
+    let f = Fixture::new(&rt);
+    let plane = f.start();
+    let items = [
+        ("audio", "clip.mp3", "sendAudio", accepted(301), "accepted"),
+        (
+            "video",
+            "movie.mp4",
+            "sendVideo",
+            json!({"ok":false,"description":"private response"}),
+            "failed",
+        ),
+        (
+            "document",
+            "payload.bin",
+            "sendDocument",
+            accepted(303),
+            "accepted",
+        ),
+        (
+            "voice",
+            "audio.ogg",
+            "sendVoice",
+            Value::Null,
+            "unconfirmed",
+        ),
+        (
+            "animation",
+            "anim.gif",
+            "sendAnimation",
+            json!({"ok":true,"result":{"message_id":305,"chat":{"type":"private","id":13}}}),
+            "unconfirmed",
+        ),
+        (
+            "sticker",
+            "icon.webp",
+            "sendSticker",
+            json!({"ok":true,"result":{"chat":{"type":"private","id":77}}}),
+            "unconfirmed",
+        ),
+        (
+            "video_note",
+            "note.mp4",
+            "sendVideoNote",
+            accepted(307),
+            "accepted",
+        ),
+        (
+            "document",
+            "opaque.xyz",
+            "sendDocument",
+            accepted(301),
+            "unconfirmed",
+        ),
+        (
+            "photo",
+            "render.png",
+            "sendPhoto",
+            json!({"ok":true,"result":{"message_id":309,"chat":{"type":"group","id":77}}}),
+            "unconfirmed",
+        ),
+    ];
+    let bytes: Vec<_> = (0..items.len())
+        .map(|i| vec![i as u8; if i == 2 { 82_521 } else { 319 }])
+        .collect();
+    for (i, (field, name, ..)) in items.iter().enumerate() {
+        f.upload(&plane, &format!("file-{i}"), field, name, &bytes[i]);
+    }
+    let receive = async {
+        for (i, (field, name, method, reply, _)) in items.iter().enumerate() {
+            f.receive(method, field, name, &bytes[i], reply.clone())
+                .await;
+        }
+    };
+    let (sent, _) = rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(plane.telegram().deliver_once(), receive)
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(sent.unwrap(), 3);
+    drop(plane);
+    let plane = f.start();
+    for (i, (_, _, _, _, state)) in items.iter().enumerate() {
+        let key = format!("file-{i}");
+        let receipt = f.status(&plane, &key);
+        assert_eq!(receipt["state"], *state, "{key}");
+        assert!(!receipt.to_string().contains("private response"));
+        if *state == "accepted" {
+            assert_eq!(receipt["message_id"], 301 + i)
+        } else {
+            assert!(receipt["message_id"].is_null());
+            assert!(receipt["reason"].is_string())
+        }
+        assert_eq!(
+            receipt,
+            f.call(&plane, SEND, json!({"chat_id":77,"request_key":key}))
+        );
+    }
+    assert_eq!(rt.block_on(plane.telegram().deliver_once()).unwrap(), 0);
+    assert_eq!(f.retained(), (0, 0, 0));
+    assert_eq!(
+        f.call(&plane, SEND, json!({"chat_id":-98,"text":"ordinary text"})),
+        json!({})
+    );
+}
+
+#[test]
+fn private_transfer_is_resume_safe_bound_to_sender_and_content_and_cannot_read_paths() {
+    let rt = runtime();
+    let f = Fixture::new(&rt);
+    let plane = f.start();
+    let bytes = vec![7u8; 32771];
+    let begin = info("recheck", &bytes);
+    for invalid in [
+        json!({"kind":"path"}),
+        json!({"filename":"/private/path"}),
+        json!({"filename":"../name"}),
+        json!({"filename":"a\r\nb.txt"}),
+        json!({"path":"local"}),
+        json!({"file_id":"untrusted"}),
+        json!({"bytes":0}),
+        json!({"bytes":52_428_801}),
+        json!({"kind":"photo","bytes":10_485_761}),
+        json!({"kind":"video_note","caption":"not supported"}),
+        json!({"caption":"🎵".repeat(513)}),
+        json!({"request_key":"spaced key"}),
+        json!({"sha256":"not a digest"}),
+        json!({"chat_id":-77}),
+        json!({"chat_id":88}),
+    ] {
+        let mut p = begin.clone();
+        p.as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(plane.execute(UPLOAD, p, &f.caller).is_err());
+    }
+    let edge = Caller {
+        via_edge: true,
+        ..f.caller.clone()
+    };
+    for denied in [&edge, &public("owner@example.test")] {
+        assert!(plane.execute(UPLOAD, begin.clone(), denied).is_err());
+    }
+    let first =
+        json!({"request_key":"recheck","offset":0,"base64":STANDARD.encode(&bytes[..32768])});
+    let last =
+        json!({"request_key":"recheck","offset":32768,"base64":STANDARD.encode(&bytes[32768..])});
+    let commit = json!({"chat_id":77,"request_key":"recheck"});
+    assert_eq!(f.call(&plane, UPLOAD, begin.clone())["received"], 0);
+    for denied in [
+        edge,
+        Caller {
+            uid: 1001,
+            ..f.caller.clone()
+        },
+        Caller {
+            client_session: None,
+            ..f.caller.clone()
+        },
+        Caller {
+            client_session: Some("11111111-2222-7333-8444-666666666666".into()),
+            ..f.caller.clone()
+        },
+    ] {
+        assert!(plane.execute(UPLOAD, begin.clone(), &denied).is_err());
+        assert!(plane.execute(CHUNK, first.clone(), &denied).is_err());
+        assert!(
+            plane
+                .execute(STATUS, json!({"request_key":"recheck"}), &denied)
+                .is_err()
+        );
+        assert!(plane.execute(SEND, commit.clone(), &denied).is_err());
+    }
+    assert!(plane.execute(CHUNK, last.clone(), &f.caller).is_err());
+    assert!(plane.execute(SEND, commit.clone(), &f.caller).is_err());
+    let partial = f.call(&plane, CHUNK, first.clone());
+    assert_eq!(partial["received"], 32768);
+    assert_eq!(partial, f.call(&plane, CHUNK, first));
+    drop(plane);
+    let plane = f.start();
+    assert_eq!(partial, f.call(&plane, UPLOAD, begin.clone()));
+    let mut renamed = begin.clone();
+    renamed["filename"] = json!("other.txt");
+    assert!(plane.execute(UPLOAD, renamed, &f.caller).is_err());
+    assert!(
+        plane
+            .execute(
+                CHUNK,
+                json!({"request_key":"recheck","offset":0,"base64":STANDARD.encode([1;32768])}),
+                &f.caller
+            )
+            .is_err()
+    );
+    assert!(
+        plane
+            .execute(
+                CHUNK,
+                json!({"request_key":"recheck","offset":32768,"base64":"AA=="}),
+                &f.caller
+            )
+            .is_err()
+    );
+    assert!(
+        plane
+            .execute(
+                SEND,
+                json!({"chat_id":77,"text":"conflict","request_key":"recheck"}),
+                &f.caller
+            )
+            .is_err()
+    );
+    assert_eq!(f.call(&plane, CHUNK, last)["received"], 32771);
+    assert!(
+        plane
+            .execute(
+                SEND,
+                json!({"chat_id":78,"request_key":"recheck"}),
+                &f.caller
+            )
+            .is_err()
+    );
+    let queued = f.call(&plane, SEND, commit);
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(f.call(&plane, UPLOAD, begin), queued);
+    assert_eq!(f.retained(), (2, 1, 1));
+    f.change("UPDATE telegram_file_chunks SET content='bad'::bytea WHERE position=32768");
+    assert_eq!(rt.block_on(plane.telegram().deliver_once()).unwrap(), 0);
+    assert_eq!(f.status(&plane, "recheck")["reason"], "content_mismatch");
+    assert_eq!(f.retained(), (0, 0, 0));
+    f.call(&plane, UPLOAD, info("bad", b"data"));
+    f.call(
+        &plane,
+        CHUNK,
+        json!({"request_key":"bad","offset":0,"base64":STANDARD.encode(b"xxxx")}),
+    );
+    assert_eq!(
+        f.call(&plane, SEND, json!({"request_key":"bad","chat_id":77}))["reason"],
+        "content_mismatch"
+    );
+    assert_eq!(f.retained(), (0, 0, 0));
+}
+
+#[test]
+fn recheck_private_owner_before_dispatch_and_resolve_expiry_eviction_and_uncertain_restart() {
+    let rt = runtime();
+    let f = Fixture::new(&rt);
+    let plane = f.start();
+    let upload = |key| f.upload(&plane, key, "document", "report.pdf", b"local bytes");
+    let deliver = || rt.block_on(plane.telegram().deliver_once()).unwrap();
+    for (i, (revoke, restore)) in [
+        (
+            "UPDATE agent_runtime_settings SET enabled=false",
+            "UPDATE agent_runtime_settings SET enabled=true",
+        ),
+        (
+            "UPDATE agent_runtime_settings SET chat_allowlist='[88]'",
+            "UPDATE agent_runtime_settings SET chat_allowlist='[]'",
+        ),
+        (
+            "UPDATE users SET administrator=0",
+            "UPDATE users SET administrator=1",
+        ),
+        (
+            "UPDATE telegram_chats SET linked_at='2026-02-02T00:00:00Z'",
+            "UPDATE telegram_chats SET linked_at='2026-01-01T00:00:00Z'",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("revoked-{i}");
+        upload(&key);
+        f.change(revoke);
+        assert_eq!(deliver(), 0);
+        assert_eq!(f.status(&plane, &key)["reason"], "access_changed");
+        assert_eq!(f.retained(), (0, 0, 0));
+        f.change(restore);
+        assert_eq!(deliver(), 0);
+    }
+    upload("evict");
+    f.change("DELETE FROM telegram_outbox");
+    assert_eq!(f.status(&plane, "evict")["reason"], "capacity");
+    assert_eq!(f.retained(), (0, 0, 0));
+    upload("old");
+    f.call(&plane, UPLOAD, info("partial", b"demo"));
+    f.change("UPDATE telegram_file_transfers SET created_at='2001-01-01T00:00:00Z' WHERE state IN ('queued','uploading')");
+    assert_eq!(deliver(), 0);
+    for key in ["old", "partial"] {
+        assert_eq!(f.status(&plane, key)["reason"], "expired")
+    }
+    assert_eq!(f.retained(), (0, 0, 0));
+    upload("interrupted");
+    f.change("UPDATE telegram_file_transfers SET state='sending',send_deadline='2001-01-01T00:00:00Z' WHERE request_key='interrupted'");
+    drop(plane);
+    let plane = f.start();
+    assert_eq!(rt.block_on(plane.telegram().deliver_once()).unwrap(), 0);
+    assert_eq!(f.status(&plane, "interrupted")["state"], "unconfirmed");
+    assert_eq!(f.retained(), (0, 0, 0));
+}
