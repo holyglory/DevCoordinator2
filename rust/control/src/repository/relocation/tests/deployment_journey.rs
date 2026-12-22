@@ -65,6 +65,12 @@ fn real_stopped_deployment_copies_across_devices_restarts_and_rolls_back() {
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_stopped_deployment_keeps_a_failed_update_visible_after_move_and_restart() {
+    stopped_deployment_journey(Journey::FailedUpdate);
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_checkout_keeps_current_rollback_and_unapplied_draft_separate() {
     stopped_deployment_journey(Journey::Draft);
 }
@@ -78,6 +84,7 @@ fn real_pre_unbound_pending_draft_receipt_preserves_configured_input_roots() {
 enum Journey {
     Rename,
     Copy,
+    FailedUpdate,
     Draft,
     LegacyDraft,
 }
@@ -85,6 +92,7 @@ enum Journey {
 fn stopped_deployment_journey(journey: Journey) {
     let copied = matches!(journey, Journey::Copy);
     let unapplied_draft = matches!(journey, Journey::Draft | Journey::LegacyDraft);
+    let last_apply_failed = unapplied_draft || matches!(journey, Journey::FailedUpdate);
     let legacy_context = matches!(journey, Journey::LegacyDraft);
     let mut world = World::new();
     let _destination = if copied {
@@ -165,6 +173,24 @@ fn stopped_deployment_journey(journey: Journey) {
         .unwrap();
     assert_eq!(first.deployment_id, id);
     wait_history(&data.join("history"), "one\n");
+    // In the ready journeys a successful apply must supersede the failure.
+    // Restarting the process alone cannot repair a failed apply.
+    let fail_apply = || {
+        let failing = declaration.replace(
+            "components=['worker']",
+            "build=['/bin/false']\ncomponents=['worker']",
+        );
+        write_owned(world.old.join(".devcoordinator.toml"), failing);
+        assert!(
+            deployments
+                .apply(world.old.to_str(), Some("service"), None, &world.caller)
+                .is_err()
+        );
+        write_owned(world.old.join(".devcoordinator.toml"), &declaration);
+    };
+    if !last_apply_failed {
+        fail_apply();
+    }
     write_owned(world.old.join("version.txt"), "two\n");
     git(&world.old, &["add", "version.txt"]);
     git(&world.old, &["commit", "-qm", "version two"]);
@@ -175,16 +201,9 @@ fn stopped_deployment_journey(journey: Journey) {
     wait_history(&data.join("history"), "one\ntwo\n");
     // A failed checkout build retires its physical worktree while preserving
     // the diagnostic generation row and the successful rollback pointers.
-    let failing = declaration.replace(
-        "components=['worker']",
-        "build=['/bin/false']\ncomponents=['worker']",
-    );
-    write_owned(world.old.join(".devcoordinator.toml"), failing);
-    assert!(
-        deployments
-            .apply(world.old.to_str(), Some("service"), None, &world.caller)
-            .is_err()
-    );
+    if last_apply_failed {
+        fail_apply();
+    }
     let store = DeploymentStore::new(world.database.clone());
     let failed = store
         .generations(&id)
@@ -196,7 +215,6 @@ fn stopped_deployment_journey(journey: Journey) {
         !failed.path.exists(),
         "the normal failed-apply path retires its checkout"
     );
-    write_owned(world.old.join(".devcoordinator.toml"), &declaration);
     let stopped = deployments
         .control("stop", None, None, Some(&id), None, &world.caller)
         .unwrap();
@@ -383,25 +401,23 @@ fn stopped_deployment_journey(journey: Journey) {
     let status = deployments
         .status(None, None, Some(&id), &world.caller)
         .unwrap();
+    let readiness = status.readiness.as_ref().unwrap();
+    assert_eq!(readiness.pending_apply, Some(unapplied_draft));
+    assert_eq!(
+        readiness
+            .blockers
+            .iter()
+            .any(|b| b.code == ErrorCode::DeploymentApplyFailed),
+        last_apply_failed
+    );
+    assert_eq!(readiness.ready, !last_apply_failed);
     if unapplied_draft {
-        assert!(
-            status
-                .readiness
-                .as_ref()
-                .is_some_and(|readiness| readiness.pending_apply == Some(true) && !readiness.ready)
-        );
         assert!(
             !data.join("never-applied").exists(),
             "normal restart must still use the saved applied recipe"
         );
     } else {
-        assert!(
-            status
-                .readiness
-                .as_ref()
-                .is_some_and(|readiness| readiness.ready),
-            "the restarted deployment must prove the relocated source identity and applied source readiness"
-        );
+        assert_eq!(readiness.source_state, "current");
     }
     let rollback = deployments
         .rollback(None, None, Some(&id), &world.caller)

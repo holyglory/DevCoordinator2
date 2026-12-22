@@ -656,7 +656,14 @@ fn real_copy_rejects_metadata_acl_or_attribute_drift_without_retiring_original()
         match change {
             "mode" => {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                // A private test root can already produce 0600 under umask 077.
+                let before = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                let changed = before ^ 0o200;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(changed)).unwrap();
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    changed
+                );
             }
             "mtime" => {
                 std::fs::File::open(&path)
