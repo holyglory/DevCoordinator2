@@ -690,6 +690,7 @@ impl HostBackend {
             blockers,
             estimated_reclaimable_bytes: record.artifact.allocated_bytes,
             content_fingerprint: snapshot.fingerprint,
+            artifacts: Vec::new(),
             retained_external_artifacts: 0,
             retained_external_bytes: Some(0),
             task_stays_open: binding.task_id.is_some()
@@ -699,6 +700,14 @@ impl HostBackend {
                 ),
         };
         let target = BoundCheckout {
+            outputs: Vec::new(),
+            common_allocation: if state.independent && binding.path == binding.canonical_path {
+                fs::identity(&binding.path.join(".git"))
+                    .ok()
+                    .map(|(dev, ino)| format!("shared-git-{dev:x}-{ino:x}"))
+            } else {
+                None
+            },
             binding: binding.clone(),
             artifact_id: record.artifact.artifact_id.clone(),
             device: identity.0,
@@ -748,29 +757,17 @@ impl HostBackend {
         if !matches!(crate::test_logs::active_run_id(&binding.path), Ok(None)) {
             return Err(blocked("checkout_active_use"));
         }
-        // Linked outputs are retained. A missing or changed association must
-        // still be reviewed again before the exact checkout can be removed.
         self.database
-            .read(|connection| {
-                let (count, bytes, shared_inside) =
-                    crate::storage::lifecycle::checkout_artifact_retention(connection, binding)?;
-                if shared_inside {
-                    return Err(crate::database::DatabaseError::Domain(blocked(
-                        "shared_artifact_inside_checkout",
-                    )));
-                }
-                if count != target.observed.retained_external_artifacts
-                    || bytes != target.observed.retained_external_bytes
-                {
-                    return Err(crate::database::DatabaseError::Domain(blocked(
-                        "checkout_external_outputs_changed",
-                    )));
-                }
-                Ok(())
-            })
+            .read(|connection| target.require_inventory(connection))
             .map_err(db_error)?;
         if fs::identity(&binding.path)? != (target.device, target.inode) {
             return Err(blocked("identity_changed"));
+        }
+        if let Some(key) = &target.common_allocation {
+            let (dev, ino) = fs::identity(&binding.path.join(".git"))?;
+            if key != &format!("shared-git-{dev:x}-{ino:x}") {
+                return Err(blocked("identity_changed"));
+            }
         }
         let mut state = git_state(target, context)?;
         self.include_terminal_current(&mut state.source_scope, binding, context)?;

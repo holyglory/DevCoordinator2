@@ -2413,6 +2413,23 @@ fn measured_source_allocations_exclude_shared_git_and_declared_unmeasured_builds
         .unwrap();
     assert_eq!(gone.exists, Some(false));
     assert_eq!(gone.local_bytes, Some(0));
+    // A real source can disappear without a cleanup receipt. A refresh
+    // which no longer sees its path cannot certify zero occupied bytes.
+    let copy = missing
+        .checkouts
+        .iter()
+        .find(|row| row.absolute_path.as_deref() == linked.to_str())
+        .unwrap();
+    fixture.database.transaction(|c| {
+        c.execute("UPDATE project_checkouts SET exists_on_disk=false WHERE project_id=$1 AND worktree_id=$2", params![project,copy.worktree_id])?;
+        c.execute("DELETE FROM project_storage WHERE project_id=$1 AND worktree_id=$2 AND kind='source'", params![project,copy.worktree_id])?;
+        Ok(())
+    }).unwrap();
+    let unseen = service.status(reference(&project), &caller()).unwrap();
+    assert!(unseen.storage.source_bytes.is_none());
+    assert!(unseen.storage.allocated_bytes.is_none());
+    assert_eq!(unseen.storage.shared_bytes, Some(shared));
+    assert_eq!(unseen.storage.unmeasured_count, 1);
 }
 
 fn save_project_artifact(

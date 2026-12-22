@@ -459,6 +459,8 @@ impl StorageService {
                 // selected project facts again as the intent becomes durable.
                 if let Some(data) = &plan.checkout_removal {
                     Self::checkout_execution_revision(c, data, false)?;
+                    plan.require_owners(c)?;
+                    data.require_output(c, &record)?;
                 }
                 let revision: i64 = c.query_row(
                     "SELECT revision FROM storage_artifacts WHERE artifact_id=$1 FOR UPDATE",
@@ -1605,6 +1607,30 @@ impl StorageService {
                     return Ok(Step::Paused);
                 };
                 self.checkout_job_context(review, plan, &latest, id, &mut context)?;
+                if let Some((source, output)) = plan
+                    .checkout_removal
+                    .as_ref()
+                    .and_then(|data| data.output(id))
+                {
+                    if !latest.receipts.iter().any(|r| {
+                        r.artifact_id == source.artifact_id
+                            && r.status == "removed"
+                            && r.code.is_none()
+                            && r.removed_at_ms.is_some()
+                    }) || !super::fs::absent(&source.binding.path)?
+                    {
+                        return Err(blocked("checkout_removal_unverified"));
+                    }
+                    // A contained allocation gets a separate receipt for
+                    // verified absence. Never unlink a replacement.
+                    if output.disposition == devcoordinator2_api::project::cleanup::ArtifactDisposition::RemoveWithCheckout {
+                        if !self.backend.absent(&record,&context)? {
+                            return Err(blocked("checkout_artifact_replaced"));
+                        }
+                        shared_removed = true;
+                        return Ok(Step::Complete);
+                    }
+                }
                 if (completed_resources.contains(&record.resource_key)
                     || record
                         .ancestor_keys

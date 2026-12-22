@@ -73,6 +73,28 @@ pub struct ReviewJob {
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CheckoutArtifact {
+    pub artifact_id: String,
+    pub revision: u64,
+    pub kind: crate::storage::Kind,
+    pub disposition: ArtifactDisposition,
+    pub allocated_bytes: Option<u64>,
+    pub blockers: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactDisposition {
+    /// An explicitly and exclusively owned build in a project build root.
+    Remove,
+    /// The checkout directory already contains this allocation.
+    RemoveWithCheckout,
+    /// Separate data whose deletion this review does not authorize.
+    Retain,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckoutEffect {
     pub worktree_id: String,
     pub repository_id: String,
@@ -106,8 +128,10 @@ pub struct CheckoutEffect {
     pub possible_data_loss: Vec<String>,
     pub blockers: Vec<String>,
     pub estimated_reclaimable_bytes: Option<u64>,
-    /// External outputs survive this exact-checkout operation. Ownership of an
-    /// association does not itself authorize deleting a different path.
+    /// Empty for historical reviews. No missing item authorizes deletion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<CheckoutArtifact>,
+    /// Count only external allocations left in place by this review.
     #[serde(default)]
     pub retained_external_artifacts: u32,
     #[serde(default)]
