@@ -323,6 +323,45 @@ pub fn validate_live_checkout<R: CommandRunner + ?Sized>(
     fetch: bool,
     runner: &R,
 ) -> Result<String, String> {
+    let (head, upstream) = clean_main(root, fetch, runner)?;
+    if head != upstream {
+        return Err(format!(
+            "live checkout must exactly match fetched origin/main (checkout {head}, fetched {upstream}). Check install maintenance-status and wait for any active installer. Verify the installed gateway pin before a reviewed fast-forward."
+        ));
+    }
+    Ok(head)
+}
+
+// Only inspection and maintenance of the already verified installed release
+// may tolerate a linked fetch. Startup, activation, rollback and candidate
+// builds continue to require validate_live_checkout.
+pub(crate) fn installed_checkout<R: CommandRunner + ?Sized>(
+    root: &Path,
+    installed: &str,
+    runner: &R,
+) -> Result<(String, String), String> {
+    let (head, upstream) = clean_main(root, false, runner)?;
+    if head != upstream
+        && (head != installed
+            || !run_git_raw(
+                root,
+                ["merge-base", "--is-ancestor", &head, &upstream],
+                runner,
+            )?
+            .success)
+    {
+        return Err(format!(
+            "unverified source conflict (installed {installed}, checkout {head}, fetched {upstream}). Inspect install maintenance-status and the Git ancestry. Preserve local changes and the installed release."
+        ));
+    }
+    Ok((head, upstream))
+}
+
+fn clean_main<R: CommandRunner + ?Sized>(
+    root: &Path,
+    fetch: bool,
+    runner: &R,
+) -> Result<(String, String), String> {
     let lexical = std::path::absolute(root)
         .map_err(|error| format!("cannot make live checkout absolute: {error}"))?;
     let canonical = lexical
@@ -374,12 +413,9 @@ pub fn validate_live_checkout<R: CommandRunner + ?Sized>(
         ["rev-parse", "refs/remotes/origin/main"],
         runner,
     )?;
-    let head = head.trim();
-    if head != upstream.trim() {
-        return Err("live checkout must exactly match fetched origin/main".to_owned());
-    }
-    validate_commit(head)?;
-    Ok(head.to_owned())
+    validate_commit(head.trim())?;
+    validate_commit(upstream.trim())?;
+    Ok((head.trim().to_owned(), upstream.trim().to_owned()))
 }
 
 /// Verify that an installed source commit is still available from the
@@ -784,11 +820,27 @@ pub fn installed_location<R: CommandRunner + ?Sized>(
     manifest_path: &Path,
     runner: &R,
 ) -> Result<serde_json::Value, String> {
-    let manifest = read_and_verify_manifest_owned(manifest_path, runner, 0)?;
-    let checkout = validate_live_checkout(Path::new(&manifest.source_root), false, runner)?;
-    Ok(
-        serde_json::json!({"schema":1,"source_root":manifest.source_root,"installed_source_commit":manifest.source_commit,"checkout_commit":checkout,"manifest_sha256":hash_file(manifest_path)?}),
-    )
+    installed_location_owned(manifest_path, runner, 0)
+}
+
+fn installed_location_owned<R: CommandRunner + ?Sized>(
+    manifest_path: &Path,
+    runner: &R,
+    uid: u32,
+) -> Result<serde_json::Value, String> {
+    let manifest = read_and_verify_manifest_owned(manifest_path, runner, uid)?;
+    let (checkout, upstream) = installed_checkout(
+        Path::new(&manifest.source_root),
+        &manifest.source_commit,
+        runner,
+    )?;
+    Ok(serde_json::json!({
+        "schema":1,"source_root":manifest.source_root,
+        "installed_source_commit":manifest.source_commit,
+        "checkout_commit":checkout, "fetched_commit":upstream,
+        "requires_fast_forward":checkout != upstream,
+        "manifest_sha256":hash_file(manifest_path)?
+    }))
 }
 
 /// Installed commands use the installer binding after relocation. Development
@@ -2318,7 +2370,7 @@ fn passwd_identity(uid: u32) -> Result<(u32, PathBuf), String> {
     Err("Rust Cargo manifest has no valid non-root owner".to_owned())
 }
 
-fn validate_commit(value: &str) -> Result<(), String> {
+pub(crate) fn validate_commit(value: &str) -> Result<(), String> {
     if matches!(value.len(), 40 | 64)
         && value
             .bytes()
@@ -2403,7 +2455,7 @@ fn useful_failure(output: &CommandOutput) -> String {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut value = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;
@@ -2579,7 +2631,7 @@ mod tests {
         let head = validate_live_checkout(&root, true, &HostRunner).unwrap();
         assert!(matches!(head.len(), 40 | 64));
         let mut binaries = Vec::new();
-        for name in &BINARY_NAMES[..3] {
+        for name in BINARY_NAMES {
             let path = temporary.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", head)).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2591,7 +2643,7 @@ mod tests {
                 source_commit: head.clone(),
             });
         }
-        let prior = InstallManifest {
+        let mut prior = InstallManifest {
             schema: 1,
             product: "devcoordinator2".into(),
             package_version: env!("CARGO_PKG_VERSION").into(),
@@ -2600,29 +2652,6 @@ mod tests {
             built_at: "fixture".into(),
             binaries,
         };
-        std::fs::write(
-            root.join("edge/devcoordinator2-edge.mjs"),
-            "candidate edge\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("console/index.html"), "candidate Console\n").unwrap();
-        for args in [
-            vec!["add", "edge", "console"],
-            vec!["commit", "-q", "-m", "candidate"],
-            vec!["push", "-q", "origin", "main"],
-        ] {
-            assert!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        let candidate = validate_live_checkout(&root, false, &HostRunner).unwrap();
-        assert_ne!(candidate, head);
         let owner = (
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
@@ -2632,14 +2661,14 @@ mod tests {
         let edge_env = temporary.path().join("edge.env");
         atomic_file(
             &edge_env,
-            b"UNRELATED=private-fixture-kept\n",
+            format!("UNRELATED=private-fixture-kept\nEDGE_UI_SOURCE_REVISION=git:{head}\nEDGE_CONSOLE_DIR={}/console\n",root.display()).as_bytes(),
             0o640,
             Some(owner),
         )
         .unwrap();
         let unit = temporary.path().join("edge.service");
         atomic_file(&unit,format!("[Service]\nExecStart=/usr/bin/node {}/edge/devcoordinator2-edge.mjs\nReadOnlyPaths={}\n",root.display(),root.display()).as_bytes(),0o644,Some(owner)).unwrap();
-        struct EdgeRunner(Mutex<Vec<CommandRequest>>);
+        struct EdgeRunner(Mutex<Vec<CommandRequest>>, std::sync::atomic::AtomicBool);
         impl CommandRunner for EdgeRunner {
             fn source_catalog(&self, request: &CommandRequest) -> Result<CommandOutput, String> {
                 self.0.lock().unwrap().push(request.clone());
@@ -2661,6 +2690,11 @@ mod tests {
                     request.program == Path::new("/usr/bin/setfacl")
                         || request.program == Path::new("/fixture/systemctl")
                 );
+                if request.args.first().is_some_and(|arg| arg == "restart")
+                    && self.1.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err("simulated failure".into());
+                }
                 Ok(CommandOutput {
                     success: true,
                     stdout: String::new(),
@@ -2670,7 +2704,7 @@ mod tests {
                 })
             }
         }
-        let runner = EdgeRunner(Mutex::new(Vec::new()));
+        let runner = EdgeRunner(Mutex::new(Vec::new()), false.into());
         let config = edge_source::RepairConfig {
             installed_manifest: manifest_path,
             cache_root: temporary.path().join("source-cache"),
@@ -2681,6 +2715,122 @@ mod tests {
             runtime_dir: temporary.path().join("runtime"),
             systemctl: "/fixture/systemctl".into(),
         };
+        // A linked fetch changes the shared tracking ref before the canonical
+        // checkout can be advanced. First keep served assets identical, then
+        // publish changed ones. Neither fetch may select those bytes early.
+        let linked = temporary.path().join("linked");
+        git(
+            &root,
+            [
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                "HEAD",
+            ],
+            &HostRunner,
+        )
+        .unwrap();
+        for changed in [false, true] {
+            if changed {
+                std::fs::write(
+                    linked.join("edge/devcoordinator2-edge.mjs"),
+                    "candidate edge\n",
+                )
+                .unwrap();
+                std::fs::write(linked.join("console/index.html"), "candidate Console\n").unwrap();
+            } else {
+                std::fs::write(linked.join("tracked.txt"), "two\n").unwrap();
+            }
+            git(&linked, ["commit", "-qam", "candidate"], &HostRunner).unwrap();
+            git(
+                &linked,
+                ["push", "-q", remote.to_str().unwrap(), "HEAD:main"],
+                &HostRunner,
+            )
+            .unwrap();
+            git(&linked, ["fetch", "origin", "main"], &HostRunner).unwrap();
+            assert!(validate_live_checkout(&root, false, &HostRunner).is_err());
+            let location =
+                installed_location_owned(&config.installed_manifest, &runner, owner.0).unwrap();
+            let fetched = git(&linked, ["rev-parse", "HEAD"], &HostRunner).unwrap();
+            assert_eq!(location["requires_fast_forward"], true);
+            assert_eq!(location["checkout_commit"], head);
+            assert_eq!(location["fetched_commit"], fetched.trim());
+            assert_eq!(location["installed_source_commit"], head);
+            if !changed {
+                let tree = git(&linked, ["rev-parse", "HEAD^{tree}"], &HostRunner).unwrap();
+                let unrelated = git(
+                    &linked,
+                    ["commit-tree", tree.trim(), "-m", "unrelated"],
+                    &HostRunner,
+                )
+                .unwrap();
+                git(
+                    &linked,
+                    ["update-ref", "refs/remotes/origin/main", unrelated.trim()],
+                    &HostRunner,
+                )
+                .unwrap();
+                let conflict = edge_source::repair_host(&config, &runner, owner).unwrap_err();
+                assert!(
+                    conflict.contains(&head)
+                        && conflict.contains(unrelated.trim())
+                        && conflict.contains("maintenance-status")
+                );
+                assert!(!config.cache_root.exists());
+                git(
+                    &linked,
+                    ["update-ref", "refs/remotes/origin/main", fetched.trim()],
+                    &HostRunner,
+                )
+                .unwrap();
+                let lease = devcoordinator2_control::test_admission::begin_drain(
+                    &config.runtime_dir,
+                    "fixture installation",
+                )
+                .unwrap();
+                let conflict = edge_source::repair_host(&config, &runner, owner).unwrap_err();
+                assert!(conflict.contains(&head) && conflict.contains("verified pid"));
+                assert!(!config.cache_root.exists());
+                devcoordinator2_control::test_admission::end_drain(&lease).unwrap();
+                let old_environment = std::fs::read(&edge_env).unwrap();
+                let old_unit = std::fs::read(&unit).unwrap();
+                runner.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                let failed = edge_source::repair_host(&config, &runner, owner).unwrap_err();
+                assert!(failed.contains("restored"), "{failed}");
+                assert_eq!(std::fs::read(&edge_env).unwrap(), old_environment);
+                assert_eq!(std::fs::read(&unit).unwrap(), old_unit);
+            }
+            let repair = edge_source::repair_host(&config, &runner, owner).unwrap();
+            assert_eq!(repair.source_commit, head);
+            assert_eq!(
+                git(&root, ["rev-parse", "HEAD"], &HostRunner)
+                    .unwrap()
+                    .trim(),
+                head
+            );
+            assert_eq!(
+                std::fs::read_to_string(repair.source_checkout.join("console/index.html")).unwrap(),
+                "prior Console\n"
+            );
+            assert!(validate_live_checkout(&root, false, &HostRunner).is_err());
+        }
+        git(&root, ["merge", "--ff-only", "origin/main"], &HostRunner).unwrap();
+        let candidate = validate_live_checkout(&root, false, &HostRunner).unwrap();
+        assert_ne!(candidate, head);
+        let location =
+            installed_location_owned(&config.installed_manifest, &runner, owner.0).unwrap();
+        assert_eq!(location["requires_fast_forward"], false);
+        assert_eq!(location["checkout_commit"], candidate);
+        // Historical three-binary releases remain repairable after advance.
+        prior.binaries.truncate(3);
+        write_manifest(&config.installed_manifest, &prior, owner).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("console/index.html")).unwrap(),
+            "candidate Console\n"
+        );
+        runner.0.lock().unwrap().clear();
         let repaired = edge_source::repair_host(&config, &runner, owner).unwrap();
         assert_eq!(repaired.source_commit, head);
         assert_eq!(
@@ -2736,6 +2886,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("dirty.txt"), "dirty").unwrap();
+        assert!(edge_source::repair_host(&config, &runner, owner).is_err());
         assert!(
             validate_live_checkout(&root, false, &HostRunner)
                 .unwrap_err()

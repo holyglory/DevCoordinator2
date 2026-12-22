@@ -971,6 +971,14 @@ fn immutable(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 pub fn plan(config: &Config, path: &Path, runner: &dyn CommandRunner) -> Result<Value, String> {
     require_root()?;
+    let _window = crate::cutover::maintenance::Claim::acquire(
+        &config.runtime_dir,
+        (0, 0),
+        crate::cutover::maintenance::Operation::RuntimeReview,
+        None,
+        None,
+        None,
+    )?;
     let _guard = crate::cutover::edge_maintenance_guard(&config.runtime_dir)?;
     let plan = snapshot(config, runner)?;
     let reviewed = digest(&plan)?;
@@ -999,6 +1007,14 @@ fn apply_inner(
     if plan.schema != 1 || digest(&plan)? != reviewed {
         return Err("runtime reconciliation reviewed plan digest is stale".into());
     }
+    let _window = crate::cutover::maintenance::Claim::acquire(
+        &plan.config.runtime_dir,
+        (0, 0),
+        crate::cutover::maintenance::Operation::RuntimeReview,
+        None,
+        None,
+        Some(&plan.adopted_manifest.source_commit),
+    )?;
     let _guard = crate::cutover::edge_maintenance_guard(&plan.config.runtime_dir)?;
     let adopted_bytes = serde_json::to_vec_pretty(&plan.adopted_manifest)
         .map_err(|_| "adopted runtime manifest cannot be encoded")?;

@@ -30,6 +30,76 @@ draining work. If it finds an unrecognized entry, preserve it and verify its
 origin before retrying. Choosing another path alone cannot resolve an
 unrecognized entry left by an earlier attempt.
 
+### Plan around accepted work
+
+Before announcing a maintenance window, inspect the installed version, the
+proposed release and the tests still running. Use the reviewed tooling binary
+and repeat this read immediately before changing the shared checkout.
+Omit `--candidate-manifest` if the new binaries have yet to be built.
+
+```sh
+sudo devcoordinator2-tooling install maintenance-status \
+  --candidate-manifest "$candidate_manifest"
+```
+
+The report leaves test admission and all leases unchanged. It shows the
+current test count and up to 100 run IDs. Check `active_ids_complete` before
+relying on the list. A missing count means activity is unknown. A run's
+deadline is a ceiling. The activity receipt does not predict when it will
+finish. Check the named runs, active storage scans and pending feedback
+deliveries with their owners. Keep preparing independent work while starts
+are open. Tell owners when admission may close, which work will continue,
+the likely interruption and what remains uncertain. Give the Telegram agent
+the decision about sending a notification. The installer sends no messages.
+
+The following example allows up to 15 minutes for an idle opportunity.
+
+```sh
+sudo devcoordinator2-tooling install activate \
+  --candidate-manifest "$candidate_manifest" \
+  --candidate-acceptance "$candidate_acceptance" \
+  --wait-for-idle-seconds 900 --max-drain-seconds 60 --yes
+```
+
+* With `--wait-for-idle-seconds`, other projects can start work while the
+  installer observes activity. Zero requests an immediate idle check.
+  The installer rechecks the count under the same lock used by starts.
+  If a start wins the race or the wait expires with work active, activation
+  is postponed. It never fences the endpoint or stops either service.
+* On a continuously busy host, omit the idle wait and specify
+  `--max-drain-seconds` for the announced period in which new starts may
+  pause while accepted work finishes. If work remains at that limit, the
+  installer releases its own admission lease before returning failure.
+  Accepted jobs and their cleanup continue on the previous release.
+  Neither option interrupts an accepted job or imposes a timeout on the
+  subsequent backup, migration, verification or recovery.
+* Without either option, activation retains its existing behavior. It
+  closes admission after preparation and waits for every accepted test.
+
+Follow the original installer using the same read-only report. During a
+bounded wait, `wait_deadline_at_ms` is the current deadline. Times use UTC
+Unix milliseconds. The report separates open preparation, the closed drain
+and the switch after quiescence. `estimated_switch_ms` uses the last verified
+switch observed since boot, including checks before reopening. It cannot
+predict the duration of a particular HTTP interruption. A missing estimate
+means no measurement is available. If the estimate is exceeded, report the
+delay and keep following the original transaction. After a successful
+switch, check the installed version, reopening time, endpoint, ordinary
+admission and the original pending requests. Reopening alone cannot show
+which callers reconnected or whether a particular delivery succeeded.
+
+If another operation owns the window, preserve its checkout, leases and
+transaction. The report identifies the operation, verified process ID,
+release commits and a transaction path digest when available. It never
+infers a person from a process ID. Wait for the original result, then
+recheck the report and the running edge. An interrupted or unverified
+transaction needs inspection with its original private evidence. Use the
+recovery procedure below if applicable. Never delete its marker or begin
+a competing installation. After postponement, retain any created transaction
+and choose a fresh transaction directory for a new attempt.
+
+### Activate a qualified candidate
+
 `install activate --candidate-manifest FILE --candidate-acceptance FILE --yes`
 requires a root-owned mode-0600 acceptance receipt tied to the exact source
 commit, all four binary hashes and completed workspace, skills, root acceptance,
@@ -76,6 +146,32 @@ updates the edge's exact source paths, and restarts only the edge. It does not
 activate v3, change the daemon or close test admission. Verify the restored
 Console/API journey afterward; an active edge alone does not prove that journey.
 Missing or changed prior source, binaries or private bindings refuse repair.
+
+A fetch in a linked worktree can advance the shared `origin/main` while the
+canonical checkout still serves the installed release. `install location`
+then reports the installed, checkout and fetched commits separately, with
+`requires_fast_forward` set. This preparation path requires clean `main`
+at the verified installed commit and a proven fast-forward to the fetched
+commit. An unrelated history, dirty source or unverified release stops it.
+Run the same edge-only repair **before** advancing the canonical checkout,
+even if the new gateway and Console files appear identical. Check the
+actual running Node script, `EDGE_CONSOLE_DIR`, source revision, served
+assets and both allowed and denied test URL requests. Recheck installation
+ownership, then fast-forward only to the reviewed commit. Run strict
+preflight again. Building, activating and starting the daemon still require
+clean current `main` matching fetched `origin/main`.
+
+If switching to the pin fails, the installer can restore the old binding
+only while its gateway and Console still match the installed release.
+It refuses to reselect a canonical checkout that now contains different
+files. After any failed repair, check the actual serving process and URLs
+before continuing.
+
+The installed HTTPS renewal hook can use that exact verified detached source.
+It checks the installed binaries, retained files, service unit, Console path
+and revision. A failed renewal restores the prior certificate and key using
+the existing private recovery procedure. After the switch verify the new
+served certificate and access behavior and retain failure evidence.
 
 ## Keep test URLs available during a PostgreSQL upgrade
 

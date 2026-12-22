@@ -33,6 +33,7 @@ use crate::install::{
 
 #[path = "cutover/finalize.rs"]
 mod finalize;
+pub mod maintenance;
 #[path = "cutover/native_recovery.rs"]
 mod native_recovery;
 mod native_window;
@@ -379,7 +380,7 @@ impl Default for HostCutoverConfig {
 impl HostCutoverConfig {
     fn require_new_transaction(&self) -> Result<(), String> {
         match self.transaction_dir.symlink_metadata() {
-            Ok(_) => Err("cutover transaction directory already exists".to_owned()),
+            Ok(_) => Err("cutover transaction directory already exists. Preserve it and inspect install maintenance-status and the original transaction. Wait for any active owner, recover an interrupted switch before retrying and select a fresh directory for a new operation.".to_owned()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("cannot inspect cutover transaction: {error}")),
         }
@@ -477,6 +478,8 @@ pub struct HostCutover {
     prior_edge_source: Option<install::edge_source::PinnedSource>,
     serving_edge: Option<native_window::ServingEdge>,
     cancellation: Option<native_window::Cancellation>,
+    policy: maintenance::Policy,
+    window: Option<maintenance::Window>,
     #[cfg(feature = "selftest-fixtures")]
     rehearsal_inputs: bool,
     #[cfg(feature = "selftest-fixtures")]
@@ -484,6 +487,10 @@ pub struct HostCutover {
 }
 
 impl HostCutover {
+    pub fn set_maintenance_policy(&mut self, policy: maintenance::Policy) {
+        self.policy = policy;
+    }
+
     pub fn new(config: HostCutoverConfig, runner: Arc<dyn CommandRunner>) -> Result<Self, String> {
         Self::new_owned(config, runner, (0, 0))
     }
@@ -535,6 +542,12 @@ impl HostCutover {
         };
         // Verify fixture containment before opening the state directory.
         config.check_transaction_state(expected_owner)?;
+        maintenance::check_available(
+            &config,
+            runner.as_ref(),
+            expected_owner.0,
+            &manifest.source_commit,
+        )?;
         config
             .postgres
             .verify_binaries(runner.as_ref(), expected_owner)?;
@@ -692,6 +705,8 @@ impl HostCutover {
             prior_edge_source: None,
             serving_edge: None,
             cancellation: None,
+            policy: Default::default(),
+            window: None,
             #[cfg(feature = "selftest-fixtures")]
             rehearsal_inputs: fixture_only,
             #[cfg(feature = "selftest-fixtures")]
@@ -1088,20 +1103,93 @@ impl CutoverAdapter for HostCutover {
     type InstallationSnapshot = InstallationSnapshot;
 
     fn close_admission(&mut self) -> Result<Self::Drain, String> {
-        // Check for state drift since construction. The transaction itself
-        // can now contain this adapter's retained source or diagnostics.
-        self.config.check_transaction_state(self.expected_owner)?;
-        self.verify_candidate_binaries()?;
-        match self.config.installed_manifest.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => self.retain_prior_edge_source()?,
+        use maintenance::Phase;
+        let mut window = maintenance::Window::new(self)?;
+        let mut postponed = false;
+        let preparation = (|| {
+            self.config.check_transaction_state(self.expected_owner)?;
+            self.verify_candidate_binaries()?;
+            let mut idle_deadline = None;
+            if let Some(seconds) = self.policy.wait_for_idle_seconds {
+                window.phase(Phase::WaitingForIdle)?;
+                idle_deadline = window.deadline(Some(seconds));
+                if !wait_for_zero_activity(&self.config.runtime_dir, idle_deadline)? {
+                    postponed = true;
+                    return Err("maintenance postponed before closing admission. Accepted work continues. Check install maintenance-status and choose a new window.".into());
+                }
+                window.phase(Phase::Preparing)?;
+                // No retained source, transaction, or admission lease was
+                // created while waiting. All mutable inputs need fresh proof.
+                self.config.require_new_transaction()?;
+                self.config.check_transaction_state(self.expected_owner)?;
+                let observed = read_and_verify_manifest_owned(
+                    &self.config.candidate_manifest,
+                    self.runner.as_ref(),
+                    self.expected_owner.0,
+                )?;
+                let checkout = install::validate_live_checkout(
+                    Path::new(&self.manifest.source_root),
+                    false,
+                    self.runner.as_ref(),
+                )?;
+                if observed != self.manifest || checkout != self.manifest.source_commit {
+                    return Err(format!(
+                        "candidate changed during open preparation (requested {}, checkout {}). Recheck install maintenance-status and qualify the current release.",
+                        self.manifest.source_commit, checkout
+                    ));
+                }
+                if self.verify_acceptance_proof()? != self.acceptance_sha256 {
+                    return Err(
+                        "candidate acceptance changed during maintenance preparation".into(),
+                    );
+                }
+            }
+            match self.config.installed_manifest.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => self.retain_prior_edge_source()?,
+            }
+            self.bind_native_edge()?;
+            let Some(drain) =
+                try_begin_drain(&self.config.runtime_dir, self.expected_owner, idle_deadline)?
+            else {
+                postponed = true;
+                return Err("maintenance postponed because admission changed during preparation. Preserve the transaction and retry with a fresh transaction after checking install maintenance-status.".into());
+            };
+            if let Err(error) = window.phase(Phase::Draining) {
+                return Err(combine(error, "reopen admission", end_drain(&drain)));
+            }
+            Ok(drain)
+        })();
+        match preparation {
+            Ok(drain) => {
+                self.window = Some(window);
+                Ok(drain)
+            }
+            Err(error) => Err(combine(
+                error,
+                "report maintenance outcome",
+                window.phase(if postponed {
+                    Phase::Postponed
+                } else {
+                    Phase::Failed
+                }),
+            )),
         }
-        self.bind_native_edge()?;
-        begin_drain(&self.config.runtime_dir, self.expected_owner)
     }
 
     fn wait_for_quiescence(&mut self, _drain: &Self::Drain) -> Result<(), String> {
-        wait_for_zero_activity(&self.config.runtime_dir)?;
+        let window = self
+            .window
+            .as_mut()
+            .ok_or("installer window is unavailable")?;
+        if !wait_for_zero_activity(
+            &self.config.runtime_dir,
+            window.deadline(self.policy.max_drain_seconds),
+        )? {
+            window.phase(maintenance::Phase::Postponed)?;
+            return Err("maintenance postponed at the drain limit before shutdown. Accepted work continues. Check install maintenance-status before choosing a fresh transaction.".into());
+        }
+        window.phase(maintenance::Phase::Switching)?;
         self.verify_candidate_binaries()?;
         // A drain can be long. Recheck the static bindings and running process
         // before any socket or service change would require recovery.
@@ -1758,7 +1846,12 @@ impl CutoverAdapter for HostCutover {
     }
 
     fn reopen_admission(&mut self, drain: Self::Drain) -> Result<(), String> {
-        end_drain(&drain)
+        let window = self.window.take();
+        end_drain(&drain)?;
+        if let Some(window) = window {
+            window.reopened(self.admitted && !self.fenced)?;
+        }
+        Ok(())
     }
 }
 
@@ -1997,6 +2090,26 @@ pub fn recover_host(
     let invalid_target = |error| format!("recovery target invalid: {error}");
     let snapshot =
         read_snapshot(&config.transaction_dir, expected_owner.0).map_err(invalid_target)?;
+    let _window = maintenance::Claim::acquire(
+        &config.runtime_dir,
+        expected_owner,
+        maintenance::Operation::Recovery,
+        Some(&config.transaction_dir),
+        None,
+        Some(&snapshot.candidate_commit),
+    )?;
+    let receipt = recover_transaction(config, runner, expected_owner, snapshot)?;
+    maintenance::recovered(config, expected_owner)?;
+    Ok(receipt)
+}
+
+fn recover_transaction(
+    config: &RecoveryConfig,
+    runner: &dyn CommandRunner,
+    expected_owner: (u32, u32),
+    snapshot: InstallationSnapshot,
+) -> Result<RecoveryReceipt, String> {
+    let invalid_target = |error| format!("recovery target invalid: {error}");
     let mut bound_config = config.clone();
     if let Some(source) =
         source_handoff::recovery_source(&config.transaction_dir, &snapshot, expected_owner.0)?
@@ -2299,10 +2412,12 @@ fn restore_socket(runtime_dir: &Path, socket_path: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// TLS maintenance shares the installer admission boundary. The returned file
+/// TLS maintenance shares the installer admission boundary. The returned guard
 /// holds the existing lock until replacement, verification, and any rollback
 /// finish; a drain marker keeps maintenance refused throughout cutover/recovery.
-pub(crate) fn edge_maintenance_guard(runtime_dir: &Path) -> Result<File, String> {
+pub(crate) fn edge_maintenance_guard(
+    runtime_dir: &Path,
+) -> Result<maintenance::MaintenanceLock, String> {
     std::fs::create_dir_all(runtime_dir)
         .map_err(|_| "cannot access the existing installation admission boundary")?;
     let lock = unix_fs::open(
@@ -2312,18 +2427,26 @@ pub(crate) fn edge_maintenance_guard(runtime_dir: &Path) -> Result<File, String>
     )
     .map(File::from)
     .map_err(|_| "cannot open the existing installation admission boundary")?;
-    unix_fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| "TLS maintenance is deferred while installation admission is busy; retry the renewal deploy hook after it completes")?;
+    let lock = maintenance::MaintenanceLock::acquire(lock)
+        .map_err(|_| "installation admission is busy. Check install maintenance-status and retry this operation after the current start or maintenance step finishes.")?;
     // Refuse even an unfinished stale drain. Only the reviewed installation or
     // recovery path may retire that lease; renewal never deletes its evidence.
     match runtime_dir.join(DRAIN_FILE).symlink_metadata() {
-        Ok(_) => Err("TLS maintenance is deferred while installation or recovery is in progress; retry the renewal deploy hook after recovery completes".into()),
+        Ok(_) => Err("installation or recovery is in progress or unfinished. Check install maintenance-status and preserve the existing transaction.".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(lock),
         Err(_) => Err("cannot inspect the existing installation admission boundary".into()),
     }
 }
 
 fn begin_drain(runtime_dir: &Path, owner: (u32, u32)) -> Result<HostDrain, String> {
+    try_begin_drain(runtime_dir, owner, None)?.ok_or("test admission is busy".into())
+}
+
+fn try_begin_drain(
+    runtime_dir: &Path,
+    owner: (u32, u32),
+    idle_deadline: Option<std::time::Instant>,
+) -> Result<Option<HostDrain>, String> {
     std::fs::create_dir_all(runtime_dir)
         .map_err(|error| format!("cannot create runtime directory: {error}"))?;
     let lock_path = runtime_dir.join(LOCK_FILE);
@@ -2334,14 +2457,39 @@ fn begin_drain(runtime_dir: &Path, owner: (u32, u32)) -> Result<HostDrain, Strin
     )
     .map(File::from)
     .map_err(|error| format!("cannot open test admission lock: {error}"))?;
-    unix_fs::flock(&lock, FlockOperation::LockExclusive)
-        .map_err(|error| format!("cannot lock test admission: {error}"))?;
+    if let Some(deadline) = idle_deadline {
+        // The atomic receipt rename can wake us just before the finishing
+        // worker releases its start guard. Use only the original wait budget.
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            match unix_fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(backoff.min(left));
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(format!("cannot lock test admission: {error}")),
+            }
+        }
+    } else {
+        unix_fs::flock(&lock, FlockOperation::LockExclusive)
+            .map_err(|error| format!("cannot lock test admission: {error}"))?;
+    }
     let drain_path = runtime_dir.join(DRAIN_FILE);
     if let Some(document) = read_json_file(&drain_path)? {
         if lease_is_live(&document) {
-            return Err("another live test drain already exists".to_owned());
+            return Err(maintenance::legacy_conflict(&document, None, None));
         }
         remove_file_if_present(&drain_path)?;
+    }
+    if idle_deadline.is_some() && read_activity_count(runtime_dir)? != 0 {
+        unix_fs::flock(&lock, FlockOperation::Unlock)
+            .map_err(|error| format!("cannot unlock test admission: {error}"))?;
+        return Ok(None);
     }
     let process_start = process_start(std::process::id())
         .ok_or_else(|| "cannot identify installer process for drain lease".to_owned())?;
@@ -2362,10 +2510,10 @@ fn begin_drain(runtime_dir: &Path, owner: (u32, u32)) -> Result<HostDrain, Strin
     )?;
     unix_fs::flock(&lock, FlockOperation::Unlock)
         .map_err(|error| format!("cannot unlock test admission: {error}"))?;
-    Ok(HostDrain {
+    Ok(Some(HostDrain {
         runtime_dir: runtime_dir.to_owned(),
         nonce,
-    })
+    }))
 }
 
 fn end_drain(drain: &HostDrain) -> Result<(), String> {
@@ -2386,13 +2534,18 @@ fn end_drain(drain: &HostDrain) -> Result<(), String> {
         == Some(&drain.nonce)
     {
         remove_file_if_present(&path)?;
+    } else {
+        return Err("test admission ownership changed. Preserve the current lease and inspect install maintenance-status.".into());
     }
     unix_fs::flock(&lock, FlockOperation::Unlock)
         .map_err(|error| format!("cannot unlock test admission: {error}"))
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_zero_activity(runtime_dir: &Path) -> Result<(), String> {
+fn wait_for_zero_activity(
+    runtime_dir: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, String> {
     let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if raw < 0 {
         return Err(format!(
@@ -2412,7 +2565,27 @@ fn wait_for_zero_activity(runtime_dir: &Path) -> Result<(), String> {
     }
     loop {
         if read_activity_count(runtime_dir)? == 0 {
-            return Ok(());
+            return Ok(true);
+        }
+        if let Some(end) = deadline {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            let mut poll = libc::pollfd {
+                fd: descriptor.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: the single pollfd and the owned inotify fd remain live.
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 || poll.revents & libc::POLLIN == 0 {
+                return Err("cannot wait for the test activity deadline".into());
+            }
         }
         let mut events = [0u8; 65_536];
         let read = unsafe {
@@ -2432,7 +2605,10 @@ fn wait_for_zero_activity(runtime_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn wait_for_zero_activity(_runtime_dir: &Path) -> Result<(), String> {
+fn wait_for_zero_activity(
+    _runtime_dir: &Path,
+    _deadline: Option<std::time::Instant>,
+) -> Result<bool, String> {
     Err("live cutover is supported only on Linux".to_owned())
 }
 
@@ -4178,6 +4354,261 @@ mod tests {
     }
 
     #[test]
+    fn concrete_host_adapter_plans_around_accepted_work_and_postpones_before_shutdown() {
+        let world = host_world();
+        let runner = Arc::new(HostFake {
+            commit: world.commit.clone(),
+            fragment: world.config.daemon_unit_path.clone(),
+            ..HostFake::default()
+        });
+        let config = &world.config;
+        let runtime = &config.runtime_dir;
+        let status = || {
+            maintenance::status(
+                config,
+                Some(&config.candidate_manifest),
+                runner.as_ref(),
+                world.expected_owner.0,
+            )
+            .unwrap()
+        };
+        let admission =
+            devcoordinator2_control::test_admission::TestAdmission::new(runtime).unwrap();
+        admission
+            .start_guard()
+            .unwrap()
+            .started("long-test", "fixture-unit")
+            .unwrap();
+        let before = status();
+        assert_eq!(before["active_count"], 1);
+        assert_eq!(before["installed_commit"], "b".repeat(40));
+        assert_eq!(before["requested_commit"], world.commit);
+        assert!(before["estimated_job_completion_at_ms"].is_null());
+        assert!(before["maintenance"].is_null());
+        assert!(!runtime.join("installer-window.lock").exists());
+        let database = Connection::open(&config.database_path).unwrap();
+        database.execute_batch("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES('second','/fixture/second','second','2026',1,'2026');
+            INSERT INTO releases(release_id,repository_id,seq,name,kind,status,requested_at,created_at,created_by,updated_at)
+            VALUES('pending','second',1,'feedback','preview','requested','2026','2026','fixture','2026')").unwrap();
+        drop(database);
+        let pending = || {
+            open_database_read_only(&config.database_path)
+                .unwrap()
+                .query_row(
+                    "SELECT status FROM releases WHERE release_id='pending'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let mut host =
+            HostCutover::new_owned(config.clone(), runner.clone(), world.expected_owner).unwrap();
+        host.set_maintenance_policy(maintenance::Policy {
+            wait_for_idle_seconds: Some(0),
+            max_drain_seconds: None,
+        });
+        let error = activate(&mut host).unwrap_err();
+        assert!(error.contains("postponed before closing"), "{error}");
+        assert!(!config.transaction_dir.exists());
+        assert!(!runtime.join(DRAIN_FILE).exists());
+        assert_eq!(status()["maintenance"]["phase"], "postponed");
+        assert_eq!(pending(), "requested");
+        // Even when a test starts after the last open-admission observation,
+        // the acquisition checks the exact receipt again under the same lock.
+        assert!(
+            try_begin_drain(
+                runtime,
+                world.expected_owner,
+                Some(std::time::Instant::now())
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut bounded = config.clone();
+        bounded.transaction_dir = world._temporary.path().join("bounded");
+        let mut bounded =
+            HostCutover::new_owned(bounded, runner.clone(), world.expected_owner).unwrap();
+        bounded.set_maintenance_policy(maintenance::Policy {
+            wait_for_idle_seconds: None,
+            max_drain_seconds: Some(1),
+        });
+        let started = std::time::Instant::now();
+        let error = activate(&mut bounded).unwrap_err();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        assert!(error.contains("drain limit"), "{error}");
+        let resumed = status();
+        assert_eq!(resumed["maintenance"]["phase"], "postponed");
+        assert!(resumed["maintenance"]["reopened_at_ms"].is_u64());
+        assert_eq!(resumed["test_admission_closed"], false);
+        assert_eq!(resumed["active_count"], 1);
+        assert_eq!(pending(), "requested");
+        assert!(
+            !runner
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.program == config.ss
+                    || r.args.first().is_some_and(|a| a == "stop" || a == "--mode"))
+        );
+        host.set_maintenance_policy(maintenance::Policy {
+            wait_for_idle_seconds: Some(15),
+            max_drain_seconds: Some(1),
+        });
+        let wait_for_notice = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                let observed = status();
+                if observed["maintenance"]["phase"] == "waiting_for_idle" {
+                    assert!(observed["wait_deadline_at_ms"].is_u64());
+                    assert_eq!(observed["test_admission_closed"], false);
+                    assert_eq!(observed["owner"]["operation"], "activation");
+                    assert!(observed["maintenance"]["closed_at_ms"].is_null());
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no maintenance notice"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        // A release can be replaced while ordinary jobs are still admitted.
+        // Observe the original request fail before any drain or service stop.
+        let mut replacement = host.manifest.clone();
+        replacement.built_at = "different build".into();
+        let error = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| activate(&mut host));
+            wait_for_notice();
+            install::write_manifest(
+                &config.candidate_manifest,
+                &replacement,
+                world.expected_owner,
+            )
+            .unwrap();
+            admission.finished("long-test").unwrap();
+            waiting.join().unwrap()
+        })
+        .unwrap_err();
+        assert!(error.contains("candidate changed"), "{error}");
+        assert!(!config.transaction_dir.exists());
+        assert!(!runtime.join(DRAIN_FILE).exists());
+        assert_eq!(status()["maintenance"]["phase"], "failed");
+        install::write_manifest(
+            &config.candidate_manifest,
+            &host.manifest,
+            world.expected_owner,
+        )
+        .unwrap();
+        admission
+            .start_guard()
+            .unwrap()
+            .started("long-test", "fixture-unit")
+            .unwrap();
+        let drain = std::thread::scope(|scope| {
+            let prepared = scope.spawn(|| host.close_admission());
+            wait_for_notice();
+            admission
+                .start_guard()
+                .unwrap()
+                .started("second-package", "private-unit")
+                .unwrap();
+            let updated = status();
+            assert_eq!(
+                updated["active_run_ids"],
+                serde_json::json!(["long-test", "second-package"])
+            );
+            assert!(!updated.to_string().contains("private-unit"));
+            admission.finished("long-test").unwrap();
+            assert!(!runtime.join(DRAIN_FILE).exists());
+            admission.finished("second-package").unwrap();
+            prepared.join().unwrap()
+        })
+        .unwrap();
+        assert!(admission.start_guard().is_err());
+        assert_eq!(status()["maintenance"]["phase"], "draining");
+        let result = activate_drained(&mut host, &drain);
+        host.reopen_admission(drain).unwrap();
+        result.unwrap();
+        let completed = status();
+        assert_eq!(completed["maintenance"]["phase"], "reopened");
+        assert!(completed["maintenance"]["last_verified_switch_ms"].is_u64());
+        assert!(completed["owner"].is_null());
+        assert_eq!(completed["test_admission_closed"], false);
+        admission
+            .start_guard()
+            .unwrap()
+            .started("next", "unit")
+            .unwrap();
+        admission.finished("next").unwrap();
+        assert_eq!(pending(), "requested");
+    }
+
+    #[test]
+    fn concrete_host_adapter_preserves_accepted_work_and_reports_the_installation_owner() {
+        let world = host_world();
+        let runner = Arc::new(HostFake {
+            commit: world.commit.clone(),
+            fragment: world.config.daemon_unit_path.clone(),
+            ..HostFake::default()
+        });
+        let mut first =
+            HostCutover::new_owned(world.config.clone(), runner.clone(), world.expected_owner)
+                .unwrap();
+        let runtime = &world.config.runtime_dir;
+        let tests = devcoordinator2_control::test_admission::TestAdmission::new(runtime).unwrap();
+        tests
+            .start_guard()
+            .unwrap()
+            .started("long-test", "unit")
+            .unwrap();
+        let drain = first.close_admission().unwrap();
+        let original = std::fs::read(runtime.join(DRAIN_FILE)).unwrap();
+        assert!(tests.start_guard().is_err());
+        let mut competing = world.config.clone();
+        competing.transaction_dir = world._temporary.path().join("competing");
+        let refusal =
+            HostCutover::new_owned(competing.clone(), runner.clone(), world.expected_owner)
+                .and_then(|mut host| activate(&mut host))
+                .unwrap_err();
+        assert_eq!(std::fs::read(runtime.join(DRAIN_FILE)).unwrap(), original);
+        assert_eq!(tests.accepted_activity_count().unwrap(), 1);
+        first.reopen_admission(drain).unwrap();
+        tests
+            .start_guard()
+            .unwrap()
+            .started("pending-package", "other-unit")
+            .unwrap();
+        tests.finished("long-test").unwrap();
+        tests.finished("pending-package").unwrap();
+        assert!(
+            refusal.contains(&world.commit)
+                && refusal.contains(&std::process::id().to_string())
+                && refusal.contains("activation")
+                && refusal.contains("wait"),
+            "{refusal}"
+        );
+        assert!(!competing.transaction_dir.exists());
+        let stale = serde_json::json!({"schema":1,"pid":u32::MAX,"process_start":"42","reason":"private-do-not-repeat","nonce":"do-not-repeat"});
+        std::fs::write(runtime.join(DRAIN_FILE), stale.to_string()).unwrap();
+        let notice =
+            maintenance::status(&world.config, None, runner.as_ref(), world.expected_owner.0)
+                .unwrap();
+        assert_eq!(notice["stale_drain"], true);
+        assert!(notice["owner"].is_null());
+        assert!(notice["verified_drain_pid"].is_null());
+        assert!(!notice.to_string().contains("do-not-repeat"));
+        assert_eq!(
+            read_json_file(&runtime.join(DRAIN_FILE)).unwrap(),
+            Some(stale)
+        );
+        let mut recovered =
+            HostCutover::new_owned(competing, runner, world.expected_owner).unwrap();
+        activate(&mut recovered).unwrap();
+        assert!(!runtime.join(DRAIN_FILE).exists());
+    }
+
+    #[test]
     fn concrete_host_adapter_installs_verified_files_and_commits_snapshot() {
         let mut world = host_world();
         let transactions = world
@@ -4852,6 +5283,8 @@ mod tests {
         // the final fence unlink. No old installation may be restored now.
         successful.retain_activation_commit(&prepared).unwrap();
         end_drain(&drain).unwrap();
+        // The simulated process no longer owns the maintenance window.
+        successful.window.take();
         let recovery = RecoveryConfig {
             transaction_dir: successful.config.transaction_dir.clone(),
             runtime_dir: successful.config.runtime_dir.clone(),

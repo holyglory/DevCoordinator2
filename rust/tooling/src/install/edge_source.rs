@@ -1,6 +1,15 @@
 //! Source-owned edge repair and the exact source retained for pre-admission rollback.
 use super::*;
 
+/// Require a single literal binding. The general instance parser can collapse
+/// duplicate entries and cannot prove which path an edge service will see.
+pub(crate) fn exact_binding(text: &str, key: &str, value: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, _)| name.trim() == key)
+        .eq([(key, value)])
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinnedSource {
@@ -200,15 +209,45 @@ fn source_hash<R: CommandRunner + ?Sized>(
 }
 
 pub fn verify<R: CommandRunner + ?Sized>(source: &PinnedSource, runner: &R) -> Result<(), String> {
+    verify_for(source, Checkout::Current, runner)
+}
+
+#[derive(Clone, Copy)]
+enum Checkout {
+    Current,
+    Installed,
+}
+
+impl Checkout {
+    fn check<R: CommandRunner + ?Sized>(
+        self,
+        repository: &Path,
+        commit: &str,
+        runner: &R,
+    ) -> Result<(), String> {
+        match self {
+            Self::Current => validate_live_checkout(repository, false, runner).map(|_| ()),
+            Self::Installed => installed_checkout(repository, commit, runner).map(|_| ()),
+        }
+    }
+}
+
+fn verify_for<R: CommandRunner + ?Sized>(
+    source: &PinnedSource,
+    checkout: Checkout,
+    runner: &R,
+) -> Result<(), String> {
     if source.schema != 1 {
         return Err("unsupported pinned edge source binding".into());
     }
     validate_commit(&source.source_commit)?;
     physical(&source.repository)?;
     physical(&source.checkout)?;
-    validate_live_checkout(&source.repository, false, runner).map_err(|error| {
-        format!("Console source binding is unverified; prior source was preserved: {error}")
-    })?;
+    checkout
+        .check(&source.repository, &source.source_commit, runner)
+        .map_err(|error| {
+            format!("Console source binding is unverified; prior source was preserved: {error}")
+        })?;
     if !git(&source.checkout, ["branch", "--show-current"], runner)?
         .trim()
         .is_empty()
@@ -249,9 +288,19 @@ pub fn prepare<R: CommandRunner + ?Sized>(
     owner: (u32, u32),
     runner: &R,
 ) -> Result<PinnedSource, String> {
+    prepare_for(manifest, cache, owner, Checkout::Current, runner)
+}
+
+fn prepare_for<R: CommandRunner + ?Sized>(
+    manifest: &InstallManifest,
+    cache: &Path,
+    owner: (u32, u32),
+    requirement: Checkout,
+    runner: &R,
+) -> Result<PinnedSource, String> {
     validate_commit(&manifest.source_commit)?;
     let repository = physical(Path::new(&manifest.source_root))?;
-    validate_live_checkout(&repository, false, runner)?;
+    requirement.check(&repository, &manifest.source_commit, runner)?;
     if !cache.is_absolute()
         || cache
             .components()
@@ -304,7 +353,39 @@ pub fn prepare<R: CommandRunner + ?Sized>(
         checkout,
         source_commit: manifest.source_commit.clone(),
     };
-    verify(&source, runner)?;
+    verify_for(&source, requirement, runner)?;
+    Ok(source)
+}
+
+/// Inspect only the installer's exact retained source. A renewal must never
+/// create, repair or select a checkout from the unit it is validating.
+pub(crate) fn retained<R: CommandRunner + ?Sized>(
+    manifest: &InstallManifest,
+    cache: &Path,
+    owner: u32,
+    runner: &R,
+) -> Result<PinnedSource, String> {
+    let checkout = cache.join(&manifest.source_commit);
+    for path in [cache, &checkout] {
+        physical(path)?;
+        let metadata = path
+            .symlink_metadata()
+            .map_err(|_| "retained source is unavailable")?;
+        if !metadata.is_dir() || metadata.uid() != owner {
+            return Err("retained source is not installation-owned".into());
+        }
+    }
+    if validate_regular(&checkout.join(".git"), false)?.uid() != owner {
+        return Err("unverified retained Git pointer".into());
+    }
+    let source = PinnedSource {
+        schema: 1,
+        repository: physical(Path::new(&manifest.source_root))?,
+        source_commit: manifest.source_commit.clone(),
+        source_sha256: source_hash(&checkout, &manifest.source_commit, runner)?,
+        checkout,
+    };
+    verify_for(&source, Checkout::Installed, runner)?;
     Ok(source)
 }
 
@@ -316,12 +397,18 @@ pub fn bind<R: CommandRunner + ?Sized>(
     owner: u32,
     runner: &R,
 ) -> Result<(), String> {
-    verify(source, runner)?;
-    let metadata = validate_regular(unit, false)?;
-    if metadata.uid() != owner {
-        return Err("edge unit is not installation-owned".into());
-    }
-    let text = read_template(unit)?;
+    bind_for(
+        source,
+        unit,
+        environment,
+        edge_account,
+        owner,
+        Checkout::Current,
+        runner,
+    )
+}
+
+pub(crate) fn pinned_unit(source: &PinnedSource, text: &str) -> Result<String, String> {
     let original = format!(
         "ExecStart=/usr/bin/node {}/edge/devcoordinator2-edge.mjs",
         source.repository.display()
@@ -349,17 +436,35 @@ pub fn bind<R: CommandRunner + ?Sized>(
     if found != 1 {
         return Err("edge unit has no single exact source command".into());
     }
+    Ok(format!("{}\n", lines.join("\n")))
+}
+
+fn bind_for<R: CommandRunner + ?Sized>(
+    source: &PinnedSource,
+    unit: &Path,
+    environment: &Path,
+    edge_account: &str,
+    owner: u32,
+    requirement: Checkout,
+    runner: &R,
+) -> Result<(), String> {
+    verify_for(source, requirement, runner)?;
+    let metadata = validate_regular(unit, false)?;
+    if metadata.uid() != owner {
+        return Err("edge unit is not installation-owned".into());
+    }
+    let text = pinned_unit(source, &read_template(unit)?)?;
     ensure_edge_source_access(&source.checkout, edge_account, runner)?;
     let console = path_text(&source.checkout.join("console"))?;
     set_owned_edge_env_value(environment, "EDGE_CONSOLE_DIR", &console, owner)?;
     configure_edge_source_revision(environment, &source.source_commit, owner)?;
     atomic_file(
         unit,
-        format!("{}\n", lines.join("\n")).as_bytes(),
+        text.as_bytes(),
         metadata.mode() & 0o777,
         Some((metadata.uid(), metadata.gid())),
     )?;
-    verify(source, runner)
+    verify_for(source, requirement, runner)
 }
 
 pub fn repair_host<R: CommandRunner>(
@@ -379,39 +484,138 @@ pub fn repair_host<R: CommandRunner>(
     let before = hash_file(&config.installed_manifest)?;
     let manifest =
         read_and_verify_prior_manifest_owned(&config.installed_manifest, runner, owner.0)?;
-    let source = prepare(&manifest, &config.cache_root, owner, runner)?;
+    let _window = crate::cutover::maintenance::Claim::acquire(
+        &config.runtime_dir,
+        owner,
+        crate::cutover::maintenance::Operation::EdgeRepair,
+        None,
+        Some(&manifest.source_commit),
+        Some(&manifest.source_commit),
+    )?;
+    let source = prepare_for(
+        &manifest,
+        &config.cache_root,
+        owner,
+        Checkout::Installed,
+        runner,
+    )?;
     let _guard = crate::cutover::edge_maintenance_guard(&config.runtime_dir)?;
     if hash_file(&config.installed_manifest)? != before {
         return Err("installation changed during edge source preparation".into());
     }
-    bind(
-        &source,
-        &config.edge_unit_path,
-        &config.edge_env,
-        &config.edge_account,
-        owner.0,
-        runner,
-    )?;
-    run_required(
-        runner,
-        &config.systemctl,
-        &["daemon-reload"],
-        "reload exact edge source binding",
-    )?;
-    run_required(
-        runner,
-        &config.systemctl,
-        &["restart", &config.edge_unit],
-        "restart matching installed edge",
-    )?;
-    run_required(
-        runner,
-        &config.systemctl,
-        &["is-active", "--quiet", &config.edge_unit],
-        "verify matching installed edge",
-    )?;
-    read_and_verify_prior_manifest_owned(&config.installed_manifest, runner, owner.0)?;
-    verify(&source, runner)?;
+    let unit = read_template(&config.edge_unit_path)?;
+    let env = read_template(&config.edge_env)?;
+    let unit_meta = validate_regular(&config.edge_unit_path, false)?;
+    let env_meta = validate_regular(&config.edge_env, false)?;
+    if unit_meta.uid() != owner.0
+        || env_meta.uid() != owner.0
+        || unit_meta.mode() & 0o022 != 0
+        || env_meta.mode() & 0o027 != 0
+    {
+        return Err("unverified prior edge bindings".into());
+    }
+    let restart = || -> Result<(), String> {
+        run_required(
+            runner,
+            &config.systemctl,
+            &["daemon-reload"],
+            "reload exact edge source binding",
+        )?;
+        run_required(
+            runner,
+            &config.systemctl,
+            &["restart", &config.edge_unit],
+            "restart matching installed edge",
+        )?;
+        run_required(
+            runner,
+            &config.systemctl,
+            &["is-active", "--quiet", &config.edge_unit],
+            "verify matching installed edge",
+        )
+    };
+    let mut switching = false;
+    let outcome = (|| {
+        bind_for(
+            &source,
+            &config.edge_unit_path,
+            &config.edge_env,
+            &config.edge_account,
+            owner.0,
+            Checkout::Installed,
+            runner,
+        )?;
+        switching = true;
+        restart()?;
+        if read_and_verify_prior_manifest_owned(&config.installed_manifest, runner, owner.0)?
+            != manifest
+        {
+            return Err("installation changed during edge source repair".to_owned());
+        }
+        verify_for(&source, Checkout::Installed, runner)
+    })();
+    if let Err(failure) = outcome {
+        if !switching
+            && read_template(&config.edge_unit_path)? == unit
+            && read_template(&config.edge_env)? == env
+        {
+            return Err(failure);
+        }
+        // Restore only the exact old release. After a completed fast-forward,
+        // returning to a canonical path may expose newer bytes under the old
+        // revision. In that case preserve the verified pin for recovery.
+        let prior = [&source.repository, &source.checkout]
+            .into_iter()
+            .find(|root| {
+                exact_binding(
+                    &unit,
+                    "ExecStart",
+                    &format!(
+                        "/usr/bin/node {}/edge/devcoordinator2-edge.mjs",
+                        root.display()
+                    ),
+                ) && exact_binding(
+                    &env,
+                    "EDGE_CONSOLE_DIR",
+                    &format!("{}/console", root.display()),
+                ) && exact_binding(
+                    &env,
+                    "EDGE_UI_SOURCE_REVISION",
+                    &format!("git:{}", source.source_commit),
+                )
+            });
+        let restored = (|| -> Result<(), String> {
+            let prior = prior.ok_or("prior gateway source is unverified")?;
+            if hash_file(&config.installed_manifest)? != before
+                || (prior == &source.repository
+                    && installed_checkout(prior, &source.source_commit, runner)?.0
+                        != source.source_commit)
+                || source_hash(prior, &source.source_commit, runner)? != source.source_sha256
+            {
+                return Err("prior gateway source changed".into());
+            }
+            for (path, text, metadata) in [
+                (&config.edge_env, &env, &env_meta),
+                (&config.edge_unit_path, &unit, &unit_meta),
+            ] {
+                atomic_file(
+                    path,
+                    text.as_bytes(),
+                    metadata.mode() & 0o777,
+                    Some((metadata.uid(), metadata.gid())),
+                )?;
+            }
+            if switching {
+                restart()?;
+            }
+            Ok(())
+        })();
+        return Err(if restored.is_ok(){
+            "edge source repair failed. The verified prior binding was restored. Recheck the served Console and protected routes."
+        }else{
+            "edge source repair failed and the prior binding could not be verified or restored. Preserve the release and inspect the gateway before advancing main."
+        }.into());
+    }
     Ok(RepairReceipt {
         status: "edge_source_repaired",
         source_commit: source.source_commit,

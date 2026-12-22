@@ -500,7 +500,18 @@ enum InstallCommand {
         )]
         manifest: PathBuf,
     },
+    /// Inspect live admission, accepted tests, installation ownership and measured switch time.
+    MaintenanceStatus {
+        #[arg(long)]
+        candidate_manifest: Option<PathBuf>,
+    },
     Activate {
+        /// Keep starts open for up to this many seconds. Postpone unless idle under the admission lock.
+        #[arg(long)]
+        wait_for_idle_seconds: Option<u32>,
+        /// Abort the pre-shutdown drain and reopen admission if accepted work is still active after this delay.
+        #[arg(long)]
+        max_drain_seconds: Option<u32>,
         /// Root-owned exact canonical source relocation request for this cutover.
         #[arg(long)]
         source_handoff: Option<PathBuf>,
@@ -2379,7 +2390,20 @@ fn run_install(command: InstallCommand) -> ExitCode {
                         .map_err(|error| format!("cannot encode installation plan: {error}"))
                 })
         }
+        InstallCommand::MaintenanceStatus { candidate_manifest } => {
+            if rustix::process::geteuid().as_raw() != 0 {
+                return tooling_error("install maintenance-status must run as root", 2);
+            }
+            devcoordinator2_tooling::cutover::maintenance::status(
+                &devcoordinator2_tooling::cutover::HostCutoverConfig::default(),
+                candidate_manifest.as_deref(),
+                &HostRunner,
+                0,
+            )
+        }
         InstallCommand::Activate {
+            wait_for_idle_seconds,
+            max_drain_seconds,
             source_handoff,
             candidate_manifest,
             candidate_acceptance,
@@ -2420,16 +2444,33 @@ fn run_install(command: InstallCommand) -> ExitCode {
             };
             install::read_and_verify_manifest(&config.candidate_manifest, &HostRunner).and_then(
                 |candidate| {
+                    devcoordinator2_tooling::cutover::maintenance::check_available(
+                        &config,
+                        &HostRunner,
+                        0,
+                        &candidate.source_commit,
+                    )?;
+                    let prior = install::read_and_verify_prior_manifest_owned(
+                        &config.installed_manifest,
+                        &HostRunner,
+                        0,
+                    )?;
                     let checkout_commit = install::validate_live_checkout(
                         std::path::Path::new(&candidate.source_root),
                         false,
                         &HostRunner,
-                    )?;
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "Installed {}, requested {}. {error}",
+                            prior.source_commit, candidate.source_commit
+                        )
+                    })?;
                     if checkout_commit != candidate.source_commit {
-                        return Err(
-                            "candidate binaries do not match the current clean main checkout"
-                                .to_owned(),
-                        );
+                        return Err(format!(
+                            "candidate binaries do not match the current clean main checkout (installed {}, requested {}, checkout {}). Recheck install maintenance-status and qualify the exact current commit.",
+                            prior.source_commit, candidate.source_commit, checkout_commit
+                        ));
                     }
                     let control_binary = candidate
                         .binaries
@@ -2437,11 +2478,6 @@ fn run_install(command: InstallCommand) -> ExitCode {
                         .find(|binary| binary.name == "devcoordinator2")
                         .map(|binary| PathBuf::from(&binary.path))
                         .ok_or_else(|| "candidate manifest has no control binary".to_owned())?;
-                    let prior = install::read_and_verify_prior_manifest_owned(
-                        &config.installed_manifest,
-                        &HostRunner,
-                        0,
-                    )?;
                     let validated = if prior
                         .binaries
                         .iter()
@@ -2463,6 +2499,12 @@ fn run_install(command: InstallCommand) -> ExitCode {
                         config,
                         std::sync::Arc::new(HostRunner),
                     )?;
+                    host.set_maintenance_policy(
+                        devcoordinator2_tooling::cutover::maintenance::Policy {
+                            wait_for_idle_seconds,
+                            max_drain_seconds,
+                        },
+                    );
                     let receipt = devcoordinator2_tooling::cutover::activate(&mut host)?;
                     Ok(serde_json::json!({
                         "cutover": receipt,
@@ -3453,6 +3495,25 @@ mod tests {
         let activate =
             Cli::try_parse_from(["devcoordinator2-tooling", "install", "activate", "--yes"])
                 .expect("install activation command");
+        Cli::try_parse_from([
+            "devcoordinator2-tooling",
+            "install",
+            "maintenance-status",
+            "--candidate-manifest",
+            "/private/candidate.json",
+        ])
+        .expect("maintenance plan before closing admission");
+        Cli::try_parse_from([
+            "devcoordinator2-tooling",
+            "install",
+            "activate",
+            "--yes",
+            "--wait-for-idle-seconds",
+            "900",
+            "--max-drain-seconds",
+            "60",
+        ])
+        .expect("bounded activation command");
         assert!(matches!(
             activate.command,
             Command::Install {
