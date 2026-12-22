@@ -291,6 +291,7 @@ pub(super) async fn submit(
     operation: String,
     mut params: Value,
     client: ClientContext,
+    input: Option<&super::Handoff>,
 ) -> Result<ResponseEnvelope, ProtocolError> {
     let mut budget = Budget::new(operation, &mut params)?;
     let directory = requested_directory(&params);
@@ -308,11 +309,12 @@ pub(super) async fn submit(
         // Never time out receipt of a finite mutation here. The daemon
         // checks deadline_at before admission. A transport error after writing
         // cannot prove that the mutation did not start.
-        let response = match call_once(
+        let response = match super::attempt(
             socket,
             budget.operation.clone(),
             params.clone(),
             client.clone(),
+            input,
         )
         .await
         {

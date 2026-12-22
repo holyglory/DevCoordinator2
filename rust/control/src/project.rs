@@ -14,7 +14,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub(crate) mod artifacts;
+mod bare_worktrees;
 pub mod cleanup;
+mod context;
 pub mod github;
 mod refresh;
 mod retirement;
@@ -186,7 +188,7 @@ impl ProjectService {
             let activity=history_page(c,&api::Page {limit:20,..page},&scope)?.events;
             let edit=!repositories.is_empty() && repositories.iter().all(|r|r.permissions.edit);
             let (refreshing,refreshed_at)=c.query_row("SELECT EXISTS(SELECT 1 FROM project_jobs j WHERE j.project_id=p.project_id AND j.state IN('queued','running')),p.refreshed_at FROM projects p WHERE p.project_id=$1",[&p.project_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let mut status=api::Status {inventory_revision:branches.inventory_revision,revision:project.revision,project,roots,repositories,branches:branches.branches,checkouts:checkouts.checkouts,next_branch_cursor:branches.next_cursor,next_checkout_cursor:checkouts.next_cursor,storage,activity,permissions:api::Permissions {edit,cleanup:edit,admin:scope.admin},refreshing,refreshed_at};
+            let mut status=api::Status {inventory_revision:branches.inventory_revision,revision:project.revision,project,roots,repositories,branches:branches.branches,checkouts:checkouts.checkouts,bare_worktrees:bare_worktrees::records(c,&p.project_id,&scope)?,next_branch_cursor:branches.next_cursor,next_checkout_cursor:checkouts.next_cursor,storage,activity,permissions:api::Permissions {edit,cleanup:edit,admin:scope.admin},refreshing,refreshed_at};
             bound_status(&mut status);Ok(status)
         }).map_err(database_error)
     }
@@ -281,23 +283,6 @@ impl ProjectService {
             })
             .map_err(database_error)
     }
-    pub fn context(
-        &self,
-        p: api::Context,
-        caller: &Caller,
-    ) -> Result<api::Memberships, ProtocolError> {
-        if p.repository_ids.len() > 200 {
-            return Err(invalid("at most 200 repository identities may be mapped"));
-        }
-        for id in &p.repository_ids {
-            validate_id(id)?;
-        }
-        let scope = self.scope(caller)?;
-        let requested = serde_json::to_string(&p.repository_ids)
-            .map_err(|_| invalid("invalid repository identities"))?;
-        let visible = scope.visible_json();
-        self.database.read(|c|{let memberships=c.prepare("SELECT p.project_id,p.name,p.slug,m.physical_repository_id,m.repository_id FROM project_repository_memberships m JOIN projects p USING(project_id) WHERE m.physical_repository_id IN(SELECT jsonb_array_elements_text($1::jsonb)) AND ($2::jsonb IS NULL OR m.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) ORDER BY p.project_id,m.physical_repository_id LIMIT 2000")?.query_map(params![requested,visible],|r|Ok(api::Membership{project_id:r.get(0)?,project_name:r.get(1)?,project_slug:r.get(2)?,repository_id:r.get(3)?,source_repository_id:r.get(4)?}))?.collect::<crate::database::Result<_>>()?;Ok(api::Memberships{memberships})}).map_err(database_error)
-    }
     pub fn configure(
         &self,
         p: api::Configure,
@@ -307,6 +292,7 @@ impl ProjectService {
             return Err(denied("a Console administrator configures projects"));
         }
         validate_configuration(&p)?;
+        let observations = bare_worktrees::prepare(&p, caller)?;
         let id = p.project_id.clone().unwrap_or(new_id("project")?);
         let now = timestamp();
         let actor = caller.actor();
@@ -345,6 +331,7 @@ impl ProjectService {
                 }
             }
             // An adopted source is permanent until an explicit retirement/migration.
+            bare_worktrees::save(c,&id,&observations)?;
             let configured=serde_json::to_string(&physicals).map_err(|_|DatabaseError::Domain(invalid("invalid memberships")))?;
             let omitted=c.query_row("SELECT EXISTS(SELECT 1 FROM project_repository_memberships WHERE project_id=$1 AND physical_repository_id NOT IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,configured],|r|r.get::<_,bool>(0))?;
             if omitted{return Err(invalid("configuration must retain adopted members; use retirement or migration to remove them").into());}
@@ -519,16 +506,17 @@ impl ProjectService {
             if physical.len()>256{return Err(invalid("refresh supports at most 256 physical repositories per project").into());}
             ensure_not_relocating(c,&physical)?;
             let authorized=json(&physical)?;
-            let shared=c.query_row("SELECT job_id,cursor IS NOT NULL FROM project_jobs WHERE project_id=$1 AND kind='refresh' AND state IN('queued','running') AND include_remote=$2 AND authorized_repositories@>$3::jsonb AND authorized_repositories<@$3::jsonb AND coalesce(jsonb_array_length(cursor::jsonb->'refresh_request_aliases'),0)<$4 ORDER BY CASE WHEN state='running' THEN 0 ELSE 1 END,queued_at,job_id LIMIT 1 FOR UPDATE",params![p.project_id,p.include_remote,authorized,REFRESH_ALIAS_LIMIT as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
+            let bare = bare_worktrees::targets(c,&p.project_id,&scope)?;
+            let shared=c.query_row("SELECT job_id,cursor IS NOT NULL FROM project_jobs WHERE project_id=$1 AND kind='refresh' AND state IN('queued','running') AND include_remote=$2 AND authorized_repositories@>$3::jsonb AND authorized_repositories<@$3::jsonb AND coalesce(cursor::jsonb->'bare_targets','[]'::jsonb)=$5::jsonb AND coalesce(jsonb_array_length(cursor::jsonb->'refresh_request_aliases'),0)<$4 ORDER BY CASE WHEN state='running' THEN 0 ELSE 1 END,queued_at,job_id LIMIT 1 FOR UPDATE",params![p.project_id,p.include_remote,authorized,REFRESH_ALIAS_LIMIT as i64,json(&bare)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
             if let Some((shared,has_cursor))=shared {
-                let seed=if has_cursor {None}else{Some(refresh::admission_cursor(c,&p.project_id,&physical,p.include_remote)?)};
+                let seed=if has_cursor {None}else{Some(refresh::admission_cursor(c,&p.project_id,&physical,p.include_remote,bare)?)};
                 let alias=json(&serde_json::json!({"key":p.idempotency_key,"actor":actor}))?;
                 c.execute("UPDATE project_jobs SET cursor=jsonb_set(coalesce(cursor::jsonb,$2::jsonb),'{refresh_request_aliases}',coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb)||jsonb_build_array($3::jsonb))::text,revision=revision+1 WHERE job_id=$1",params![shared,seed,alias])?;
                 return load_job_optional(c,&p.project_id,Some(&shared),None)?.ok_or_else(not_found_db);
             }
             let pending=c.query_row("SELECT count(*) FROM project_jobs WHERE project_id=$1 AND state IN('queued','running')",[&p.project_id],|r|r.get::<_,i64>(0))?;
             if pending>=8{return Err(ProtocolError::new(ErrorCode::Busy,"project already has eight pending refreshes").into());}
-            let cursor=refresh::admission_cursor(c,&p.project_id,&physical,p.include_remote)?;
+            let cursor=refresh::admission_cursor(c,&p.project_id,&physical,p.include_remote,bare)?;
             c.execute("INSERT INTO project_jobs(job_id,project_id,kind,idempotency_key,state,include_remote,authorized_repositories,cursor,queued_at,actor) VALUES($1,$2,'refresh',$3,'queued',$4,$5::jsonb,$6,$7,$8)",params![id,p.project_id,p.idempotency_key,p.include_remote,authorized,cursor,now,actor])?;
             load_job_optional(c,&p.project_id,Some(&id),None)?.ok_or_else(not_found_db)
         }).map_err(database_error)?;
@@ -539,7 +527,20 @@ impl ProjectService {
         validate_id(&p.project_id)?;
         validate_id(&p.job_id)?;
         let scope = self.scope(caller)?;
-        self.database.read_transaction(|c|{summary(c,&p.project_id,&scope)?;let permitted=c.query_row("SELECT EXISTS(SELECT 1 FROM project_jobs WHERE project_id=$1 AND job_id=$2 AND ($3::jsonb IS NULL OR authorized_repositories<@$3::jsonb))",params![p.project_id,p.job_id,scope.visible_json()],|r|r.get::<_,bool>(0))?;if !permitted{return Err(not_found_db());}load_job_optional(c,&p.project_id,Some(&p.job_id),None)?.ok_or_else(not_found_db)}).map_err(database_error)
+        self.database.read_transaction(|c| {
+            summary(c, &p.project_id, &scope)?;
+            let permitted = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_jobs WHERE project_id=$1 AND job_id=$2
+                    AND ($3::jsonb IS NULL OR (authorized_repositories<@$3::jsonb
+                        AND CASE WHEN kind='refresh' THEN coalesce(cursor::jsonb->'bare_targets','[]'::jsonb)='[]'::jsonb ELSE true END)))",
+                params![p.project_id,p.job_id,scope.visible_json()],
+                |r|r.get::<_,bool>(0),
+            )?;
+            if !permitted {
+                return Err(not_found_db());
+            }
+            load_job_optional(c,&p.project_id,Some(&p.job_id),None)?.ok_or_else(not_found_db)
+        }).map_err(database_error)
     }
 }
 
@@ -569,6 +570,7 @@ fn summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::ProjectSummar
         revision: identity.2,
         repository_count,
         checkout_count,
+        bare_worktree_count: bare_worktrees::targets(c, id, scope)?.len() as u32,
         branch_count,
         local_bytes: storage.allocated_bytes,
         unmeasured_count: storage.unmeasured_count,
@@ -648,28 +650,59 @@ fn ensure_not_relocating(c: &Connection, physical: &[String]) -> Result<(), Data
 fn storage_summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::Storage, DatabaseError> {
     let visible = scope.visible_json();
     let api::Storage{allocated_bytes:total,source_bytes:source,build_bytes:build,shared_bytes:shared,unmeasured_count:unmeasured,measured_at:measured}=c.query_row("SELECT sum(allocated_bytes)::bigint,sum(allocated_bytes) FILTER(WHERE kind='source')::bigint,sum(allocated_bytes) FILTER(WHERE kind='build')::bigint,sum(allocated_bytes) FILTER(WHERE kind='shared')::bigint,count(*) FILTER(WHERE allocated_bytes IS NULL),min(measured_at) FROM project_storage WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,visible],|r|Ok(api::Storage{allocated_bytes:r.get(0)?,source_bytes:r.get(1)?,build_bytes:r.get(2)?,shared_bytes:r.get(3)?,unmeasured_count:r.get(4)?,measured_at:r.get(5)?}))?;
-    let missing:u32=c.query_row("SELECT count(*) FROM project_checkouts c WHERE c.project_id=$1 AND c.exists_on_disk IS DISTINCT FROM false AND NOT coalesce((c.record_json->>'immutable_generation')::boolean,false) AND ($2::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) AND NOT EXISTS(SELECT 1 FROM project_storage s WHERE s.project_id=c.project_id AND s.worktree_id=c.worktree_id AND s.kind='source')",params![id,visible],|r|r.get(0))?;
+    // A missing directory by itself says nothing about whether the original
+    // allocation was released. Only the exact recorded storage retirement can
+    // account for an absent source as zero bytes.
+    let (missing, retired): (u32, bool) = c.query_row(
+        "SELECT count(*) FILTER (WHERE NOT confirmed),coalesce(bool_or(confirmed),false)
+         FROM (
+            SELECT c.exists_on_disk IS FALSE AND c.lifecycle='retired' AND EXISTS (
+                SELECT 1 FROM project_events e
+                JOIN storage_item_receipts r ON r.job_id=substring(e.actor FROM 9)
+                JOIN storage_artifacts a ON a.artifact_id=r.artifact_id
+                WHERE e.project_id=c.project_id AND e.repository_id=c.repository_id
+                  AND e.physical_repository_id=c.physical_repository_id AND e.target_id=c.worktree_id
+                  AND e.kind='checkout_removed' AND e.actor LIKE 'storage:%' AND e.actor=c.updated_by
+                  AND r.receipt_json->>'status'='removed' AND r.receipt_json->>'code' IS NULL
+                  AND a.kind='worktree' AND a.removed_at_ms::text=r.receipt_json->>'removed_at_ms'
+                  AND a.record_json#>>'{locator,path}'=c.absolute_path
+                  AND a.record_json#>>'{artifact,repository_id}'=c.physical_repository_id
+            ) AS confirmed
+            FROM project_checkouts c WHERE c.project_id=$1
+              AND NOT coalesce((c.record_json->>'immutable_generation')::boolean,false)
+              AND ($2::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))
+              AND (c.exists_on_disk IS FALSE OR NOT EXISTS(
+                  SELECT 1 FROM project_storage s WHERE s.project_id=c.project_id
+                    AND s.worktree_id=c.worktree_id AND s.kind='source'))
+         ) observations",
+        params![id,visible], |r| Ok((r.get(0)?,r.get(1)?)),
+    )?;
     let (unknown_source,unknown_build,unknown_shared):(bool,bool,bool)=c.query_row("SELECT coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='source'),false),coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='build'),false),coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='shared'),false) FROM project_storage WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,visible],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let missing_build:u32=c.query_row(&format!("SELECT count(*) FROM project_sources s WHERE s.project_id=$1 AND {SOURCE_VISIBLE} AND EXISTS(SELECT 1 FROM project_roots r WHERE r.project_id=s.project_id AND r.kind='build') AND NOT EXISTS(SELECT 1 FROM project_storage a WHERE a.project_id=s.project_id AND a.repository_id=s.repository_id AND a.kind='build' AND ($2::jsonb IS NULL OR a.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))))"),params![id,visible],|r|r.get(0))?;
     let unknown = unmeasured
         .saturating_add(missing)
         .saturating_add(missing_build);
-    Ok(api::Storage {
-        allocated_bytes: if unknown == 0 { total } else { None },
-        source_bytes: if unknown_source || missing > 0 {
-            None
-        } else {
-            source
+    bare_worktrees::account(
+        c,
+        id,
+        scope,
+        api::Storage {
+            allocated_bytes: if unknown == 0 { total } else { None },
+            source_bytes: if unknown_source || missing > 0 {
+                None
+            } else {
+                source.or(retired.then_some(0))
+            },
+            build_bytes: if unknown_build || missing_build > 0 {
+                None
+            } else {
+                build
+            },
+            shared_bytes: if unknown_shared { None } else { shared },
+            unmeasured_count: unknown,
+            measured_at: measured,
         },
-        build_bytes: if unknown_build || missing_build > 0 {
-            None
-        } else {
-            build
-        },
-        shared_bytes: if unknown_shared { None } else { shared },
-        unmeasured_count: unknown,
-        measured_at: measured,
-    })
+    )
 }
 fn branch_page(
     c: &Connection,
@@ -927,7 +960,7 @@ fn refresh_job_for_key(
     scope: &Scope,
     include_remote: bool,
 ) -> Result<Option<api::Job>, DatabaseError> {
-    let row=c.query_row("SELECT job_id,($4::jsonb IS NULL OR (authorized_repositories<@$4::jsonb AND authorized_repositories@>$4::jsonb)) AND include_remote=$5 AND ((idempotency_key=$2 AND actor=$3) OR coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb)@>jsonb_build_array(jsonb_build_object('key',$2::text,'actor',$3::text))) FROM project_jobs WHERE project_id=$1 AND kind='refresh' AND (idempotency_key=$2 OR coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb)@>jsonb_build_array(jsonb_build_object('key',$2::text))) ORDER BY queued_at DESC LIMIT 1",params![project,key,actor,scope.visible_json(),include_remote],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
+    let row=c.query_row("SELECT job_id,($4::jsonb IS NULL OR (authorized_repositories<@$4::jsonb AND authorized_repositories@>$4::jsonb AND coalesce(cursor::jsonb->'bare_targets','[]'::jsonb)='[]'::jsonb)) AND include_remote=$5 AND ((idempotency_key=$2 AND actor=$3) OR coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb)@>jsonb_build_array(jsonb_build_object('key',$2::text,'actor',$3::text))) FROM project_jobs WHERE project_id=$1 AND kind='refresh' AND (idempotency_key=$2 OR coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb)@>jsonb_build_array(jsonb_build_object('key',$2::text))) ORDER BY queued_at DESC LIMIT 1",params![project,key,actor,scope.visible_json(),include_remote],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
     let Some((id, permitted)) = row else {
         return Ok(None);
     };

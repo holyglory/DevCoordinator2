@@ -111,5 +111,8 @@
   "moreProjects": "Més projectes",
   "noProjects": "No hi ha projectes disponibles.",
   "loadingProjects": "S’estan carregant els projectes…",
-  "destination_storage": "Emmagatzematge"
+  "destination_storage": "Emmagatzematge",
+  "allTrees": "Totes les còpies de treball",
+  "findTree": "Cerca una còpia de treball",
+  "noMatchingTrees": "No hi ha cap còpia de treball coincident."
 }

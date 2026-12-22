@@ -376,7 +376,11 @@ fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
     for version in [3, 5] {
         fixture.fingerprint(&fixture.root, version).unwrap();
     }
-    assert!(!super::terminal_ipc::prepare(&fixture.root).unwrap());
+    assert!(
+        super::terminal_ipc::prepare(&fixture.root)
+            .unwrap()
+            .is_none()
+    );
     fs::remove_file(fixture.root.join(".devcoordinator")).unwrap();
     let nested = fixture.root.join("nested");
     fs::create_dir(&nested).unwrap();
@@ -455,7 +459,11 @@ fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
     for version in [3, 5] {
         fixture.fingerprint(&fixture.root, version).unwrap();
     }
-    assert!(!super::terminal_ipc::prepare(&fixture.root).unwrap());
+    assert!(
+        super::terminal_ipc::prepare(&fixture.root)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

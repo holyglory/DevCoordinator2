@@ -99,6 +99,11 @@ impl JobResult {
 }
 pub trait Job: Send + Sync + 'static {
     fn name(&self) -> &'static str;
+    /// Shorten the next periodic wait while a completed pass has work
+    /// waiting on an external prerequisite. Never extend the normal period.
+    fn next_interval(&self, interval: Duration) -> Duration {
+        interval
+    }
     fn priority(&self) -> i16 {
         0
     }
@@ -478,16 +483,34 @@ fn now_ms() -> u64 {
 fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepReply {
     let key = request.job.key();
     let now = now_ms();
-    let claimed=database.maintenance_transaction(|tx|{
-        tx.execute("INSERT INTO coordinator_maintenance(job_key,due_at_ms,priority) VALUES($1,$2,$3) ON CONFLICT(job_key) DO UPDATE SET priority=excluded.priority",params![key,now,i64::from(request.job.priority())])?;
-        let (cursor,due,lease,attempt):(Option<String>,u64,u64,u64)=tx.query_row("SELECT cursor,due_at_ms,COALESCE(lease_until_ms,0),attempts FROM coordinator_maintenance WHERE job_key=$1 FOR UPDATE",[&key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-        if (!request.forced&&due>now)||lease>now{return Ok(Err(due.max(lease)));}
-        let generation=attempt.saturating_add(1);
-        let lease_end=now.saturating_add(120_000);
-        tx.execute("UPDATE coordinator_maintenance SET lease_until_ms=$1,attempts=$2,last_status='running' WHERE job_key=$3",params![lease_end,generation,key])?;
-        Ok(Ok((cursor,generation)))
-    }).map_err(|_|"maintenance claim unavailable".to_owned())?;
-    let (stored_cursor, generation) = match claimed {
+    let claimed = database
+        .maintenance_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO coordinator_maintenance(job_key,due_at_ms,priority) VALUES($1,$2,$3)
+                 ON CONFLICT(job_key) DO UPDATE SET priority=excluded.priority",
+                params![key, now, i64::from(request.job.priority())],
+            )?;
+            let (cursor, due, lease, attempts, retries): (Option<String>, u64, u64, u64, u64) =
+                tx.query_row(
+                    "SELECT cursor,due_at_ms,COALESCE(lease_until_ms,0),attempts,consecutive_retries
+                     FROM coordinator_maintenance WHERE job_key=$1 FOR UPDATE",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+            // A restart or notification may expedite a periodic visit, never a retry.
+            if lease > now || (due > now && (!request.forced || retries > 0)) {
+                return Ok(Err(due.max(lease)));
+            }
+            let generation = attempts.saturating_add(1);
+            tx.execute(
+                "UPDATE coordinator_maintenance
+                 SET lease_until_ms=$1,attempts=$2,last_status='running' WHERE job_key=$3",
+                params![now.saturating_add(120_000), generation, key],
+            )?;
+            Ok(Ok((cursor, generation, retries)))
+        })
+        .map_err(|_| "maintenance claim unavailable".to_owned())?;
+    let (stored_cursor, generation, retries) = match claimed {
         Ok(value) => value,
         Err(due) => {
             if request.interval.is_some() {
@@ -536,12 +559,30 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepRepl
             bytes: 0,
         })
     };
+    // An empty poll still completed. A cancelled or empty yield at the
+    // same cursor leaves the retry count intact.
+    let retries = match &result.status {
+        JobStatus::Retry { .. } => (retries + 1).min(6),
+        JobStatus::Complete => 0,
+        JobStatus::Continue { cursor: next }
+            if result.rows > 0
+                || result.bytes > 0
+                || next != cursor.as_deref().unwrap_or_default() =>
+        {
+            0
+        }
+        _ => retries,
+    };
     let (status, next, error, delay) = match &result.status {
         JobStatus::Complete => (
             "complete",
             request.job.checkpoint(),
             None,
-            request.interval.unwrap_or(Duration::from_secs(3600)),
+            request
+                .interval
+                .map_or(Duration::from_secs(3600), |interval| {
+                    interval.min(request.job.next_interval(interval))
+                }),
         ),
         JobStatus::Deferred { not_before_ms } => (
             "deferred",
@@ -556,7 +597,7 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepRepl
             "retry",
             request.job.checkpoint().or(cursor),
             Some("job_failed"),
-            Duration::from_secs((1u64 << generation.min(6)).min(60)),
+            Duration::from_secs((1u64 << retries).min(60)),
         ),
         JobStatus::Failed { reason } => (
             "failed",
@@ -567,16 +608,41 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepRepl
     };
     let due = now_ms().saturating_add(delay.as_millis() as u64);
     let encoded = serde_json::to_string(&next).map_err(|_| "maintenance cursor encoding failed")?;
-    database.maintenance_transaction(|tx|{
-        let changed=tx.execute("UPDATE coordinator_maintenance SET cursor=$1::jsonb,due_at_ms=$2,lease_until_ms=0,last_status=$3,last_rows=$4,last_bytes=$5,last_error_code=$6 WHERE job_key=$7 AND attempts=$8",params![encoded,due,status,result.rows,result.bytes,error,key,generation])?;
-        if changed!=1{return Err(DatabaseError::Startup("maintenance lease changed".into()));}
-        if request.interval.is_none()
-            && matches!(result.status, JobStatus::Complete | JobStatus::Failed { .. })
-        {
-            tx.execute("DELETE FROM coordinator_maintenance WHERE job_key=$1 AND attempts=$2",params![key,generation])?;
-        }
-        Ok(())
-    }).map_err(|_|"maintenance result could not be saved".to_owned())?;
+    database
+        .maintenance_transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE coordinator_maintenance SET cursor=$1::jsonb,due_at_ms=$2,lease_until_ms=0,
+                 last_status=$3,last_rows=$4,last_bytes=$5,last_error_code=$6,consecutive_retries=$7
+                 WHERE job_key=$8 AND attempts=$9",
+                params![
+                    encoded,
+                    due,
+                    status,
+                    result.rows,
+                    result.bytes,
+                    error,
+                    retries,
+                    key,
+                    generation
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DatabaseError::Startup("maintenance lease changed".into()));
+            }
+            if request.interval.is_none()
+                && matches!(
+                    result.status,
+                    JobStatus::Complete | JobStatus::Failed { .. }
+                )
+            {
+                tx.execute(
+                    "DELETE FROM coordinator_maintenance WHERE job_key=$1 AND attempts=$2",
+                    params![key, generation],
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(|_| "maintenance result could not be saved".to_owned())?;
     if request.interval.is_some() {
         shared
             .due

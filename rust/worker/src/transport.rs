@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod ticket;
+use ticket::Verification;
+
 const REFRESH_SECS: u64 = 120;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -16,10 +19,13 @@ struct Entry {
     phase: String,
     since: u64,
     refreshed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified: Option<Verification>,
 }
 
 pub struct Claims {
     file: PathBuf,
+    root: PathBuf,
     worker: String,
     entries: BTreeMap<String, Entry>,
 }
@@ -44,21 +50,29 @@ fn valid(claim: &TransportClaim, worker: &str) -> bool {
 impl Claims {
     pub fn open(root: &Path, worker: &str) -> io::Result<Self> {
         let file = root.join("transport-claims.json");
-        let entries: BTreeMap<String, Entry> = if file.try_exists()? {
+        let mut entries: BTreeMap<String, Entry> = if file.try_exists()? {
             load(&file)?
         } else {
             BTreeMap::new()
         };
         for (id, entry) in &entries {
-            if id != &entry.claim.id
-                || !valid(&entry.claim, worker)
-                || !matches!(entry.phase.as_str(), "waiting" | "running" | "reserved")
-            {
+            if id != &entry.claim.id || !valid(&entry.claim, worker) || !entry.consistent(worker) {
                 return Err(reject("inconsistent_transport_claim"));
+            }
+        }
+        // A crash between saving the terminal receipt and removing the active
+        // record must never leave a second launchable reservation.
+        for id in entries.keys().cloned().collect::<Vec<_>>() {
+            if let Some(done) = ticket::receipt(root, &id)? {
+                if entries[&id].claim != done.claim || !done.consistent(worker) {
+                    return Err(reject("inconsistent_ticket_receipt"));
+                }
+                entries.remove(&id);
             }
         }
         Ok(Self {
             file,
+            root: root.into(),
             worker: worker.into(),
             entries,
         })
@@ -81,12 +95,19 @@ impl Claims {
     }
 
     pub fn enqueue(&mut self, claim: TransportClaim) -> io::Result<String> {
+        self.add(claim, None)
+    }
+
+    fn add(&mut self, claim: TransportClaim, verified: Option<Verification>) -> io::Result<String> {
         let id = claim.id.clone();
         if !valid(&claim, &self.worker) {
             return Err(reject("invalid_transport"));
         }
+        if ticket::receipt(&self.root, &id)?.is_some() {
+            return Err(reject("ticket_already_released"));
+        }
         if let Some(entry) = self.entries.get_mut(&id) {
-            if entry.claim != claim {
+            if entry.claim != claim || entry.verified != verified {
                 return Err(reject("different_job"));
             }
             // Waiting and reserved entries are safe to abandon until the
@@ -101,6 +122,7 @@ impl Claims {
             &id,
             Some(Entry {
                 claim,
+                verified,
                 phase: "waiting".into(),
                 since: now(),
                 refreshed: now(),
@@ -115,9 +137,8 @@ impl Claims {
         }
         let time = now();
         let old = self.entries.len();
-        self.entries.retain(|_, entry| {
-            entry.phase == "running" || time.saturating_sub(entry.refreshed) < REFRESH_SECS
-        });
+        self.entries
+            .retain(|_, entry| entry.live() || time.saturating_sub(entry.refreshed) < REFRESH_SECS);
         if old != self.entries.len() {
             save(&self.file, &self.entries)?;
         }
@@ -131,7 +152,7 @@ impl Claims {
                 project: entry.claim.project.clone(),
                 title: entry.claim.title.clone(),
                 local: false,
-                phase: entry.phase.clone(),
+                phase: entry.queue_phase().into(),
                 reason: String::new(),
                 demand: entry.claim.demand.clone(),
                 since: entry.since,
@@ -159,7 +180,7 @@ impl Claims {
             .get(id)
             .ok_or_else(|| reject("unknown_transport"))?;
         Ok(Reply {
-            phase: entry.phase.clone(),
+            phase: entry.queue_phase().into(),
             ..Reply::default()
         })
     }
@@ -172,6 +193,9 @@ impl Claims {
             .clone();
         if entry.claim.origin != origin {
             return Err(reject("wrong_origin"));
+        }
+        if entry.verified.is_some() {
+            return Err(reject("ticket_authentication_required"));
         }
         if entry.phase == "running" {
             return self.status(id);
@@ -189,6 +213,9 @@ impl Claims {
         if let Some(entry) = self.entries.get(id) {
             if entry.claim.origin != origin {
                 return Err(reject("wrong_origin"));
+            }
+            if entry.verified.is_some() {
+                return Err(reject("verified_return_required"));
             }
             self.set(id, None)?;
         }

@@ -703,15 +703,21 @@ impl SketchService {
         &self,
         p: params::AgentMessagePoll,
     ) -> Result<results::AgentMessageList, ProtocolError> {
-        self.message_poll_kind(p, None)
+        self.message_poll_kind(p, None, None)
     }
     pub(crate) fn message_poll_kind(
         &self,
         p: params::AgentMessagePoll,
         kind: Option<&str>,
+        work: Option<&devcoordinator2_api::work_context::WorkContext>,
     ) -> Result<results::AgentMessageList, ProtocolError> {
         let limit = p.limit.clamp(1, 100);
-        let now = self.now()?;
+        let instant = self.clock.now_utc();
+        let now = message_time(instant)?;
+        let now_ms = (instant.unix_timestamp_nanos() / 1_000_000) as i64;
+        // Explicit inbox pagination remains repository-wide. Unsolicited
+        // reminders on an attributed call belong to that workstream only.
+        let scope = work.map(|work| serde_json::json!(work.workstream_id).to_string());
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS},
                     CASE WHEN {expires} > {now} THEN m.claimed_by END,
@@ -719,12 +725,18 @@ impl SketchService {
                FROM agent_messages m
               WHERE m.repository_id=$1 AND {PENDING_MESSAGE}
                 AND ($3::text IS NULL OR m.kind=$3)
+                AND ($8::text IS NULL OR EXISTS (
+                    SELECT 1 FROM review_reminders r JOIN review_policies p USING(repository_id,workstream_key)
+                    WHERE r.message_id=m.message_id AND r.repository_id=m.repository_id
+                      AND r.workstream_key=$8 AND (p.owner_thread_id IS NULL OR p.owner_thread_id=$9)
+                ))
                 AND ($4::text IS NULL OR ({created}, m.message_id COLLATE \"C\") > ({anchor}, $4))
               ORDER BY {created}, m.message_id COLLATE \"C\" LIMIT $2",
             expires = message_instant("m.claimed_until"),
             now = message_instant("$6::text"),
             created = message_instant("m.created_at"),
             anchor = message_instant("$5::text"),
+            PENDING_MESSAGE = pending_message("$7"),
         );
         self.database
             .read(|c| {
@@ -757,6 +769,9 @@ impl SketchService {
                     p.after_id,
                     anchor,
                     now,
+                    now_ms,
+                    scope,
+                    work.map(|work| work.thread_id.as_str()),
                 ];
                 let mut messages = c
                     .prepare(&sql)?
@@ -788,6 +803,7 @@ impl SketchService {
     ) -> Result<results::AgentMessageMutation, ProtocolError> {
         let actor = caller.actor();
         let now = self.clock.now_utc();
+        let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
         let until = message_time(now + time::Duration::minutes(10))?;
         let now = message_time(now)?;
         let sql = format!(
@@ -797,11 +813,18 @@ impl SketchService {
               RETURNING {MESSAGE_COLUMNS}, m.claimed_by, m.acknowledged_at IS NOT NULL",
             expires = message_instant("m.claimed_until"),
             now = message_instant("$5::text"),
+            PENDING_MESSAGE = pending_message("$6"),
         );
         self.database
             .transaction(|tx| {
-                let params =
-                    crate::database::params![actor, until, p.repository_id, p.message_id, now];
+                let params = crate::database::params![
+                    actor,
+                    until,
+                    p.repository_id,
+                    p.message_id,
+                    now,
+                    now_ms
+                ];
                 let message = tx
                     .query_row(&sql, params, message_row)
                     .optional()?
@@ -819,7 +842,9 @@ impl SketchService {
         caller: &Caller,
     ) -> Result<results::AgentMessageMutation, ProtocolError> {
         let actor = caller.actor();
-        let now = self.now()?;
+        let instant = self.clock.now_utc();
+        let now = message_time(instant)?;
+        let now_ms = (instant.unix_timestamp_nanos() / 1_000_000) as i64;
         let sql = format!(
             "UPDATE agent_messages m SET acknowledged_at=$4, acknowledged_by=$1
               WHERE m.repository_id=$2 AND m.message_id=$3 AND {PENDING_MESSAGE}
@@ -827,10 +852,12 @@ impl SketchService {
               RETURNING {MESSAGE_COLUMNS}, m.claimed_by, m.acknowledged_at IS NOT NULL",
             expires = message_instant("m.claimed_until"),
             now = message_instant("$4::text"),
+            PENDING_MESSAGE = pending_message("$5"),
         );
         self.database
             .transaction(|tx| {
-                let params = crate::database::params![actor, p.repository_id, p.message_id, now];
+                let params =
+                    crate::database::params![actor, p.repository_id, p.message_id, now, now_ms];
                 let message = tx
                     .query_row(&sql, params, message_row)
                     .optional()?
@@ -848,12 +875,19 @@ impl SketchService {
 
 const MESSAGE_COLUMNS: &str =
     "m.message_id,m.repository_id,m.kind,m.subject_id,m.summary,m.created_at";
-const PENDING_MESSAGE: &str = "m.acknowledged_at IS NULL AND NOT EXISTS (
+// A native registration can be restored after fallback was queued. Suppress
+// the duplicate until the lease expires again, retaining its original cursor.
+fn pending_message(now_ms: &str) -> String {
+    format!(
+        "m.acknowledged_at IS NULL AND NOT EXISTS (
     SELECT 1 FROM review_reminders r
     LEFT JOIN review_policies p USING (repository_id,workstream_key)
     WHERE r.message_id=m.message_id AND
-        (r.repository_id<>m.repository_id OR r.resolved<>0 OR p.active IS DISTINCT FROM 1)
-)";
+        (r.repository_id<>m.repository_id OR r.resolved<>0 OR p.active IS DISTINCT FROM 1
+         OR p.lease_expires_at>{now_ms})
+)"
+    )
+}
 
 // Stored RFC3339 timestamps have optional, variable-length fractions. PostgreSQL
 // rounds timestamptz to microseconds. Parse the whole second with its UTC offset

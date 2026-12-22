@@ -169,6 +169,37 @@ pub struct Configure {
     pub slug: String,
     pub roots: Vec<RootInput>,
     pub repositories: Vec<RepositoryInput>,
+    /// Explicit non-executing observations. Omission retains earlier entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bare_worktrees: Vec<BareWorktreeInput>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BareWorktreeInput {
+    /// Physical working copy under a configured project root.
+    pub path: String,
+    /// Earlier lookup path retained for existing consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+}
+
+/// A project accounting observation. This type carries no execution identity,
+/// cleanup permission, branch-retirement reference or synthetic main checkout.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BareWorktree {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    pub git_common_dir: String,
+    pub head: String,
+    pub branch: Option<String>,
+    pub observed_at: String,
+    pub allocated_bytes: Option<u64>,
+    pub git_store_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,9 +342,14 @@ pub struct ProjectSummary {
     pub revision: u32,
     pub repository_count: u32,
     pub checkout_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bare_worktree_count: u32,
     pub branch_count: u32,
     pub local_bytes: Option<u64>,
     pub unmeasured_count: u32,
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,6 +362,8 @@ pub struct Status {
     pub repositories: Vec<Repository>,
     pub branches: Vec<Branch>,
     pub checkouts: Vec<Checkout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bare_worktrees: Vec<BareWorktree>,
     pub next_branch_cursor: Option<String>,
     pub next_checkout_cursor: Option<String>,
     pub storage: Storage,
@@ -565,11 +603,70 @@ pub struct CommitRefresh {
 #[serde(deny_unknown_fields)]
 pub struct Context {
     pub repository_ids: Vec<String>,
+    /// Also return the authorized physical repositories and their registered worktrees.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_worktrees: bool,
+    /// Continue a single requested repository using its last worktree ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_worktree_id: Option<String>,
+    /// Select visible registered worktrees of one project source instead of include_worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_scope: Option<WorktreeScope>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Memberships {
     pub memberships: Vec<Membership>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<RepositoryContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_page: Option<WorktreePage>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeScope {
+    pub project_id: String,
+    /// Canonical source, also the only entry in repository_ids.
+    pub repository_id: String,
+    /// Case-insensitive literal search over branch, physical repository and worktree IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_worktree_id: Option<String>,
+    /// Verify one selection. Omit query and after_worktree_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreePage {
+    pub worktrees: Vec<RegisteredWorktree>,
+    pub next_worktree_id: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredWorktree {
+    /// Physical owner of the registration and its access role.
+    pub repository_id: String,
+    pub worktree_id: String,
+    pub branch_name: Option<String>,
+    pub primary: bool,
+    pub access_role: crate::params::AccessRole,
+}
+
+/// Path-free registry facts. Grouping never transfers a grant or usage.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryContext {
+    pub repository_id: String,
+    pub parent_repository_id: Option<String>,
+    /// Effective repository scope. Each operation still enforces its own grants.
+    pub access_role: crate::params::AccessRole,
+    pub worktree_ids: Vec<String>,
+    pub next_worktree_id: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

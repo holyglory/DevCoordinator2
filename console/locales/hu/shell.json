@@ -111,5 +111,8 @@
   "moreProjects": "További projektek",
   "noProjects": "Nincs elérhető projekt.",
   "loadingProjects": "Projektek betöltése…",
-  "destination_storage": "Tárhely"
+  "destination_storage": "Tárhely",
+  "allTrees": "Összes munkapéldány",
+  "findTree": "Munkapéldány keresése",
+  "noMatchingTrees": "Nincs egyező munkapéldány."
 }

@@ -798,6 +798,7 @@ fn scoped_context_keeps_all_nested_checkout_authority_and_refreshes_active_holds
     }
     let fresh = reg.service.context_for_artifact(&row, None).unwrap();
     let mut binding = crate::storage::lifecycle::CheckoutBinding {
+        retained_ignored_copy: None,
         project_id: "fixture".into(),
         repository_id: linked[1].repository_id.clone(),
         physical_repository_id: linked[1].repository_id.clone(),

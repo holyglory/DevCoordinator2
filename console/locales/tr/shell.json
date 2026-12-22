@@ -111,5 +111,8 @@
   "moreProjects": "Daha fazla proje",
   "noProjects": "Kullanılabilir proje yok.",
   "loadingProjects": "Projeler yükleniyor…",
-  "destination_storage": "Depolama"
+  "destination_storage": "Depolama",
+  "allTrees": "Tüm çalışma kopyaları",
+  "findTree": "Çalışma kopyası ara",
+  "noMatchingTrees": "Eşleşen çalışma kopyası yok."
 }

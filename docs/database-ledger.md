@@ -9,12 +9,19 @@ history. Public inventory projections omit private paths and raw host output.
 Existing deployment ownership, planning records and evidence-retention settings
 are preserved. Migration adds these tables without adopting or deleting data.
 
-Protocol v3 uses one dedicated local PostgreSQL authority cluster, schema 35.
+Protocol v3 uses one dedicated local PostgreSQL authority cluster, schema 42.
 Ordered native migrations live in `rust/persistence/migrations`; synchronous
 services use bounded read/write/maintenance pools. PostgreSQL runs under its
 own non-root service identity, with a private Unix socket and no TCP listener.
 Root owns the daemon's mode-0600 connection configuration outside source.
 The approved trust boundary is recorded in `security-assumptions.md`.
+
+Native migration 41 adds `project_bare_worktrees` for administrator-owned
+observations of linked copies backed by bare Git stores. Each project keeps
+the observed paths, Git head and branch, measured space and a private binding
+to the native directories. The table references the project alone. Existing
+repository, execution and cleanup authorities stay independent. The additive
+migration retains authority format 42 and is empty on legacy SQLite import.
 
 When maintenance holds a deployment's mutation guard, an authorized command
 can wait asynchronously for a handoff before entering normal execution.

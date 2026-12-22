@@ -93,12 +93,14 @@ impl Verified {
             || summary.finished_at.is_none()
             || summary.execution_uid.unwrap_or(summary.caller_uid) != owner.0
             || history.status != summary.status
+            || history.supervised_input_id != summary.supervised_input_id
             || history.test != summary.test
             || history.started_at != summary.started_at
             || history.finished_at != summary.finished_at
             || report.test != summary.test
             || plan.test != summary.test
             || report.config_digest != plan.config_digest
+            || !crate::test_state::terminal_report::input_matches(&plan, &summary, &report)
             || report.source_digest != plan.source_digest
         {
             return Err(invalid());

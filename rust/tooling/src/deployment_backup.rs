@@ -90,7 +90,7 @@ mod tests {
         db.execute_batch("CREATE TABLE deployments(repository_id TEXT,deployment_id TEXT,current_generation INTEGER,previous_generation INTEGER,source TEXT,public INTEGER,domain TEXT,domain_override TEXT,spec_json TEXT);
             CREATE TABLE components(deployment_id TEXT,name TEXT,type TEXT,generation INTEGER,binding_kind TEXT,binding_identity TEXT,last_error TEXT);
             CREATE TABLE port_assignments(deployment_id TEXT,component TEXT,generation INTEGER,port INTEGER);
-            INSERT INTO deployments VALUES('r1','d1',149,148,'worktree',0,'skydive',NULL,'PRIVATE_SPEC');
+            INSERT INTO deployments VALUES('r1','d1',149,148,'worktree',0,'fixture-host',NULL,'PRIVATE_SPEC');
             INSERT INTO components VALUES('d1','db','postgres',149,'container','container-identity','PRIVATE_ERROR');
             INSERT INTO port_assignments VALUES('d1','db',0,20001);").unwrap();
         assert!(metadata(&db, "other", "d1").unwrap().is_none());

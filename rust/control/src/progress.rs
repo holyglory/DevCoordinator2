@@ -523,6 +523,7 @@ impl ProgressService {
             {
                 runs.entry(summary.run_id.clone())
                     .or_insert(TestHistoryEntry {
+                        supervised_input_id: summary.supervised_input_id,
                         targets: summary.targets.clone(),
                         work: summary.work,
                         run_id: summary.run_id,

@@ -111,5 +111,8 @@
   "closeProjects": "Close project list",
   "moreProjects": "More projects",
   "noProjects": "No projects are available.",
-  "loadingProjects": "Loading projects…"
+  "loadingProjects": "Loading projects…",
+  "allTrees": "All worktrees",
+  "findTree": "Find a worktree",
+  "noMatchingTrees": "No matching worktrees."
 }

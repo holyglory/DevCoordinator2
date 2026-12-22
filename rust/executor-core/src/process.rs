@@ -74,6 +74,7 @@ impl Cancellation {
 }
 
 pub(crate) struct ProcessRequest {
+    pub supervised_input: Option<crate::protocol::SupervisedInput>,
     pub progress: mpsc::UnboundedSender<crate::progress::ProcessUpdate>,
     pub run_id: String,
     pub check_name: String,
@@ -329,8 +330,37 @@ async fn run_process_observed(
                 ..failure(ProcessStatus::Unsafe, None, error.to_string())
             };
         }
+        let grant = permit._guard.take_transport_grant();
+        let verified_return = request
+            .env
+            .get("DC2_TRANSPORT")
+            .and_then(|declaration| serde_json::from_str::<serde_json::Value>(declaration).ok())
+            .is_some_and(|declaration| declaration["verified_return"] == true);
+        if verified_return != grant.is_some() {
+            return ProcessResult {
+                capacity,
+                ..failure(
+                    ProcessStatus::Unsafe,
+                    None,
+                    "Transport return protocol mismatch",
+                )
+            };
+        }
+        if let Some(grant) = grant {
+            request
+                .env
+                .insert("DEVCOORDINATOR_TRANSPORT_GRANT".into(), grant);
+        }
     }
-    let spawned = match spawn_process(&request, stdout_writer, stderr_writer).await {
+    let input = permit._guard.take_supervised();
+    if input.as_ref().map(|grant| grant.binding()) != request.supervised_input.as_ref() {
+        return failure(
+            ProcessStatus::Unsafe,
+            None,
+            crate::supervised::unavailable().to_string(),
+        );
+    }
+    let spawned = match spawn_process(&request, stdout_writer, stderr_writer, input).await {
         Ok(spawned) => spawned,
         Err(spawn) => {
             let mut result = if spawn.storage_failed {
@@ -410,11 +440,32 @@ async fn spawn_process(
     request: &ProcessRequest,
     stdout_writer: CompleteLogWriter,
     stderr_writer: CompleteLogWriter,
+    supervised: Option<crate::supervised::Handoff>,
 ) -> Result<SpawnedProcess, SpawnFailure> {
     if request.command.is_empty() {
         return Err(ExecutorError::new("leaf command is empty").into());
     }
-    let mut command = Command::new(&request.command[0]);
+    // Keep both pinned files alive through spawn. No pathname lookup can
+    // substitute a new executable after the private verification.
+    let files = if let Some(input) = supervised {
+        Some(
+            tokio::task::spawn_blocking(move || input.child_files())
+                .await
+                .map_err(|_| crate::supervised::unavailable())??,
+        )
+    } else {
+        None
+    };
+    let (mut command, stdin) = if let Some((file, executable)) = &files {
+        let mut command = Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+        command.arg0(&request.command[0]);
+        let input = file
+            .try_clone()
+            .map_err(|_| crate::supervised::unavailable())?;
+        (command, Stdio::from(input))
+    } else {
+        (Command::new(&request.command[0]), Stdio::null())
+    };
     if request.env.contains_key("DC2_TRANSPORT") {
         // Only the installed controller, its approved declaration and the
         // per-run executor variables should select the work. HOME allows SSH
@@ -438,7 +489,7 @@ async fn spawn_process(
         .env("DEVCOORDINATOR_SHARED_ARTIFACTS", &request.shared_artifacts)
         .env("DEVCOORDINATOR_DIAGNOSTICS_DIR", &request.diagnostics_dir)
         .env("DEVCOORDINATOR_EVIDENCE_DIR", &request.evidence_dir)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -656,7 +707,7 @@ async fn run_to_exit(
             && let Some(id) = permit._guard.transport()
         {
             outcome.2 = Some(format!(
-                "{}. Worker claim {id} retained. Recover the original ticket before releasing it.",
+                "{}. Inspect worker claim {id} and recover the original ticket before releasing it.",
                 outcome.2.unwrap_or_default()
             ));
         }

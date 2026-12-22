@@ -8,13 +8,37 @@ use devcoordinator2_api::{
     ClientContext, ErrorCode, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolError, RequestEnvelope,
     ResponseEnvelope,
 };
+use devcoordinator2_executor_core::supervised::Handoff;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::{Instant, sleep, timeout};
 
+pub mod private_registration;
 mod start;
 pub mod telegram;
+
+pub async fn supervised_call(
+    socket_path: &Path,
+    operation: String,
+    params: Value,
+    client: ClientContext,
+    approval_fd: i32,
+) -> Result<ResponseEnvelope, ProtocolError> {
+    if !matches!(operation.as_str(), "test.start" | "test.retry") || client.identity.is_some() {
+        return Err(crate::supervised::refuse());
+    }
+    let input = Handoff::from_cli(approval_fd).map_err(|_| crate::supervised::refuse())?;
+    if params["supervised_check"] != input.binding().check {
+        return Err(crate::supervised::refuse());
+    }
+    if params["wait_for_slot"] == false {
+        return attempt(socket_path, operation, params, client, Some(&input))
+            .await
+            .map_err(start::uncertain_outcome);
+    }
+    start::submit(socket_path, operation, params, client, Some(&input)).await
+}
 
 pub async fn call(
     socket_path: &Path,
@@ -48,7 +72,7 @@ pub async fn call(
         }
         let definition = devcoordinator2_api::operation(&operation).expect("known test operation");
         (definition.validate_params)(&params)?;
-        return start::submit(socket_path, operation, params, client).await;
+        return start::submit(socket_path, operation, params, client, None).await;
     }
     call_once(socket_path, operation, params, client).await
 }
@@ -59,6 +83,22 @@ async fn call_once(
     params: Value,
     client: ClientContext,
 ) -> Result<ResponseEnvelope, ProtocolError> {
+    attempt(socket_path, operation, params, client, None).await
+}
+
+async fn attempt(
+    socket_path: &Path,
+    operation: String,
+    params: Value,
+    client: ClientContext,
+    input: Option<&Handoff>,
+) -> Result<ResponseEnvelope, ProtocolError> {
+    if matches!(operation.as_str(), "test.start" | "test.retry")
+        && !params["supervised_check"].is_null()
+        && input.is_none()
+    {
+        return Err(crate::supervised::refuse());
+    }
     let definition = devcoordinator2_api::operation(&operation)
         .ok_or_else(|| ProtocolError::new(ErrorCode::OperationUnknown, "unknown operation"))?;
     (definition.validate_params)(&params)?;
@@ -74,6 +114,9 @@ async fn call_once(
     let mut stream = match timeout(Duration::from_secs(5), UnixStream::connect(socket_path)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) if error.raw_os_error() == Some(libc::EPERM) => {
+            if input.is_some() {
+                return Err(crate::supervised::refuse());
+            }
             let bridge_directory = crate::config::sandbox_bridge_directory(socket_path);
             return call_via_sandbox_bridge(
                 &request,
@@ -122,6 +165,9 @@ async fn call_once(
             )
         })?
         .map_err(transport_error)?;
+    if let Some(input) = input {
+        crate::supervised::submit(&mut stream, input).await?;
+    }
     if !blocking_wait {
         timeout(Duration::from_secs(5), stream.shutdown())
             .await

@@ -22,6 +22,27 @@ project page on desktop, Sketches is one click away. On compact screens, open
 **Project views** and choose **Sketches**. The project list becomes a keyboard
 accessible drawer there. On desktop its width and collapsed state persist.
 
+On **Tests**, **Deployments**, **Usage** and **Performance**, open the button
+beside the project name to choose a repository and worktree. Expand a source
+to see its authorized checkouts. Search by branch, worktree ID or physical
+repository ID within the expanded sources. Load more matches without losing
+the current list. Use the arrow keys to move through choices, Enter to
+choose and Escape to return to the button. **All worktrees** restores the
+repository view.
+
+The selection stays with you across these four pages and when you reload a
+link. The URL carries the physical repository in `repository` and the selected
+worktree ID in `tree`. The `worktree` parameter in a test evidence link still
+identifies the run's evidence. The Console verifies membership and access
+before showing results. A missing or mismatched registration cannot silently
+switch the page to another checkout.
+
+Tests shows the selected checkout's run. Deployments shows sites owned by
+that checkout, even when a different checkout supplied the running version.
+Usage and Performance explain any missing worktree measurements. Choose
+**All worktrees** for available repository totals. The [project registry
+contract](project-explorer.md) describes the identities used for each lookup.
+
 ```mermaid
 flowchart LR
     Console --> Projects
@@ -45,8 +66,22 @@ project's record selection. A feature that needs a repository uses the selected
 source, the project's sole primary source, or its only source. When the choice
 is ambiguous, select a repository to continue.
 
+On **Tests**, **Deployments**, **Codex Usage** and **Performance**, open the
+menu beside the project name. Expand a repository, search for a branch or
+worktree ID and choose one checkout. Each source appears once with its
+registered worktrees, including linked copies. The primary checkout has a
+**Primary** label. A detached checkout or one without a confirmed branch
+uses its worktree ID. Escape returns focus to the button.
+
+The selection follows you among those four pages. Tests uses that checkout's
+run. Deployments shows sites owned by the checkout even when another checkout
+supplied the current build. Usage and Performance explain when the collector
+can only report repository totals. Choose **All worktrees** to see those
+totals and return to the whole repository. An unavailable or mismatched
+selection stops on that page so it cannot silently show someone else's work.
+
 Project URLs use `#/projects/<project_id>?view=<view>`. Optional `repository`,
-`branch`, `checkout`, and exact record parameters stay in that URL, so Back,
+`tree`, `branch`, `checkout`, and exact record parameters stay in that URL, so Back,
 forward, reload, and copied links preserve the selected scope. Existing links such
 as `#/plan/<repository_id>`, `#/tests/<run_id>`, and
 `#/deployments/<deployment_id>` remain accepted. The resolver validates the exact
@@ -216,12 +251,12 @@ Concurrent requests for one unchanged representation can share compression.
    history.
 5. **Tests** opens from Quality in the project directory. The
    selected repository's results appear immediately, newest first,
-   without repeating its name. Matching verified Git origins group independent
-   release clones under the source repository name, including bounded,
-   caller-readable chains of local Git origins and linked worktrees. Missing
-   ancestors, cycles, and ordinary subdirectories never infer a parent. Every action retains
+   without repeating its name. The project registry groups explicitly adopted
+   physical copies under their source repository. Every action retains
    the exact run and checkout. Repositories without a usable origin keep their
-   registered identity; equal display names alone never merge repositories.
+   registered identity. Matching names or nesting inside a project-specific
+   directory cannot establish a relationship. A registered owner stays primary
+   even when a child sorts first or the parent has a custom display name.
    Selection persists across reloads. Each result shows its test, status, date,
    duration, direct actions and small screenshot thumbnails. Check results,
    validation tier, worktree path, exit code and output sizes stay in **Details**.

@@ -686,6 +686,9 @@ pub struct TestConfigDiagnostic {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestStarted {
+    /// Opaque comparison receipt. Never authority to supply an input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_diagnostics: Vec<TestConfigDiagnostic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -967,6 +970,8 @@ pub struct ExecutionCapacity {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1096,6 +1101,8 @@ pub struct TestList {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestHistoryRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1331,6 +1338,9 @@ pub struct TestCapacityBinding {
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransportBinding {
+    /// Require authenticated handoff, receipt and independent workspace checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_return: bool,
     pub role: RemoteRole,
     pub local_millicores: u32,
     pub local_memory_mb: u32,
@@ -1809,6 +1819,12 @@ pub enum DeploymentStateBasis {
 pub struct DeploymentListRow {
     pub deployment_id: String,
     pub repository_id: String,
+    /// Registered worktree that owns this managed deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    /// Explicit registered candidate for the current generation, when proven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_source_worktree_id: Option<String>,
     pub repository_name: Option<String>,
     pub name: String,
     pub source: DeploymentSource,
@@ -1937,6 +1953,12 @@ pub struct DeploymentReadiness {
 pub struct DeploymentStatus {
     pub deployment_id: String,
     pub repository_id: String,
+    /// Registered worktree that owns this managed deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    /// Explicit registered candidate for the current generation, when proven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_source_worktree_id: Option<String>,
     pub repository_name: Option<String>,
     pub name: String,
     pub source: DeploymentSource,

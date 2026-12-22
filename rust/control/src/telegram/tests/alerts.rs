@@ -16,12 +16,21 @@ pub(super) fn subscribe_project(world: &World) {
 }
 
 pub(super) fn development(test: &str, index: usize) -> TelegramEvent {
+    development_with_databases(test, index, vec![])
+}
+
+pub(super) fn development_with_databases(
+    test: &str,
+    index: usize,
+    database_incidents: Vec<crate::test_databases::DatabaseIncident>,
+) -> TelegramEvent {
     use devcoordinator2_api::{
         params::ValidationTier,
         results::{ProofKind, TestStatus},
     };
     TelegramEvent::from(crate::test_lifecycle::TestLifecycleEvent {
         reply_origin: None,
+        database_incidents,
         requester: Value::Null,
         remote_checks: vec![(
             "graphics".into(),
@@ -44,6 +53,7 @@ pub(super) fn development(test: &str, index: usize) -> TelegramEvent {
         termination_reason: None,
     })
     .with("message", "never-forward")
+    .with("database_incidents", json!([{"storage": "never-forward"}]))
     .with("stdout", "never-forward")
     .with("caller_uid", "never-forward")
 }
@@ -122,10 +132,14 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
     state.save_settings(settings, "fixture").unwrap();
     assert_eq!(list(0, 10).len(), 1);
     subscribe_project(&world);
+    let database = crate::test_databases::DatabaseIncident::new(
+        "types".into(),
+        crate::repository_config::PostgresStorage::Memory,
+    );
     assert_eq!(
         world
             .service
-            .enqueue_event(&development("types", 1))
+            .enqueue_event(&development_with_databases("types", 1, vec![database]))
             .unwrap(),
         1
     );
@@ -138,10 +152,30 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
             .unwrap(),
         1
     );
+    // A burst of later runs must not evict the database incident from the
+    // review before the agent can decide what to do with it.
+    for index in 3..=13 {
+        assert_eq!(
+            world
+                .service
+                .enqueue_event(&development("browser", index))
+                .unwrap(),
+            1
+        );
+    }
     assert!(!read(&first, None).unwrap());
     let group = list(waiting.id, 1).pop().unwrap();
     assert_eq!(group.id, first.id);
     assert!(group.body.contains("types") && group.body.contains("browser"));
+    let grouped: Value = serde_json::from_str(&group.body).unwrap();
+    assert_eq!(grouped["count"], 12);
+    assert_eq!(grouped["runs"][0]["run_id"], "run-1");
+    assert_eq!(grouped["runs"][11]["run_id"], "run-12");
+    assert_eq!(
+        grouped["runs"][0]["database_incidents"][0]["storage"],
+        "memory"
+    );
+    assert!(grouped["runs"][1].get("database_incidents").is_none());
     assert!(!group.body.contains("never-forward"));
     assert!(read(&group, Some(r#"{"decision":"quiet","chat_id":77}"#)).is_err());
     assert_eq!(world.outbox_count(), 0);
@@ -149,6 +183,13 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
     assert!(!read(&group, Some(announcement)).unwrap());
     assert_eq!(world.outbox_count(), 0);
     assert_eq!(state.session().unwrap().event_cursor, group.id as u64);
+    let remaining = list(group.id, 1).pop().unwrap();
+    let facts: Value = serde_json::from_str(&remaining.body).unwrap();
+    assert_eq!(facts["count"], 1);
+    assert_eq!(facts["runs"][0]["run_id"], "run-13");
+    assert!(facts["runs"][0].get("database_incidents").is_none());
+    assert!(read(&remaining, Some(r#"{"decision":"quiet"}"#)).unwrap());
+    assert_eq!(deliver(), 0);
 
     // An explicit choice can send or suppress even a critical notice.
     // The active request remains unchanged.

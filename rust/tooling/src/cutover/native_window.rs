@@ -32,14 +32,7 @@ impl HostCutover {
         };
         let env = binding(&self.config.edge_env, 0o027)?;
         let unit = binding(&self.config.edge_unit_path, 0o022)?;
-        // Match exactly one source-owned binding. The instance parser accepts
-        // daemon keys only, and duplicate edge entries cannot establish identity.
-        let exact = |text: &str, key: &str, value: &str| {
-            text.lines()
-                .filter_map(|line| line.split_once('='))
-                .filter(|(name, _)| name.trim() == key)
-                .eq([(key, value)])
-        };
+        use install::edge_source::exact_binding as exact;
         let bound = |root: &Path| {
             exact(
                 &unit,
@@ -61,7 +54,10 @@ impl HostCutover {
         ) || !(bound(&prior.checkout)
             || (prior.source_commit == self.manifest.source_commit && bound(&prior.repository)))
         {
-            return Err("the installed gateway must serve its verified release before native upgrade; use install repair-edge-source first".into());
+            return Err(format!(
+                "the installed gateway must serve its verified release before native upgrade (installed {}, requested {}). Check install maintenance-status and wait for any active installer. Use install repair-edge-source first, then verify the running script, Console and authorized route.",
+                prior.source_commit, self.manifest.source_commit
+            ));
         }
         let config = &self.config;
         if let Some(edge) = self.serving_edge {

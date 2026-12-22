@@ -111,5 +111,8 @@
   "moreProjects": "Ďalšie projekty",
   "noProjects": "Žiadne projekty nie sú k dispozícii.",
   "loadingProjects": "Načítavajú sa projekty…",
-  "destination_storage": "Úložisko"
+  "destination_storage": "Úložisko",
+  "allTrees": "Všetky pracovné kópie",
+  "findTree": "Nájsť pracovnú kópiu",
+  "noMatchingTrees": "Žiadne zodpovedajúce pracovné kópie."
 }

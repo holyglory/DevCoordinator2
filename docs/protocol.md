@@ -230,6 +230,11 @@ without rerunning the finite calculations; the failed apply remains failed.
 `test.list` returns compact current-run summaries and a `next_worktree_id` cursor.
 Pass it as `after_worktree_id`, with optional `limit` (1–50), for the next page.
 An optional `repository_id` restricts the scan to that exact registered repository.
+To retrieve the current summary for a selected worktree, provide both its
+physical `repository_id` and its exact `worktree_id`. Omit `after_worktree_id`.
+This lookup returns at most one run with a null continuation cursor. A
+mismatched pair or a registration with no current summary gives an empty
+`runs` array. The existing server administrator requirement still applies.
 Each page bounds both the worktrees inspected and the returned summaries. A page
 can therefore contain no runs and still have a continuation cursor; continue
 until the cursor is absent, rather than treating an empty page as completion.

@@ -111,5 +111,8 @@
   "moreProjects": "Още проекти",
   "noProjects": "Няма достъпни проекти.",
   "loadingProjects": "Зареждане на проектите…",
-  "destination_storage": "Съхранение"
+  "destination_storage": "Съхранение",
+  "allTrees": "Всички работни копия",
+  "findTree": "Търсене на работно копие",
+  "noMatchingTrees": "Няма съвпадащи работни копия."
 }

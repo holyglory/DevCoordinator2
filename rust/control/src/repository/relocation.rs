@@ -17,6 +17,7 @@ pub mod installer;
 mod mounted;
 mod project_data;
 mod retained_history;
+mod terminal_lineage;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NativeIdentity {
@@ -863,6 +864,8 @@ struct PreparedNative {
     allow_unbound_failed_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention_receipt: Option<crate::storage::evidence::expired_run::Proof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_origin: Option<terminal_lineage::Origin>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_idle_test_fifos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -977,10 +980,21 @@ impl PreparedNative {
                 (self.owner_uid, self.owner_gid),
                 self.fingerprint_version,
                 module,
+                self.terminal_origin.as_ref(),
             );
         }
         if (self.fingerprint_version == 7) != self.module_group.is_some() {
             return Err(blocked("stored module cohort profile is inconsistent"));
+        }
+        #[cfg(target_os = "linux")]
+        if self.fingerprint_version == 6 {
+            return fingerprint_v3::fingerprint_terminal(
+                source,
+                repository_root,
+                identity,
+                (self.owner_uid, self.owner_gid),
+                self.terminal_origin.as_ref(),
+            );
         }
         if let Some(group) = &self.module_group {
             if self.fingerprint_version != 7
@@ -1081,6 +1095,7 @@ struct VerifiedTarget {
 
 pub(crate) mod consumers;
 mod copy_transfer;
+pub(crate) use copy_transfer::tree::attributes as copy_attributes;
 #[cfg(test)]
 mod deployment_fence_tests;
 use consumers::RelocationConsumer;
@@ -1175,6 +1190,7 @@ fn retained_authority(
     receipt: &api::Receipt,
     native: &PreparedNative,
 ) -> Result<(), DatabaseError> {
+    terminal_lineage::verify(connection, receipt, native)?;
     if (native.fingerprint_version == 8) != native.retention_receipt.is_some() {
         return Err(blocked("stored retained terminal run profile is inconsistent").into());
     }
@@ -1977,13 +1993,15 @@ impl Registry {
             ));
         }
         #[cfg(target_os = "linux")]
-        let terminal_runtime_ipc = !data
-            && !copied
-            && bind.is_none()
-            && retention_candidate.is_none()
-            && terminal_ipc::prepare(&old)?;
+        let terminal_origin = if !data && !copied && bind.is_none() && retention_candidate.is_none()
+        {
+            terminal_ipc::prepare(&old)?
+        } else {
+            None
+        };
         #[cfg(not(target_os = "linux"))]
-        let terminal_runtime_ipc = false;
+        let terminal_origin: Option<terminal_lineage::Origin> = None;
+        let terminal_runtime_ipc = terminal_origin.is_some();
         if request.linked_private_submodule.is_some()
             && (copied
                 || bind.is_some()
@@ -2402,6 +2420,7 @@ impl Registry {
             retained_history,
             allow_unbound_failed_process: !copied,
             retention_receipt: None,
+            terminal_origin,
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
             linked_private_submodule: request.linked_private_submodule.clone(),
             preserve_external_environment_reads: request.preserve_external_environment_reads,
@@ -2516,6 +2535,7 @@ impl Registry {
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
             let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),retained_data_requires_old_path:(native.fingerprint_version==project_data::VERSION).then_some(native.data_read_alias),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),module_members:Vec::new(),module_history:Vec::new(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
+            terminal_lineage::verify(connection,&receipt,&native)?;
             connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14)",crate::database::params![relocation_id,request.project_id,request.repository_id,request.worktree_id,request.old_path,request.new_path,native.moves_repository_root,request.idempotency_key,serde_json::to_string(&request).map_err(|_|DatabaseError::Domain(blocked("relocation request cannot be retained")))?,fingerprint,serde_json::to_string(&native).map_err(|_|DatabaseError::Domain(blocked("relocation identity cannot be retained")))?,revision+1,i64::from(caller.uid),now])?;
             if let Some(group)=&native.module_group {group.reserve(connection,&relocation_id,&request.project_id,native.owner_uid,&now,&caller.actor())?;}
             for consumer in &native.consumers {
@@ -3027,6 +3047,12 @@ impl Registry {
             retained_history::commit(connection,receipt,&stored.native.retained_history,stored.native.owner_uid,&now,&caller.actor())?;
             if let Some((source,target))=&copied_artifacts {crate::storage::relocate_copied_source_paths(connection,old,new,&receipt.relocation_id,now_ms,source,target)?;}
             else {crate::storage::relocate_source_paths(connection,old,new,&receipt.relocation_id,now_ms)?;}
+            if stored.native.terminal_origin.is_some() {
+                // inactive_native verified this exact return under admission.
+                // The old receipt remains committed. Only retire its active alias
+                // when this path becomes the same checkout's current registration.
+                connection.execute("DELETE FROM registry_path_aliases WHERE old_path=$1 AND repository_id=$2 AND worktree_id=$3",(&receipt.new_path,&receipt.repository_id,&receipt.worktree_id))?;
+            }
             connection.execute("INSERT INTO registry_path_aliases(old_path,repository_id,worktree_id,new_path,relocation_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",(&receipt.old_path,&receipt.repository_id,&receipt.worktree_id,&receipt.new_path,&receipt.relocation_id,&now))?;
             connection.execute("UPDATE repository_relocations SET state='committed',verified_at=coalesce(verified_at,$1),committed_at=$1,checkout_revision=checkout_revision+1,native_json=$3 WHERE relocation_id=$2",(&now,&receipt.relocation_id,encode_native(&stored.native)?))?;
             connection.execute("DELETE FROM relocation_consumers WHERE relocation_id=$1 AND state='rebound'",[&receipt.relocation_id])?;
@@ -3370,6 +3396,7 @@ fn relocation_fingerprint(
             repository_root,
             native,
             execution_owner,
+            None,
         );
     }
     if version > 3 {
@@ -3728,6 +3755,7 @@ mod fingerprint_v3 {
         _: (u32, u32),
         _: u32,
         _: &str,
+        _: Option<&terminal_lineage::Origin>,
     ) -> Result<String, ProtocolError> {
         Err(blocked("private module source relocation requires Linux"))
     }

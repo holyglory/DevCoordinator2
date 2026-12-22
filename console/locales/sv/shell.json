@@ -111,5 +111,8 @@
   "moreProjects": "Fler projekt",
   "noProjects": "Inga projekt är tillgängliga.",
   "loadingProjects": "Läser in projekt…",
-  "destination_storage": "Lagring"
+  "destination_storage": "Lagring",
+  "allTrees": "Alla arbetskopior",
+  "findTree": "Sök efter en arbetskopia",
+  "noMatchingTrees": "Inga matchande arbetskopior."
 }

@@ -6,6 +6,14 @@ development sequence (0–8). This delivery implements Phase 0 + Phase 1;
 requirements owned by later phases are recorded here so the foundation does
 not contradict them.
 
+## Project independence
+
+- **REQ-CORE-01** (2026-12-22) Apply the same rules to every project.
+  Use explicit registration, approved settings, capabilities and verified
+  facts. Never use a particular project's identity or folder naming convention
+  to assign ownership or grant an exception. Verify equivalent behavior across
+  unrelated names and locations and separation of lookalike resources.
+
 ## Tests (REQ-TEST)
 
 - **REQ-TEST-01** (revised 2026-12-17) The daemon admits a start or retry,
@@ -56,9 +64,13 @@ not contradict them.
   containers carry the exact test identity and are removed on completion,
   timeout, supersession, or the next start. Declared shared/permanent
   database dependencies are never stopped and their data never deleted by
-  test cleanup. The ephemeral PostgreSQL data directory is explicitly set to
-  its bounded tmpfs mount, including PostgreSQL 18 image tags; digest-pinned
-  images retain exact digest verification.
+  test cleanup. Default to bounded memory storage, including PostgreSQL 18.
+  A shared disposable test database may instead use disk and may declare
+  100 to 512 connections. Disk with a limit above 100 uses a 1 GiB shared
+  memory limit for parallel queries. Retain the existing case template
+  behavior, deployment settings and digest checks. Report measured capacity,
+  observed peak use and grouped errors to the responsible test review.
+  Keep missing measurements unknown and raw diagnostics private.
 - **REQ-TEST-10** (2026-08-28, done): An extension-dependent test may use a
   reviewed PostgreSQL-compatible image pinned by immutable SHA-256 digest.
   The root daemon alone pulls and verifies the exact digest; generated
@@ -72,6 +84,9 @@ not contradict them.
   `after` waits for terminal completion and `requires` additionally requires
   success. Repositories do not encode host capacity as fake dependencies or
   run a second worker-budget system.
+  Allow independent checks to use their separate managed output directories
+  concurrently, including equal logical names. Check repository path
+  conflicts across all explicit outputs.
 - **REQ-TEST-12** (2026-09-02, done; supersedes
   DC2-2026-09-01-DETERMINISTIC-CHECK-COMPLETION): Normal check progression comes only
   from the exact process exit or a dedicated inherited completion event bound
@@ -122,6 +137,11 @@ not contradict them.
   and never reconnects or resurrects work
   (DC2-2026-09-01-UPGRADE-TEST-DRAIN,
   DC2-2026-09-01-TRUSTED-LIVE-CHECKOUT).
+  Report actual activity, the verified installer owner and operation, the
+  affected release, deadline, measured prior switch time when available and
+  a safe next action. Allow a bounded wait with admission open before the
+  guarded drain. Postpone on drain timeout without cancelling another job
+  or extending a deadline.
 - **REQ-TEST-16** (2026-12-18, done): Host-wide Auto capacity begins at
   twice the available logical CPU count and retains learned capacity on restart.
   When local checks wait behind the learned limit, two consecutive 15-second
@@ -300,6 +320,10 @@ not contradict them.
   dependencies, inputs and destination without reapproving unrelated
   source edits. Coordinate its claim with that destination's own queue.
   Keep a complete source and configuration identity for test evidence.
+  For verified returns keep the original exclusive ticket from authenticated
+  handoff through a single launch, durable result acknowledgement and verified
+  workspace removal. Preserve the hold through connection and worker restarts.
+  Lost replies must never permit a second launch or premature release.
 - **REQ-TEST-30** (2026-12-19) Keep controller admission and finalization
   separate from executor start and finish. When verifying retained runs for
   relocation or cleanup, require matching identities and an ordered execution
@@ -332,6 +356,18 @@ not contradict them.
   expiry. Acknowledgement requires the live claimant. Hide resolved reminders
   from polling, claims, acknowledgements and inline delivery. Preserve review
   history and require a validated review receipt for completion.
+- **REQ-MESSAGE-03** (2026-12-22) Register a native reminder recipient on
+  creation of its own workstream. Renew only the same active registration.
+  Inspection, lease expiry and following a clock never transfer ownership.
+  Restore message delivery on expiry, suppress duplicates on renewal and keep
+  inline reminders with their recipient. Explicit registration transfers
+  pending reminders while preserving dates, escalation and review receipts.
+- **REQ-MESSAGE-04** (2026-12-22) Provide local private Agent Hub registration
+  through the authenticated socket with bounded private input and response.
+  Publish credentials only to a new 0600 profile in an owner-only directory
+  outside Git. Reject links and races. Limit output to fixed status values
+  and treat any uncertain registration as requiring reconciliation before
+  another attempt. Preserve the existing registration and membership checks.
 
 ## Agent Settings and assignments (REQ-ROUTING)
 
@@ -430,6 +466,10 @@ not contradict them.
   observations when the evidence conflicts. Keep one copy of each hold.
   For a repaired rollback pointer, require the matching locked Git record
   and both names of the exact private recovery file. Preserve every hold.
+  A linked fetch may leave clean main at the installed revision behind a
+  proven descendant. Allow inspection and repair of the verified running
+  gateway in that state. Verify its script, Console tree and access rules
+  before advancing main. Preserve restart and candidate identity checks.
 - **REQ-PROJECT-05** (2026-12-19) Show registered local copies even when
   their source has more than 4,096 branches. Page the complete reference
   listing within 8 MiB per clone and the worktree listing within 1 MiB.
@@ -452,6 +492,14 @@ not contradict them.
   timeout alone never proves that an alias disappeared.
   Direct or nested aliases, changed bindings, persistent exposure, incomplete
   evidence and active use still block the move. Keep the original deadline.
+  For later moves and returns, verify the unbroken sequence of committed
+  directory identities, original plan bytes, exact run and terminal evidence.
+  Refuse incomplete or ambiguous history and preserve every earlier receipt.
+- **REQ-PROJECT-07** (2026-12-22) Account for explicitly registered linked
+  working copies of bare Git stores. Recheck their physical identities,
+  lookup paths and Git return pointers at refresh. Count shared storage once.
+  Leave unverified totals unknown. Observation grants no execution or removal
+  authority and creates no primary checkout.
 
 ## Managed cleanup (REQ-CLEANUP)
 
@@ -567,6 +615,17 @@ not contradict them.
   Verify the target's identity, owner, ancestors, contents, Git registration
   and retention proof again at removal. Keep membership checks for batches
   and refuse ambiguous or unsafe observations.
+- **REQ-CLEANUP-13** (2026-12-22) Show the build outputs that leave with a
+  checkout, those separately eligible for removal and those retained.
+  Recheck exclusive ownership, activity, permissions and contents before
+  releasing each allocation. Keep shared or uncertain outputs and preserve
+  partial results. Report freed space only for verified removal receipts.
+- **REQ-CLEANUP-14** (2026-12-22) Let trusted local callers demonstrate
+  independent preservation of a linked checkout's complete ignored set.
+  Bind a private recovery copy in registered build storage to that target.
+  Verify bytes, ownership, permissions, attributes, links and contents again
+  before removal. Preserve the recovery copy and reject changed, incomplete,
+  active, ambiguous or protected inputs. Keep all other loss checks.
 
 ## Event notifications (REQ-EVENT)
 
@@ -691,6 +750,14 @@ not contradict them.
   application readiness. Missing declared components yield degraded status;
   explicit source freshness includes successive dirty edits. New source and
   migrations require apply; restart preserves finite-service execution receipts.
+- **REQ-DEPLOY-13** (2026-12-22) After a daemon or host restart, automatically
+  restore assigned sites with running intent. Start their saved dependencies
+  in order, verify the original owner, listener, application health and port
+  lease before serving the route, and preserve the audience and generation.
+  Retry delayed services with bounded backoff. Preserve data, credentials,
+  finite receipts and independent stops. Never recreate missing inputs,
+  revive expired previews or hide failed updates. Recover an unexpectedly
+  stopped database even when its web process still accepts connections.
 
 ## Accountability and health (REQ-HEALTH, P3/P4)
 
@@ -893,6 +960,13 @@ not contradict them.
   project directory use the same grouped navigation model. Sketches is reachable
   from the project directory, while host-wide Storage, Health, Bugs, Feature
   requests, Agent hub, Shared glossary, and Administration remain global.
+- **REQ-CONSOLE-09** (2026-12-22): Tests, Deployments, Usage and Performance
+  share one searchable repository and worktree selector. Expand a registered
+  source to see its authorized checkouts, including explicitly adopted copies.
+  Bind a selected worktree to its physical repository and recheck both on
+  navigation. Preserve the selection across these views. Never attribute a
+  candidate's deployment or repository-wide measurements to that worktree.
+  Show when separate measurements are unavailable.
 
 ## Public access (REQ-ACCESS, P5)
 

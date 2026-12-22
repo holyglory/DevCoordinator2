@@ -14,7 +14,7 @@ bench = false
 [dependencies]
 devcoordinator2-executor-protocol = { path = "../executor-protocol" }
 libc.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["net"] }
 quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true

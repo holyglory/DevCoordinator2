@@ -165,6 +165,7 @@ impl DeliveryService {
             || plan.config_digest != catalog.config_sha256
             || !local::covers(completion, &params.run_id, &params.check, &plan)
             || report.run_id != plan.run_id
+            || !crate::test_state::terminal_report::input_matches(&plan, &summary, &report)
             || report.test != plan.test
             || report.proof != plan.proof
             || report.requested_tier != plan.requested_tier

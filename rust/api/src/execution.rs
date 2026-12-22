@@ -56,7 +56,7 @@ impl Default for DemandContract {
         Self {
             exclusive_semantics: "exact_named_worker_lock".into(),
             generic_resource_match: "exact_name_and_both_jobs_must_request_it".into(),
-            gpu_example: "Use demand.exclusive=[\"gpu\"] on every participating job. Set demand.quiet=true for measurements. Verify hardware separately. Approved DC2_TRANSPORT wrappers share these locks on workers with health.transport_claims=true. They hold through verified collection. Recover failed claims before release.".into(),
+            gpu_example: "Use demand.exclusive=[\"gpu\"] on every participating job. Set demand.quiet=true for measurements. Verify hardware separately. Approved DC2_TRANSPORT controllers share these locks with health.transport_claims=true. For authenticated single-launch handoff and recovery require verified_return=true and health.verified_transport_return=true. The existing controller must retain its grant, verify the result and obtain wrapper cleanup acknowledgement. The worker checks absence only for its ticket directory. See docs/execution-hosts.md.".into(),
             unadvertised_device: "waits_with_device_unavailable_until_advertised_in_health.devices".into(),
             cpu_limit_percent: devcoordinator2_worker::CPU_HOT as u8,
             sustained_cpu_seconds: devcoordinator2_worker::CPU_WINDOW,

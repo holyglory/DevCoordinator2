@@ -422,7 +422,13 @@ pub(super) fn ensure_with_missing(
 
 fn inspect_namespace(namespace: &File) -> Result<NamespaceSockets, ProtocolError> {
     let descriptor = namespace.as_raw_fd();
-    let mut child = Command::new(std::env::current_exe().map_err(|_| unavailable())?);
+    #[cfg(not(test))]
+    let daemon = std::env::current_exe().map_err(|_| unavailable())?;
+    // The Rust test harness does not implement the daemon's private command.
+    // The isolated native fixture stages the candidate beside its executor.
+    #[cfg(test)]
+    let daemon = crate::test_lifecycle::default_executor_path().with_file_name("devcoordinator2");
+    let mut child = Command::new(daemon);
     child
         .arg("--internal-terminal-ipc-unix-dump")
         .env_clear()

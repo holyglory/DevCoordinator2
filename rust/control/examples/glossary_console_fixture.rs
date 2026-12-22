@@ -174,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if health {
         database.transaction(|c| {
-            c.execute("UPDATE repositories SET display_name='Kaizen' WHERE repository_id='r1111111111111111'",[])?;
+            c.execute("UPDATE repositories SET display_name='Mintleaf' WHERE repository_id='r1111111111111111'",[])?;
             c.execute("UPDATE deployments SET source='checkout',name='web',state='failed'",[])?;
             for (key,kind,subject_kind,subject,severity,message) in [
                 ("component/d1111111111111111/web/unhealthy","component_unhealthy","component","d1111111111111111/web","critical","web exited"),

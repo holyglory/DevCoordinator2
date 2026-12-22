@@ -51,6 +51,16 @@ owned sources without a native event mechanism. No agent, conversation, turn,
 task-execution, or wake-up semantics are introduced; clients decide what an
 event or elapsed heartbeat means.
 
+## test.list
+
+List visible test summaries with an optional `repository_id`, a page
+`limit` from 1 to 50 and the prior page's `next_worktree_id` as
+`after_worktree_id`. To inspect one checkout, supply both its physical
+`repository_id` and `worktree_id` and omit the cursor. Find the pair with
+[`project.context`](project-explorer.md). An exact lookup never substitutes
+another checkout. The result can be empty, for example when there is no
+visible run for that checkout.
+
 ## test.start
 
 Args:
@@ -1006,7 +1016,22 @@ journey. The typed registry is the schema authority:
   prerequisites. These terminal replies have `retryable: false` and
   `waitable: false`. They preserve the original error and item results.
   Missing or inconsistent plan references can leave guidance absent.
-  For `project.checkout.remove.job`, match each `targets[].worktree_id` to
+  For a trusted local linked checkout, an optional
+  `targets[].retained_ignored_copy` on `project.checkout.remove.plan` names
+  an existing private copy by 32 lowercase hexadecimal digits. See
+  [preserving ignored files](project-explorer.md#preserving-ignored-files).
+  Check `plan.targets[].retained_ignored` for the verified `copy_id`, `files`,
+  `bytes` and `fingerprint`. A missing proof grants no new permission.
+  When checkout review finishes, `plan.targets[].artifacts` lists each
+  allocation's `artifact_id`, `revision`, `kind`, `allocated_bytes`,
+  `blockers` and `disposition`. The dispositions are `remove` for explicitly
+  exclusive separate build outputs, `remove_with_checkout` for contained
+  allocations and `retain` for separate data kept in place. An absent
+  array grants no additional removal authority. Check the exact effect
+  before approval. The review, approval and start bind the same scope.
+  See [build ownership and accounting](project-explorer.md#build-outputs-in-a-checkout-removal).
+  For `project.checkout.remove.job`, compare each removal with its
+  `job.receipts` entry by artifact ID. Match each `targets[].worktree_id` to
   the reviewed copy. Use that target's current `fully_removed` and
   `receipt_id` for branch retirement. A final Git refusal before any unlink
   produces a `blocked` item with its reason and no `space_change`. Earlier

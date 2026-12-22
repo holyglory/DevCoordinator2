@@ -306,6 +306,7 @@ impl World {
         }
         let layout = Layout {
             runtime_dir: root.join("runtime"),
+            source_cache: root.join("pins"),
             configuration: root.join("etc/edge/tls-renewal.json"),
             manifest: root.join("etc/install-manifest.json"),
             edge_env: root.join("etc/edge.env"),
@@ -452,8 +453,8 @@ impl World {
         write_private(
             &world.layout.edge_env,
             format!(
-                "EDGE_BASE_DOMAIN=example.test\nEDGE_HTTPS_PORT={}\n",
-                world.port
+                "EDGE_BASE_DOMAIN=example.test\nEDGE_HTTPS_PORT={}\nEDGE_UI_SOURCE_REVISION=git:{COMMIT}\nEDGE_CONSOLE_DIR={}/console\n",
+                world.port, world.runner.root.display()
             )
             .as_bytes(),
         );
@@ -614,6 +615,109 @@ fn write_private(path: &Path, bytes: &[u8]) {
 
 fn text_path(path: &Path) -> &str {
     path.to_str().unwrap()
+}
+
+#[test]
+fn renewed_tls_following_edge_pin_keeps_the_installed_source_and_access() {
+    let world = World::new();
+    world.configure();
+    let before = world.assert_routes();
+    let root = &world.runner.root;
+    std::fs::create_dir(root.join("console")).unwrap();
+    write_private(&root.join("console/index.html"), b"reviewed Console");
+    let git = |args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "installed"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let mut installed = install::read_and_verify_manifest_owned(
+        &world.layout.manifest,
+        &world.runner,
+        world.layout.owner.0,
+    )
+    .unwrap();
+    installed.source_commit = commit.clone();
+    for binary in &mut installed.binaries {
+        binary.source_commit = commit.clone();
+    }
+    install::write_manifest(&world.layout.manifest, &installed, world.layout.owner).unwrap();
+    struct PinnedRunner<'a>(&'a FixtureRunner, &'a str);
+    impl CommandRunner for PinnedRunner<'_> {
+        fn run(&self, request: &CommandRequest) -> Result<CommandOutput, String> {
+            if request.program == Path::new("/usr/bin/git")
+                && !request.args.iter().any(|a| a == "fetch")
+            {
+                return HostRunner.run(request);
+            }
+            if request.args == [OsString::from("--source-commit")] {
+                return Ok(output_of(true, self.1.to_owned()));
+            }
+            if request.program == Path::new("/usr/bin/setfacl") {
+                return Ok(output_of(true, String::new()));
+            }
+            self.0.run(request)
+        }
+    }
+    let runner = PinnedRunner(&world.runner, &commit);
+    let pin = install::edge_source::prepare(
+        &installed,
+        &world._temporary.path().join("pins"),
+        world.layout.owner,
+        &runner,
+    )
+    .unwrap();
+    install::edge_source::bind(
+        &pin,
+        &world.layout.edge_unit,
+        &world.layout.edge_env,
+        "fixture-edge",
+        world.layout.owner.0,
+        &runner,
+    )
+    .unwrap();
+    let saved_env = std::fs::read(&world.layout.edge_env).unwrap();
+    let saved_unit = std::fs::read(&world.layout.edge_unit).unwrap();
+    world.runner.fail_probe.store(true, Ordering::SeqCst);
+    let error = deploy_at(&world.layout, &world.lineage, &commit, &runner)
+        .err()
+        .unwrap();
+    assert!(error.contains("previous edge was restored"), "{error}");
+    world.assert_previous_files();
+    assert_eq!(world.assert_routes(), before);
+    // The pinned service still needs its renewed certificate while the
+    // canonical checkout advances to different gateway and Console assets.
+    write_private(&root.join("console/index.html"), b"new Console");
+    write_private(&root.join("edge/devcoordinator2-edge.mjs"), b"new gateway");
+    git(&["commit", "-qam", "advance checkout"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let mut conflicting = saved_env.clone();
+    conflicting.extend_from_slice(b"EDGE_CONSOLE_DIR=/another/console\n");
+    write_private(&world.layout.edge_env, &conflicting);
+    assert!(deploy_at(&world.layout, &world.lineage, &commit, &runner).is_err());
+    write_private(&world.layout.edge_env, &saved_env);
+    let receipt = deploy_at(&world.layout, &world.lineage, &commit, &runner).unwrap();
+    assert_eq!(receipt.status, "renewed");
+    assert_ne!(world.assert_routes(), before);
+    assert_eq!(std::fs::read(&world.layout.edge_env).unwrap(), saved_env);
+    assert_eq!(std::fs::read(&world.layout.edge_unit).unwrap(), saved_unit);
+    write_private(&pin.checkout.join("console/index.html"), b"unexpected");
+    assert!(deploy_at(&world.layout, &world.lineage, &commit, &runner).is_err());
 }
 
 #[test]

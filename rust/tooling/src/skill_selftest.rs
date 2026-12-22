@@ -120,6 +120,9 @@ pub fn validate_dev_coordinator_contract(
             "output_files",
             "hold_for_review",
             "review_pending",
+            "review.delivery.register",
+            "agent-hub-register-private",
+            "registration_unconfirmed",
             "execution-download",
             "binding_digest",
             "queue_position",
@@ -186,6 +189,9 @@ pub fn validate_dev_coordinator_contract(
             "project.checkout.remove.job",
             "refreshed_plan_ids",
             "checkout_git_changed",
+            "retained_ignored_copy",
+            "checkout_retained_copy_changed",
+            "checkout_retained_copy_unverified",
             "fully_removed",
             "receipt_id",
             "space_change",
@@ -253,6 +259,7 @@ pub fn validate_dev_coordinator_contract(
             "operations",
             "schema",
             "mcp",
+            "agent-hub-register-private",
             "materialize",
             "emit-event",
         ],
@@ -600,6 +607,16 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             if message.get(field).is_none() {
                 return Err(format!("missing AgentMessage.{field} in {name}"));
             }
+        }
+    }
+    if name == "project.checkout.remove.plan" {
+        let target = &observed["inputSchema"]["$defs"]["Target"];
+        if target["properties"].get("retained_ignored_copy").is_none()
+            || observed["outputSchema"]["$defs"]["CheckoutEffect"]["properties"]
+                .get("retained_ignored")
+                .is_none()
+        {
+            return Err("checkout review must expose independent ignored-file preservation".into());
         }
     }
     if name == "project.checkout.remove.job" {
@@ -1026,6 +1043,9 @@ mod tests {
             "output_files",
             "hold_for_review",
             "review_pending",
+            "review.delivery.register",
+            "agent-hub-register-private",
+            "registration_unconfirmed",
             "agent.message.poll",
             "agent.message.claim",
             "agent.message.ack",
@@ -1080,6 +1100,9 @@ mod tests {
             "project.checkout.remove.job",
             "refreshed_plan_ids",
             "checkout_git_changed",
+            "retained_ignored_copy",
+            "checkout_retained_copy_changed",
+            "checkout_retained_copy_unverified",
             "fully_removed",
             "receipt_id",
             "space_change",

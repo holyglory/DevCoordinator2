@@ -157,7 +157,7 @@ fn governed_run_fails_closed_without_capacity_broker() {
         .join("../executor-protocol/tests/fixtures/backend-plan.json");
     let output = Command::new(binary())
         .arg("run")
-        .arg(fixture)
+        .arg(&fixture)
         .env_remove("DEVCOORDINATOR_CAPACITY_SOCKET")
         .output()
         .expect("governed run");
@@ -166,6 +166,37 @@ fn governed_run_fails_closed_without_capacity_broker() {
         String::from_utf8_lossy(&output.stderr)
             .contains("DEVCOORDINATOR_CAPACITY_SOCKET is required")
     );
+
+    // A project cannot supply its own approval in JSON or redirect a file
+    // into the local validation program to avoid the supervised permit.
+    let repo = Repository::new();
+    let mut plan: serde_json::Value = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+    plan["worktree_root"] = serde_json::json!(repo.0);
+    plan["current_dir"] = serde_json::json!(repo.0.join(".devcoordinator/current"));
+    plan["log_dir"] = serde_json::json!(repo.0.join(".devcoordinator/test/logs/runs/run-golden-1"));
+    let mut check = plan["checks"][1].clone();
+    check["command"] = serde_json::json!(["/usr/bin/test", "-f", "/dev/stdin"]);
+    check["requires"] = serde_json::json!([]);
+    check["env"] = serde_json::json!({});
+    plan["checks"] = serde_json::json!([check]);
+    plan["supervised_input"] = serde_json::json!({"check":"unit", "binding_id":"a".repeat(64)});
+    let path = repo.0.join("plan.json");
+    fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    for mode in ["run", "run-local"] {
+        let output = Command::new(binary())
+            .arg(mode)
+            .arg(&path)
+            .stdin(fs::File::open(repo.0.join("source.txt")).unwrap())
+            .env_remove("DEVCOORDINATOR_CAPACITY_SOCKET")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("supervised input requires an authenticated local permit")
+        );
+        assert!(!repo.0.join(".devcoordinator").exists());
+    }
 }
 
 #[test]

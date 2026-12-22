@@ -229,6 +229,7 @@ impl TestLifecycle {
             .registry
             .ensure_test_input_execution_available(path)?;
         let params = StartTest {
+            supervised_check: None,
             path: preview.path.clone(),
             test: preview.test,
             checks: preview.checks,
@@ -311,7 +312,7 @@ impl TestLifecycle {
         unit: &str,
         environment: &BTreeMap<String, String>,
     ) -> Option<RemoteRun> {
-        if caller.is_console() || caller.uid == 0 {
+        if caller.is_console() || caller.uid == 0 || plan.supervised_input.is_some() {
             return None;
         }
         let path = PathBuf::from(std::env::var_os(

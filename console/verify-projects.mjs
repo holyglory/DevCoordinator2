@@ -335,7 +335,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     return verifyProjectFormals({page,base,call,check,cookieFor,out,root,temporary,id});
   }
   await verifyProjectNavigation({page,browser,base,cookieFor,check});
-  const branch=()=>page.locator('[data-pe-branch]').filter({hasText:'codex/clock-divider-drag'});
+  const branch=()=>page.locator('[data-pe-branch]').filter({hasText:'feature/sample-list-sort'});
   await check('Live handoff requires a recent complete GitHub observation independent of local availability',async()=>{
     const now=Date.now(),last_success=new Date(now).toISOString();
     const fresh={github_url:'https://github.com/fixture-owner/fixture-project',refresh_state:'failed',error:'Local snapshot unavailable',github_observation:{job_id:'fixture-refresh',state:'fresh',last_success}};
@@ -351,13 +351,53 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     const other=await call('project.list',{},'outsider@example.test');
     assert.equal(other.projects.some(p=>p.project_id===id),false);
   });
+  await check('Select a registered worktree from Tests and reopen the same checkout', async () => {
+    const repository = fixture.repository_id, tree = fixture.feature_worktree_id;
+    const state = await call('project.status', {project_id:id});
+    const primary = state.checkouts.find(row => row.role === 'primary' && row.repository_id === repository);
+    assert.ok(primary);
+    const selector = '[data-pick-worktree="' + tree + '"]';
+    const trigger = page.locator('[data-worktree-trigger]');
+    await page.goto(route + '?' + new URLSearchParams({view:'tests',repository}));
+    await page.locator('#test-runs-collection').waitFor({state:'attached'});
+    await trigger.click();
+    const group = page.locator('[data-worktree-group="' + repository + '"]');
+    await group.locator(selector).waitFor();
+    assert.equal(await page.locator('[data-worktree-repository]').count(), state.repositories.length);
+    assert.equal(await group.locator('[data-pick-worktree="' + primary.worktree_id + '"] small').innerText(), 'Primary');
+    const search = page.locator('[data-worktree-search]');
+    await search.fill('sample-list-sort');
+    await group.locator('[data-pick-worktree="' + primary.worktree_id + '"]').waitFor({state:'detached'});
+    assert.match(await group.locator(selector).innerText(), /feature\/sample-list-sort/);
+    const requested = () => page.waitForResponse(response => response.url().endsWith('/api/v3/test.list')
+      && response.request().postDataJSON().worktree_id === tree);
+    const verifySelected = async read => {
+      const response = await read;
+      assert.equal(response.status(), 200);
+      assert.equal(response.request().postDataJSON().repository_id, repository);
+      const result = await response.json();
+      assert.ok(result.ok && result.data.runs.every(run => run.repository_id === repository && run.worktree_id === tree));
+      await page.locator('#test-runs-collection').waitFor({state:'attached'});
+      assert.match(await trigger.innerText(), /feature\/sample-list-sort/);
+    };
+    const selected = requested();
+    await group.locator(selector).click();
+    await verifySelected(selected);
+    const reopened = requested();
+    await page.reload();
+    await verifySelected(reopened);
+    await trigger.click();
+    await group.locator(selector + '[aria-current="true"]').waitFor();
+    await search.press('Escape');
+    assert.ok(await trigger.evaluate(button => button === document.activeElement));
+  },page);
   await check('Explorer renders real branches and copy relationships',async()=>{
     await page.goto(route); await branch().waitFor();
     await branch().click();
-    assert.match(await page.locator('[data-project-title]').innerText(),/HDL Ripper/);
+    assert.match(await page.locator('[data-project-title]').innerText(),/Orchard Lab/);
     assert.equal(await page.locator('.pe-tree-panel').count(),2);
     assert.ok(await page.locator('.pe-copy.linked').count()>=1);
-    assert.match(await page.locator('[data-pe-inspector]').innerText(),/Dragging preserves connections/);
+    assert.match(await page.locator('[data-pe-inspector]').innerText(),/Sorting preserves samples/);
     assert.equal(await page.locator('.pe-copy').filter({hasText:'Primary'}).count()>=1,true);
     // Branch inventory is available before Git has inspected each checkout.
     // Unknown cleanliness during that interval must never be treated as clean.
@@ -374,39 +414,39 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   await check('Projects connect host navigation to the existing Plan',async()=>{
     await selectFeature(page,'plan');
     await page.locator('.plan-context').waitFor();
-    assert.match(await page.locator('[data-project-title]').innerText(),/HDL Ripper/);
+    assert.match(await page.locator('[data-project-title]').innerText(),/Orchard Lab/);
     await assertProjectRoute(page,{project:id},'plan',{repository:fixture.repository_id});
     await page.locator('#nav-toggle').click();
     await page.locator('#nav a[data-view=health]').click();
     await page.locator('#nav-toggle').click();
     await page.locator('#nav a[data-view=projects]').click();
-    await page.locator('main [data-choose-project]').filter({hasText:'HDL Ripper'}).click();
+    await page.locator('main [data-choose-project]').filter({hasText:'Orchard Lab'}).click();
     await selectFeature(page,'copies');
     await branch().waitFor();await branch().click();
-    assert.match(await page.locator('[data-project-title]').innerText(),/HDL Ripper/);
+    assert.match(await page.locator('[data-project-title]').innerText(),/Orchard Lab/);
   },page);
   await check('Branch metadata editing persists and reloads',async()=>{
     await page.locator('[data-pe-edit]').click();
-    await page.locator('[data-pe-editor] [name=intent]').fill('Keep every clock-divider connection while dragging');
+    await page.locator('[data-pe-editor] [name=intent]').fill('Keep every sample label while changing sort order');
     await page.locator('[data-pe-editor] [name=owner]').fill('Explorer operator');
     await page.locator('[data-pe-editor] [type=submit]').click();
     await page.locator('[data-pe-editor]').waitFor({state:'detached'});
     const result=await call('project.status',{project_id:id});
-    const row=result.branches.find(b=>b.branch_name==='codex/clock-divider-drag');
-    assert.equal(row.intent,'Keep every clock-divider connection while dragging');
+    const row=result.branches.find(b=>b.branch_name==='feature/sample-list-sort');
+    assert.equal(row.intent,'Keep every sample label while changing sort order');
     assert.equal(row.owner,'Explorer operator');
     await page.reload(); await branch().waitFor();await branch().click();
-    await page.getByText('Keep every clock-divider connection while dragging',{exact:true}).waitFor();
+    await page.getByText('Keep every sample label while changing sort order',{exact:true}).waitFor();
   },page);
   await check('Concurrent edits cannot silently overwrite intent',async()=>{
-    const data=await call('project.status',{project_id:id});const b=data.branches.find(b=>b.branch_name==='codex/clock-divider-drag');
-    await call('project.branch.update',{project_id:id,branch_id:b.branch_id,expected_revision:b.revision,next_action:'Review the drag interaction'});
+    const data=await call('project.status',{project_id:id});const b=data.branches.find(b=>b.branch_name==='feature/sample-list-sort');
+    await call('project.branch.update',{project_id:id,branch_id:b.branch_id,expected_revision:b.revision,next_action:'Review the new sort order'});
     const denied=await request('project.branch.update',{project_id:id,branch_id:b.branch_id,expected_revision:b.revision,intent:'Stale draft'},'owner@example.test');
     assert.equal(denied.ok,false);assert.match(denied.error.code,/conflict/);
   });
   await check('Selecting a branch loads its complete stored description',async()=>{
-    const data=await call('project.status',{project_id:id});const row=data.branches.find(b=>b.branch_name==='codex/clock-divider-drag');
-    const full='Preserve every attached connection and label while the clock divider moves. '.repeat(18)+' Complete intent ends here.';
+    const data=await call('project.status',{project_id:id});const row=data.branches.find(b=>b.branch_name==='feature/sample-list-sort');
+    const full='Preserve every sample and label when sorting by the date of collection. '.repeat(18)+' Complete intent ends here.';
     await call('project.branch.update',{project_id:id,branch_id:row.branch_id,expected_revision:row.revision,intent:full});
     try {
       const list=await call('project.branch.list',{project_id:id,limit:50});
@@ -423,7 +463,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     if(await page.locator('[data-pe-cancel-edit]').isVisible()) await page.locator('[data-pe-cancel-edit]').click();
     await page.locator('[data-pe-show-commits]').check();
     await page.locator('.pe-commit').first().waitFor();
-    assert.match(await page.locator('.pe-commits').innerText(),/Preserve connections while dragging/);
+    assert.match(await page.locator('.pe-commits').innerText(),/Preserve labels when sorting samples/);
     await fs.writeFile(path.join(fixture.feature,'continued-work.txt'),'The selected branch continues after the first observation.\n');
     await execute('git',['-C',fixture.feature,'add','continued-work.txt']);
     await execute('git',['-C',fixture.feature,'-c','user.name=Explorer fixture','-c','user.email=fixture@example.test','commit','-qm','Continue the selected branch']);
@@ -531,13 +571,13 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     await page.locator('.pe-commit').filter({hasText:'Continue the selected branch'}).waitFor({timeout:30000});
   },page);
   await check('A background refresh preserves the active branch and path search',async()=>{
-    await page.locator('[data-pe-search] input').fill('clock-divider');await page.locator('[data-pe-search] button').click();
+    await page.locator('[data-pe-search] input').fill('sample-list');await page.locator('[data-pe-search] button').click();
     await branch().waitFor();
     await page.locator('[data-pe-refresh]:not([disabled])').waitFor();await page.locator('[data-pe-refresh]').click();
     await page.locator('[data-pe-refresh]:not([disabled])').waitFor({timeout:30000});
-    assert.ok((await page.locator('[data-pe-branch]').allTextContents()).every(text=>text.includes('clock-divider')));
+    assert.ok((await page.locator('[data-pe-branch]').allTextContents()).every(text=>text.includes('sample-list')));
     await page.locator('[data-pe-search] input').fill('');await page.locator('[data-pe-search] button').click();
-    await page.locator('[data-pe-branch]').filter({hasText:'waveform-export'}).waitFor();
+    await page.locator('[data-pe-branch]').filter({hasText:'catalog-export'}).waitFor();
   },page);
   await check('Source and build space keeps missing values explicit',async()=>{
     await selectFeature(page,'storage');
@@ -570,11 +610,11 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   },page);
   await check('Operators edit only authorized project metadata',async()=>{
     const data=await call('project.status',{project_id:id},'operator@example.test');
-    const b=data.branches.find(b=>b.branch_name==='codex/clock-divider-drag');
+    const b=data.branches.find(b=>b.branch_name==='feature/sample-list-sort');
     const result=await call('project.branch.update',{project_id:id,branch_id:b.branch_id,expected_revision:b.revision,owner:'Operator'},'operator@example.test');
     assert.equal(result.owner,'Operator');
     const context=await browser.newContext({viewport:{width:1440,height:1024}});
-    try {await context.addCookies([cookieFor('operator@example.test')]);const p=await context.newPage();await p.goto(route);await p.locator('[data-pe-branch]').first().waitFor();await p.locator('[data-pe-branch]').filter({hasText:'codex/clock-divider-drag'}).click();assert.equal(await p.locator('[data-pe-edit]').isVisible(),true);assert.equal(await p.locator('[data-pe-copy-path]').count(),0);}finally{await context.close();}
+    try {await context.addCookies([cookieFor('operator@example.test')]);const p=await context.newPage();await p.goto(route);await p.locator('[data-pe-branch]').first().waitFor();await p.locator('[data-pe-branch]').filter({hasText:'feature/sample-list-sort'}).click();assert.equal(await p.locator('[data-pe-edit]').isVisible(),true);assert.equal(await p.locator('[data-pe-copy-path]').count(),0);}finally{await context.close();}
   });
   await check('Viewer reads exclude absolute paths and mutations',async()=>{
     const data=await call('project.status',{project_id:id},'viewer@example.test');
@@ -678,20 +718,57 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
         p.setDefaultTimeout(30000);
         await check(name,async()=>{
           await p.goto(`${route}?checkout=${worktreeId}`);
+          const review=p.waitForResponse(r=>r.url().endsWith('/api/v3/project.checkout.remove.plan'));
           await p.locator(`[data-project-explorer][data-pe-checkout="${worktreeId}"] [data-pe-remove]`).click();
-          await run(p);
+          const reply=await(await review).json();
+          assert.equal(reply.ok,true);
+          await run(p,reply.data.job.job_id);
         },p);
       } finally {await context.close();}
     }
-    await checkRemoval('Operator removes a remotely preserved temporary checkout through Console',
-      'operator@example.test',fixture.safe_worktree_id,async p=>{
-        await p.locator('.pe-removal-dialog[data-removal-result=ready]').waitFor();
+    await checkRemoval('Operator removes a remotely preserved temporary checkout and its exclusive build through Console',
+      'operator@example.test',fixture.safe_worktree_id,async (p,reviewId)=>{
+        const dialog=p.locator('.pe-removal-dialog[data-removal-result=ready]');
+        await dialog.waitFor();
+        const {exclusive,shared}=fixture.cleanup_outputs;
+        const {plan}=await call('project.checkout.remove.plan.status',{project_id:id,job_id:reviewId},'operator@example.test');
+        const target=plan.targets.find(t=>t.worktree_id===fixture.safe_worktree_id);
+        assert.equal(target.artifacts.find(a=>a.artifact_id===exclusive.id).disposition,'remove');
+        assert.equal(target.artifacts.find(a=>a.artifact_id===shared.id).disposition,'retain');
+        assert.equal(target.retained_external_artifacts,1);
+        assert.equal(target.retained_external_bytes,shared.bytes);
+        assert.ok(target.estimated_reclaimable_bytes>=exclusive.bytes);
+        assert.equal(plan.estimated_reclaimable_bytes,target.estimated_reclaimable_bytes);
+        const size=bytes=>{
+          assert.ok(Number.isSafeInteger(bytes) && bytes>=0);
+          const units=['B','KiB','MiB','GiB','TiB'];
+          let i=0;
+          while(bytes>=1024 && i<units.length-1){bytes/=1024;i++;}
+          return `${bytes.toLocaleString('en-US',{maximumFractionDigits:i?1:0})} ${units[i]}`;
+        };
+        const text=await dialog.innerText();
+        assert.ok(text.includes(plan.effect) && text.includes(exclusive.id));
+        assert.ok(text.includes(`Separate build outputs will remain: 1 (${size(shared.bytes)})`));
+        assert.ok(text.includes(`Estimated space to reclaim: ${size(plan.estimated_reclaimable_bytes)}`));
         const started=p.waitForResponse(r=>r.url().endsWith('/api/v3/project.checkout.remove.start'));
         await p.locator('.pe-removal-dialog [data-start]').click();const reply=await(await started).json();assert.equal(reply.ok,true);
         await p.locator('[data-pe-job]').filter({hasText:'Removal verified'}).waitFor();
         await assert.rejects(fs.stat(fixture.safe),{code:'ENOENT'});
         const result=await call('project.checkout.remove.job',{project_id:id,job_id:reply.data.job.job_id},'operator@example.test');
         assert.equal(result.targets.find(t=>t.worktree_id===fixture.safe_worktree_id).fully_removed,true);
+        assert.equal(result.plan_id,plan.plan_id);
+        const receipts=result.job.receipts.filter(r=>r.artifact_id===exclusive.id);
+        assert.equal(receipts.length,1);
+        assert.equal(receipts[0].status,'removed');
+        assert.ok(!result.job.receipts.some(r=>r.artifact_id===shared.id));
+        assert.ok((await p.locator('[data-pe-job]').innerText()).includes(size(result.job.reclaimed_bytes)));
+        await assert.rejects(fs.stat(exclusive.path),{code:'ENOENT'});
+        assert.deepEqual(JSON.parse(await fs.readFile(path.join(shared.path,'check-report.json'),'utf8')),{output:'shared'});
+        const row=await call('project.checkout.get',{project_id:id,worktree_id:fixture.safe_worktree_id},'operator@example.test');
+        assert.equal(row.source_bytes,0);
+        assert.equal(row.build_bytes,shared.bytes);
+        assert.equal(row.local_bytes,shared.bytes);
+        assert.deepEqual(row.artifact_ids,[shared.id]);
         assert.ok(await fs.stat(fixture.primary));
       });
     await checkRemoval('Dirty local data requires the explicit administrator approval shown in Console',
@@ -825,7 +902,7 @@ async function verifyProjectFormals({page,base,call,check,cookieFor,out,root,tem
   ];
   for (const suite of suites.filter(entry=>entry.binary && (!process.env.CONSOLE_VERIFY_AGENT_SETTINGS_ONLY || entry.name==='settings'))) await check(`Project ${suite.name} fresh formal light and dark coverage`,async()=>{
     const binary=suite.binary;const pw=process.env.CONSOLE_VERIFY_PLAYWRIGHT||'/opt/holyskills-validation-runtime';
-    const status=await call('project.status',{project_id:id});const branchId=status.branches.find(b=>b.branch_name==='codex/clock-divider-drag').branch_id;
+    const status=await call('project.status',{project_id:id});const branchId=status.branches.find(b=>b.branch_name==='feature/sample-list-sort').branch_id;
     const index=await page.request.get(base);assert.equal(index.status(),200);
     assert.ok((await index.body()).equals(await fs.readFile(path.join(root,'console/index.html'))));
     const sourceBinding={expected:index.headers().etag,responseHeader:'etag',metaName:null};

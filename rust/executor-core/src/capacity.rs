@@ -31,7 +31,13 @@ pub struct CapacityObservation {
 type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ExecutorError>> + Send + 'a>>;
 
 pub trait CapacityPermit: Send {
+    fn take_supervised(&mut self) -> Option<crate::supervised::Handoff> {
+        None
+    }
     fn transport(&self) -> Option<&str> {
+        None
+    }
+    fn take_transport_grant(&mut self) -> Option<String> {
         None
     }
     fn transport_step(&mut self, _complete: bool) -> TransportFuture<'_> {
@@ -78,8 +84,14 @@ struct ProcessReservation {
     _reservation: Arc<ResourceReservation>,
 }
 impl CapacityPermit for ProcessReservation {
+    fn take_supervised(&mut self) -> Option<crate::supervised::Handoff> {
+        self._process._guard.take_supervised()
+    }
     fn transport(&self) -> Option<&str> {
         self._process._guard.transport()
+    }
+    fn take_transport_grant(&mut self) -> Option<String> {
+        self._process._guard.take_transport_grant()
     }
     fn transport_step(&mut self, complete: bool) -> TransportFuture<'_> {
         self._process._guard.transport_step(complete)
@@ -277,6 +289,8 @@ struct ReleaseRequest<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrokerResponse {
+    #[serde(default)]
+    supervised: bool,
     schema: u8,
     transport: Option<String>,
     status: String,
@@ -288,7 +302,9 @@ struct BrokerResponse {
 }
 
 struct UnixPermit {
+    supervised: Option<crate::supervised::Handoff>,
     transport: Option<String>,
+    grant: Option<String>,
     stream: Option<UnixStream>,
     run_id: String,
     leaf_id: String,
@@ -296,8 +312,14 @@ struct UnixPermit {
 }
 
 impl CapacityPermit for UnixPermit {
+    fn take_supervised(&mut self) -> Option<crate::supervised::Handoff> {
+        self.supervised.take()
+    }
     fn transport(&self) -> Option<&str> {
         self.transport.as_deref()
+    }
+    fn take_transport_grant(&mut self) -> Option<String> {
+        self.grant.take()
     }
 
     fn transport_step(&mut self, complete: bool) -> TransportFuture<'_> {
@@ -321,8 +343,21 @@ impl CapacityPermit for UnixPermit {
             payload.push(b'\n');
             tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 stream.write_all(&payload).await.map_err(|_| error())?;
-                if read_line_bounded(stream).await.map_err(|_| error())? != b"ok" {
-                    return Err(error());
+                let reply = read_line_bounded(stream).await.map_err(|_| error())?;
+                if reply != b"ok" {
+                    if complete {
+                        return Err(error());
+                    }
+                    let grant: serde_json::Value =
+                        serde_json::from_slice(&reply).map_err(|_| error())?;
+                    if grant["id"].as_str() != self.transport.as_deref()
+                        || !["origin", "worker_id", "controller_key", "wrapper_key"]
+                            .iter()
+                            .all(|&field| grant[field].as_str().is_some_and(|s| !s.is_empty()))
+                    {
+                        return Err(error());
+                    }
+                    self.grant = Some(String::from_utf8(reply).map_err(|_| error())?);
                 }
                 Ok(())
             })
@@ -438,6 +473,27 @@ impl PermitProvider for UnixPermitProvider {
                     "capacity broker returned invalid capacity values",
                 ));
             }
+            // Acknowledge the JSON frame before receiving ancillary data.
+            // An ordinary read could otherwise discard the descriptor message.
+            let supervised = if response.supervised {
+                if self.plan_digest.is_none() || response.transport.is_some() {
+                    return Err(crate::supervised::unavailable());
+                }
+                let uid = rustix::process::getuid().as_raw();
+                Some(
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        stream
+                            .write_all(b"I")
+                            .await
+                            .map_err(|_| crate::supervised::unavailable())?;
+                        crate::supervised::Handoff::receive(&stream, uid).await
+                    })
+                    .await
+                    .map_err(|_| crate::supervised::unavailable())??,
+                )
+            } else {
+                None
+            };
             Ok(AcquiredPermit {
                 observation: CapacityObservation {
                     learned_capacity: Some(learned),
@@ -445,7 +501,9 @@ impl PermitProvider for UnixPermitProvider {
                     waited,
                 },
                 _guard: Box::new(UnixPermit {
+                    supervised,
                     transport: response.transport,
+                    grant: None,
                     stream: Some(stream),
                     run_id: request.run_id,
                     leaf_id: request.leaf_id,

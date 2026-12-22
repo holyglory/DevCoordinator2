@@ -825,6 +825,15 @@ fn remove_children(
         {
             return Err(blocked("checkout_contents_changed"));
         }
+        if let Some(target) = guards
+            .sources
+            .and_then(|scope| scope.link_target(&child_relative))
+            && (fresh.st_nlink != 1
+                || !unix::readlinkat(dir, &name, Vec::new())
+                    .is_ok_and(|actual| actual.as_bytes() == target))
+        {
+            return Err(blocked("checkout_contents_changed"));
+        }
         let transient = if let Some(proof) = guards.links.as_deref() {
             proof.before(dir, &name, &fresh)?
         } else {

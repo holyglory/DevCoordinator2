@@ -23,6 +23,62 @@ pub struct TransportClaim {
     pub title: String,
     pub demand: Demand,
 }
+
+/// Private bearer values travel only on the approved controller's permit
+/// and the existing authenticated RPC. Queue entries contain no credentials.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TicketKey(pub String);
+
+impl std::fmt::Debug for TicketKey {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("[private ticket key]")
+    }
+}
+
+impl TicketKey {
+    pub fn verifier(&self) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.0.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketGrant {
+    pub id: String,
+    pub worker_id: String,
+    pub origin: String,
+    pub controller_key: TicketKey,
+    pub wrapper_key: TicketKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TicketStep {
+    Activate,
+    Preflight,
+    Take {
+        demand: Demand,
+    },
+    Inspect,
+    Result {
+        sha256: String,
+        bytes: u64,
+        exit_code: i32,
+    },
+    Received {
+        sha256: String,
+    },
+    Cleaned {
+        sha256: String,
+    },
+    Release,
+    CancelUnstarted,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
@@ -73,6 +129,9 @@ pub struct Health {
     pub exact_output_files: bool,
     #[serde(default)]
     pub transport_claims: bool,
+    /// False for older workers and peers without the verified ticket protocol.
+    #[serde(default)]
+    pub verified_transport_return: bool,
     pub os: String,
     pub arch: String,
     pub coordinator: bool,
@@ -89,6 +148,19 @@ pub enum Request {
     Health,
     Transport {
         claim: TransportClaim,
+    },
+    ReserveTicket {
+        claim: TransportClaim,
+        worker_id: String,
+        controller_sha256: String,
+        wrapper_sha256: String,
+    },
+    Ticket {
+        id: String,
+        origin: String,
+        worker_id: String,
+        key: TicketKey,
+        step: TicketStep,
     },
     ActivateTransport {
         id: String,
@@ -138,4 +210,9 @@ pub struct Reply {
     pub result_sha256: String,
     pub result_bytes: u64,
     pub exit_code: Option<i32>,
+    /// True exactly once, in the committed handoff reply to the wrapper.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub launch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TransportClaim>,
 }

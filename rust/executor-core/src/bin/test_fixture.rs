@@ -54,7 +54,60 @@ fn write_valid_junit(path: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+// Capture the state once, before binding the listener. A late database or
+// cache cannot make an out-of-order restart appear to have succeeded.
+fn dependencies_at_start() -> Option<bool> {
+    let database = env::var("DC2_PORT_DB").ok()?;
+    let cache = env::var("DC2_PORT_CACHE").ok()?.parse::<u16>().ok()?;
+    let ready = Command::new("/usr/bin/pg_isready")
+        .args(["-q", "-h", "127.0.0.1", "-p", &database, "-t", "2"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let ping = || -> io::Result<bool> {
+        let mut connection = std::net::TcpStream::connect(("127.0.0.1", cache))?;
+        connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+        connection.write_all(b"PING\r\n")?;
+        let mut reply = [0; 7];
+        connection.read_exact(&mut reply)?;
+        Ok(&reply == b"+PONG\r\n")
+    };
+    Some(ready && ping().unwrap_or(false))
+}
+
+fn saved_fixture_row() -> Option<i32> {
+    let url = env::var("DATABASE_URL").ok()?;
+    let (credentials, endpoint) = url.strip_prefix("postgresql://")?.split_once('@')?;
+    let (user, password) = credentials.split_once(':')?;
+    let port = env::var("DC2_PORT_DB").ok()?.parse::<u16>().ok()?;
+    if user != "app" || endpoint != format!("127.0.0.1:{port}/app") {
+        return None;
+    }
+    let output = Command::new("/usr/bin/psql")
+        .env("PGPASSWORD", password)
+        .env("PGCONNECT_TIMEOUT", "2")
+        .args([
+            "-X",
+            "-w",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port.to_string(),
+            "-U",
+            "app",
+            "-d",
+            "app",
+            "-tA",
+            "-c",
+            "select x from keep",
+        ])
+        .output()
+        .ok()?;
+    output.status.success().then_some(())?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
 fn serve_http(version: &str) -> Result<i32, String> {
+    let dependencies_ready_at_start = dependencies_at_start();
     let port = environment("PORT")?
         .parse::<u16>()
         .map_err(|_| "invalid PORT".to_owned())?;
@@ -67,13 +120,28 @@ fn serve_http(version: &str) -> Result<i32, String> {
             .map_err(|error| error.to_string())?;
         // TCP readiness probes close without an HTTP request. A disconnected
         // client must not terminate the server used to test live ownership.
-        if !matches!(stream.read(&mut request), Ok(count) if count > 0) {
+        let Ok(count) = stream.read(&mut request) else {
+            continue;
+        };
+        if count == 0 {
             continue;
         }
+        // Only the test-specific route queries the disposable database.
+        // Keep health probes and all other fixtures independent of psql.
+        let saved_row = if request[..count].starts_with(b"GET /saved-row ")
+            && env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1")
+        {
+            saved_fixture_row()
+        } else {
+            None
+        };
         let body = serde_json::to_vec(&json!({
             "version": version,
             "generation": env::var("DC2_GENERATION").ok(),
             "has_db": env::var_os("DATABASE_URL").is_some(),
+            "dependencies_ready_at_start": dependencies_ready_at_start,
+            "saved_row": saved_row,
+            "server_pid": std::process::id(),
             "review_enabled": env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1"),
             "cache_port": env::var("DC2_PORT_CACHE").ok(),
             "port": env::var("PORT").ok(),
@@ -353,6 +421,45 @@ fn run() -> Result<i32, String> {
             fs::write(scratch.join("child.pid"), child.id().to_string())
                 .map_err(|error| error.to_string())?;
             write_descriptor("DEVCOORDINATOR_CASE_MANIFEST_FD", b"not-json")?;
+            Ok(0)
+        }
+        #[cfg(target_os = "linux")]
+        "supervised-reader" => {
+            use std::os::unix::fs::MetadataExt;
+            let file = fs::metadata("/proc/self/fd/0").map_err(|_| "missing input")?;
+            let mode = rustix::fs::fcntl_getfl(io::stdin()).map_err(|_| "missing input mode")?;
+            if !file.is_file()
+                || file.mode() & 0o777 != 0o400
+                || mode.intersects(
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::RDWR
+                        | rustix::fs::OFlags::PATH,
+                )
+                || fs::read_dir("/proc/self/fd")
+                    .map_err(|_| "descriptors")?
+                    .flatten()
+                    .filter(|item| item.file_name() != "0")
+                    .any(|item| {
+                        fs::metadata(item.path())
+                            .is_ok_and(|m| m.dev() == file.dev() && m.ino() == file.ino())
+                    })
+            {
+                return Err("supervised input is not a single read-only regular descriptor".into());
+            }
+            let mut observed = Vec::new();
+            io::stdin()
+                .take(128)
+                .read_to_end(&mut observed)
+                .map_err(|_| "read failed")?;
+            if observed != b"opaque supervisor fixture bytes\0\xff" {
+                return Err("unexpected supervised input".into());
+            }
+            let mut socket = std::os::unix::net::UnixStream::connect(argument(2, "socket")?)
+                .map_err(|_| "fixture handshake")?;
+            socket
+                .write_all(b"ready")
+                .map_err(|_| "fixture handshake")?;
+            socket.read_exact(&mut [0]).map_err(|_| "fixture release")?;
             Ok(0)
         }
         "hold-socket" => {

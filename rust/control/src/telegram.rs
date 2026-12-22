@@ -353,6 +353,9 @@ pub fn parse_scope(scope: &str) -> Result<TelegramScope, ProtocolError> {
 pub struct TelegramEvent {
     #[serde(skip)]
     pub(crate) reply_origin: Option<(u32, String)>,
+    // Only the local lifecycle can supply measured database observations.
+    #[serde(skip)]
+    pub(crate) database_incidents: Vec<crate::test_databases::DatabaseIncident>,
     pub kind: String,
     #[serde(default)]
     pub fields: BTreeMap<String, Value>,
@@ -363,6 +366,7 @@ impl TelegramEvent {
         Self {
             kind: kind.into(),
             reply_origin: None,
+            database_incidents: Vec::new(),
             fields: BTreeMap::new(),
         }
     }

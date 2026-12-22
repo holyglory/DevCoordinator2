@@ -10,6 +10,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use tempfile::{TempDir, tempdir};
 
+#[path = "resident/ticket.rs"]
+mod ticket;
+
 const BIN: &str = env!("CARGO_BIN_EXE_devcoordinator2-worker");
 const DEADLINE: Duration = Duration::from_secs(20);
 

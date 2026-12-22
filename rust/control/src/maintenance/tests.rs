@@ -203,8 +203,17 @@ impl Job for Resumable {
     fn name(&self) -> &'static str {
         "fixture-cursor"
     }
-    fn run(&self, _: &mut Budget, cursor: Option<String>) -> JobResult {
+    fn run(&self, budget: &mut Budget, cursor: Option<String>) -> JobResult {
         self.observed.lock().unwrap().push(cursor.clone());
+        if budget.exhausted() {
+            return JobResult {
+                status: JobStatus::Continue {
+                    cursor: cursor.unwrap_or_default(),
+                },
+                rows: 0,
+                bytes: 0,
+            };
+        }
         let status = if self.fail.swap(false, Ordering::SeqCst) {
             JobStatus::Retry {
                 reason: "fixture_failure".into(),
@@ -222,6 +231,146 @@ impl Job for Resumable {
             bytes: 32,
         }
     }
+}
+
+#[test]
+fn periodic_backoff_tracks_consecutive_retries_across_restarts() {
+    let fixture = Fixture::new();
+    let job = Arc::new(Resumable {
+        observed: Default::default(),
+        fail: AtomicBool::new(false),
+    });
+    let interval = Some(Duration::from_secs(1));
+    let visit = |scheduler: &Scheduler, cursor: Option<String>, forced| {
+        scheduler
+            .enqueue(
+                job.clone(),
+                Budget::new(Duration::from_secs(1), 256, 65536),
+                cursor,
+                interval,
+                forced,
+            )
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let start = || Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
+    let finish = || {
+        let (step, _) = visit(&start(), Some("second-page".into()), true);
+        assert_eq!(step.status, JobStatus::Complete);
+    };
+    let advance = || {
+        fixture
+            .database
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE coordinator_maintenance SET due_at_ms=0 WHERE job_key='fixture-cursor'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let retry = |seconds: u64| {
+        job.fail.store(true, Ordering::SeqCst);
+        let before = now_ms();
+        let (step, due) = visit(&start(), None, false);
+        assert!(matches!(step.status, JobStatus::Retry { .. }));
+        let delay = seconds * 1000;
+        assert!(
+            (before + delay..=now_ms() + delay).contains(&due),
+            "expected {delay} ms backoff, got up to {} ms",
+            due.saturating_sub(before)
+        );
+        let (deferred, _) = visit(&start(), None, true);
+        assert_eq!(deferred.status, JobStatus::Deferred { not_before_ms: due });
+        advance();
+    };
+
+    // Busy periodic jobs can have many successful visits before one failure.
+    for _ in 0..7 {
+        finish();
+    }
+    advance();
+    for seconds in [2, 4, 8, 16, 32, 60, 60] {
+        retry(seconds);
+    }
+    finish();
+    advance();
+    retry(2);
+    retry(4);
+    let (progress, _) = visit(&start(), None, false);
+    assert!(matches!(progress.status, JobStatus::Continue { .. }));
+    advance();
+    retry(2);
+    let yielded = start()
+        .submit(job.clone(), Budget::new(Duration::ZERO, 256, 65536), None)
+        .unwrap();
+    assert!(matches!(yielded.status, JobStatus::Continue { .. }));
+    advance();
+    retry(4);
+    let attempts: u64 = fixture
+        .database
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT attempts FROM coordinator_maintenance WHERE job_key='fixture-cursor'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        attempts, 21,
+        "lease generations must never reset on success"
+    );
+}
+
+#[test]
+fn superseded_worker_cannot_clear_a_newer_retry() {
+    let fixture = Fixture::new();
+    let scheduler = || Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
+    let budget = || Budget::new(Duration::from_secs(5), 256, 65536);
+    let (notify, entered) = oneshot::channel();
+    let (release, receiver) = mpsc::channel();
+    let first = scheduler();
+    let stale = first
+        .enqueue(
+            Arc::new(OccupyMaintenance {
+                database: fixture.database.clone(),
+                key: "fixture-cursor",
+                entered: Mutex::new(Some(notify)),
+                release: Mutex::new(receiver),
+            }),
+            budget(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    entered.blocking_recv().unwrap();
+    fixture.database.transaction(|tx| {
+        tx.execute("UPDATE coordinator_maintenance SET lease_until_ms=0 WHERE job_key='fixture-cursor'", [])?;
+        Ok(())
+    }).unwrap();
+    let next = scheduler();
+    let job = Arc::new(Resumable {
+        observed: Default::default(),
+        fail: AtomicBool::new(true),
+    });
+    let (retry, due) = next
+        .enqueue(job.clone(), budget(), None, None, false)
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(retry.status, JobStatus::Retry { .. }));
+    assert!(stale.blocking_recv().unwrap().is_err());
+    assert_eq!(
+        next.submit(job, budget(), None).unwrap().status,
+        JobStatus::Deferred { not_before_ms: due }
+    );
 }
 
 #[test]

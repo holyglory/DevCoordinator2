@@ -7,6 +7,99 @@ not establish project ownership. An administrator assigns that ownership with
 `project.configure`; `project.context` supplies the same explicit membership to
 other Console pages.
 
+## Repository and worktree links
+
+`project.context` accepts up to 200 registered `repository_ids`. The usual
+request reads only project memberships. Set `include_worktrees` to `true`
+to also request `repositories` from the same registry snapshot. Each row
+has the authorized physical `repository_id`, its `access_role`, and up to 32
+`worktree_ids` in ID order. This includes active repositories outside a
+project. The response omits inaccessible repositories and private paths.
+The role is `administrator` for local and global administrators, `operator`
+for a caller with operator access on that repository and `viewer` otherwise.
+An individual deployment grant never conveys server administrator rights.
+To continue a row with a `next_worktree_id`, request just that repository
+with `include_worktrees` enabled and pass the cursor as `after_worktree_id`.
+
+`parent_repository_id` identifies one active, visible parent explicitly
+registered for this physical repository. A self-reference contributes no
+parent. Repeated claims for the same parent agree. Conflicting parents, an
+archived parent, and a missing or inaccessible parent leave the field null.
+Grouping never changes the repository that owns a worktree or grants access
+to another repository. Each operation still checks the caller's permissions.
+
+To select one worktree within a project, pass only the canonical source ID in
+`repository_ids` and add `worktree_scope` to `project.context`. Omit
+`include_worktrees` and the outer cursor. For example, a search can use
+
+```json
+{
+  "repository_ids": ["source-id"],
+  "worktree_scope": {
+    "project_id": "project-id",
+    "repository_id": "source-id",
+    "query": "feature"
+  }
+}
+```
+
+Only this request adds `worktree_page`. Its `worktrees` array contains up
+to 32 visible registrations in worktree ID order across the source and its
+explicitly adopted physical repositories. Each entry has the physical
+`repository_id`, `worktree_id`, effective `access_role`, `primary` and
+`branch_name`. A primary must match the source's recorded primary checkout
+and registered root. A branch label needs a matching local observation for
+the same physical checkout and head. Use the worktree ID when the label is
+null, including detached heads and registrations awaiting refresh. The
+selector excludes archived or merged repositories, conflicting parent
+claims, known missing checkouts and observations without a registration.
+No path, Git command or project refresh is needed to read the page.
+
+The optional `query` matches a literal substring of the branch label,
+physical repository ID or worktree ID, ignoring case. It accepts up to
+200 UTF-8 bytes. Continue with the same scope and query, passing the
+page's `next_worktree_id` as `worktree_scope.after_worktree_id` until the
+response cursor is null. For an exact lookup, pass `worktree_scope.worktree_id`
+without a query or cursor. Recheck that the returned physical repository
+matches the selection. An empty page means no visible matching registration.
+
+Join a `test.list` row or a managed `deployment.list` or `deployment.status`
+result by the exact pair of `repository_id` and `worktree_id`. The deployment
+keeps its original worktree when an explicit candidate supplies a generation.
+In that case `generation_source_worktree_id` identifies the candidate when
+its recorded path matches the registration or a committed move. Only the
+current generation contributes this link. Older receipts without explicit
+origins and ordinary applies omit it. Observed deployments omit both links.
+For current checkout availability, deployment readiness and measured usage
+attribution, consult the checkout inspection, live status and usage
+producer respectively.
+
+## Linked copies backed by a bare Git store
+
+For an existing linked working copy whose Git store has no primary checkout,
+use the local administrator's normal `project.configure` request. Retain the
+project ID, expected revision, roots and adopted repository memberships.
+Add `bare_worktrees` with one entry per working copy. Set `path` to the exact
+physical directory inside a declared project root. Include `original_path`
+when an earlier location still resolves to that same directory. Listing
+both names lets the Coordinator verify Git's existing return pointer without
+changing configuration, branches, files or links. Omitted entries stay
+recorded. The project can hold up to 16 of these bounded observations.
+
+After the next local refresh an administrator can use `project.status` to
+check `bare_worktrees` and `project.bare_worktree_count`. Each record shows
+the actual store, current branch or detached head, commit, observation time
+and measured space. The storage totals count each shared store once. A store
+outside declared roots keeps its size unknown. No primary checkout, execution
+grant, removal permission or branch retirement record is created.
+
+Run `project.refresh` again with a fresh request key after resolving a terminal
+observation failure. A changed owner, replaced directory, broken lookup path
+or inconsistent Git pointer keeps the prior observation with an error and
+leaves current space unknown. The other copies can still refresh.
+
+## Refresh project inventory
+
 The Explorer opens saved inventory immediately and requests a fresh local and
 GitHub observation. A failed refresh leaves the last successful observation
 visible with its age and failure. Unknown space and remote preservation remain
@@ -263,14 +356,80 @@ when the other removals remain confirmed.
 
 A refresh can see a missing folder before the job records its removal.
 Once the job ends, concurrent status reads record that retirement once
-and reconcile only the matching build associations inside the checkout.
-An earlier scan's removal time stays intact. External builds keep their
-ownership records. A changed binding blocks confirmation.
+and reconcile only allocations with evidence of removal. An earlier scan's
+removal time stays intact. Removing a linked checkout leaves its repository's
+shared Git storage in place. A missing source without a receipt has an
+unknown size.
 
-Recorded build outputs outside the selected checkout remain in place. The
-review lists their retained count and measured size; removing a source copy
-does not silently remove its external outputs. Shared outputs inside a removal
-target prevent removal until their ownership is resolved.
+Project totals keep counting a verified retirement as zero source bytes
+while refreshes confirm that the path and its Git registration stay absent.
+If Git lists the copy again or a directory, file or link appears at the same
+path, the original receipt stays in history. A later disappearance alone
+cannot establish that the replacement was removed safely.
+
+### Build outputs in a checkout removal
+
+Read `project.checkout.artifact.list` to see the explicit ownership links.
+Review `plan.targets[].artifacts` before starting removal. Each entry gives
+the storage ID, revision, kind, measured bytes when available, blockers and
+one of three dispositions.
+
+| Disposition | What happens |
+| --- | --- |
+| `remove` | Remove the separate rebuildable output in a project build root after checking explicit exclusive ownership. |
+| `remove_with_checkout` | The checkout contains the allocation. Confirm its absence with a separate receipt. |
+| `retain` | Keep this separate allocation, including shared caches. |
+
+The worker checks the whole group before starting. An active lease, a
+shared allocation inside a removal target, changed ownership, protected
+data or an unapproved dependency holds that group. A similar folder name,
+branch or size entry never establishes ownership. The review counts the
+space occupied by nested files only once.
+
+Match each requested removal to its entry in `job.receipts`. If a build
+changes after the source was removed, inspect that exact artifact with
+`storage.artifact.get` and refresh its measurement. The source can show
+zero while the remaining build size is unknown. A failed, cancelled or
+partial removal cannot authorize retirement of an unfinished branch.
+A recreated output prevents confirmation even when its old receipt remains.
+
+## Preserving ignored files
+
+A trusted local caller on Linux can keep the ignored files from a linked
+checkout before requesting its removal. The copy must already exist and
+be independently readable. The review does not create, repair or delete it.
+This option covers at most 512 entries and 32 MiB per checkout.
+
+1. Resolve the physical repository, its execution owner, the exact checkout
+   and revision, and the project's single registered build root. Check the
+   Git head and all active uses. Keep primary, canonical and protected copies.
+2. From the checkout root, save the complete NUL-separated output of
+   `git ls-files --others --ignored --exclude-standard -z` in a private file
+   outside the checkout. Review each entry before copying. Stop for credentials,
+   live data, mounts, nested repositories or uncertain ownership. The only
+   supported Coordinator metadata here is non-executable validation evidence
+   under `.devcoordinator/agent-validation/<run>/`. Existing protections for
+   test logs, private messages and retained evidence still apply.
+3. As the registered owner, create a new mode-0700 directory under
+   `<build-root>/artifacts/checkout-recovery-<id>`. Generate the ID with
+   `openssl rand -hex 16`. Keep the list and any verification reports outside
+   this directory. Copy only the reviewed entries, retaining relative paths,
+   ownership, permissions, extended attributes and access control lists.
+   For example, with absolute paths in `list` and `copy`, use
+   `rsync -aAX --no-implied-dirs --from0 --files-from="$list" -- ./ "$copy/"`.
+   Compare both sets and their contents. Hard links cannot serve as independent
+   copies. A supported relative symbolic link must refer to a verified regular
+   file in the set and retain its exact target. Evidence cannot contain links.
+4. Set `retained_ignored_copy` on that target in
+   `project.checkout.remove.plan` to the 32 lowercase hexadecimal digits.
+   Compare `retained_ignored.copy_id`, `files`, `bytes` and `fingerprint` with
+   the review. The operation rechecks both trees and the other removal
+   conditions before deleting anything. No proof grants authority to discard
+   unrelated files or to renew an expired approval.
+5. On a missing or changed proof keep both copies. Inspect the difference
+   and request a new review after resolving it. After removal verify
+   `fully_removed`, the item receipt, Git registration and continued
+   readability of the independent copy. Its retention is a separate decision.
 
 ## Folder roles
 
@@ -633,6 +792,21 @@ and unverified run evidence retain their refusal. Version 6 also retains the
 existing Git and contained-submodule checks. Existing version-1 through
 version-5 receipts are unchanged; cross-device copies and bind retargets do
 not gain this special-file support.
+
+After committing a version-6 move you can move that checkout again, including
+back to the original location. Read the current checkout revision, give each
+move a fresh idempotency key and use the normal prepare, rename, verify and
+commit sequence. A pending move still uses its own original receipt. Keep the
+test plan unchanged at every step.
+
+Each later move checks the ordered committed receipts for the same project,
+repository, checkout and native directory identities. The run ID, original
+plan bytes, retained run and endpoint evidence must still match. An older
+version-6 receipt without a separate run identity requires its full original
+fingerprint at the first new move. A return replaces the exact previous
+lookup entry for the now-current location and retains all historical receipts.
+A missing or ambiguous chain, a replaced directory or an unrelated destination
+alias stops the move. No old path is opened to prove ownership.
 
 New version-8 receipts cover the separate case where the normal governed-log
 retention service already removed that exact terminal run. They bind the

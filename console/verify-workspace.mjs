@@ -86,6 +86,115 @@ export async function verifyStartupDownloads(page, baseUrl, verify) {
   }
 }
 
+async function verifyWorktreePicker({page, daemon, scenario, baseUrl, verify, output, theme, viewport}) {
+  const project = 'project-repo-one';
+  const repo = 'r0123456789abcdef';
+  const start = baseUrl + '#/projects/' + project + '?view=tests&repository=' + repo;
+  const trigger = page.locator('[data-worktree-trigger]');
+  const row = id => page.locator('[data-pick-worktree="' + id + '"]');
+  const params = () => new URLSearchParams(new URL(page.url()).hash.split('?')[1]);
+  await isolateScenario(page, daemon, {...scenario, treePaging:true, workspacePaging:true});
+  await page.goto(start);
+  await page.locator('[data-test-worktree="w1"]').waitFor();
+  verify('worktree lists are lazy', !daemon.calls.some(c => c.params.worktree_scope));
+  await trigger.click();
+  const search = page.locator('[data-worktree-search]');
+  await row('w1').waitFor();
+  verify('primary and linked clone share one expandable repository', await row('w1').innerText().then(s => /main/i.test(s) && /Primary/.test(s))
+    && await row('w2c').isVisible() && await page.locator('[data-worktree-repository]').count() === 1);
+  await page.locator('[data-worktree-more]').click();
+  await row('w3').waitFor();
+  verify('the next page retains the previous choices', await row('w1').isVisible() && await page.locator('[data-pick-worktree]').count() === 3);
+  verify('loading another page moves focus to the first added worktree', await row('w3').evaluate(el=>document.activeElement===el));
+  const box = await page.locator('[data-worktree-menu]').boundingBox();
+  verify('picker fits the viewport', box && box.x >= 0 && box.x + box.width <= viewport.width + 1 && box.y + box.height <= viewport.height + 1, JSON.stringify(box));
+  await search.fill('export');
+  await row('w1').waitFor({state:'hidden'});
+  await row('w3').waitFor();
+  verify('search filters registered branch names', await page.locator('[data-pick-worktree]').count() === 1);
+  await search.fill('a' + '東'.repeat(100));
+  await page.locator('[data-no-worktrees]').waitFor();
+  verify('a long non-Latin branch query fits the server byte limit without splitting a character',
+    await search.inputValue() === 'a' + '東'.repeat(66) && daemon.calls.findLast(c=>c.params.worktree_scope)?.params.worktree_scope.query === await search.inputValue());
+  await search.press('Escape');
+  verify('Escape closes and restores focus', await trigger.evaluate(el=>el===document.activeElement) && !params().has('tree'));
+  await trigger.click();
+  await row('w1').waitFor();
+  await trigger.click();
+  verify('clicking the same trigger dismisses the menu', await search.isHidden() && await trigger.getAttribute('aria-expanded') === 'false');
+  if (await search.isVisible()) await search.press('Escape');
+  await trigger.click();
+  const exact = page.waitForResponse(response => response.url().endsWith('/api/v3/test.list')
+    && response.request().postDataJSON()?.worktree_id === 'w1');
+  await row('w1').click();
+  await exact;
+  await page.waitForFunction(()=>location.hash.includes('tree=w1') && !document.querySelector('main').inert);
+  await page.locator('[data-test-worktree="w1"]').waitFor();
+  verify('Tests request an exact registered pair', daemon.calls.some(c=>c.operation==='test.list' && c.params.repository_id===repo && c.params.worktree_id==='w1'));
+  await trigger.click();
+  await row('w1').waitFor();
+  verify('selected worktree is marked and preserved', await row('w1').getAttribute('aria-current') === 'true');
+  await page.screenshot({path:path.join(output, 'worktree-picker-' + theme + '-' + viewport.width + '.png')});
+  await search.press('Escape');
+  await openProjectView(page,'deployments');
+  await page.locator('.deployment-record').first().waitFor();
+  verify('deployment filter uses ownership even when another generation uses that tree', await page.locator('.deployment-record').count() === 1 && params().get('tree')==='w1');
+  await openProjectView(page,'usage');
+  await page.locator('.usage-worktree-unavailable').waitFor();
+  verify('unmeasured tree has no borrowed repository total', daemon.calls.some(c=>c.operation==='usage.repository' && c.params.worktree_ids?.join()==='w1' && c.params.include_unassigned===false)
+    && !await page.locator('.usage-token-summary').count());
+  const count = daemon.calls.filter(c=>c.operation==='performance.overview').length;
+  await openProjectView(page,'performance');
+  await page.locator('[data-worktree-unavailable]').waitFor();
+  verify('Performance never presents repository-only totals as a tree', params().get('tree') === 'w1'
+    && daemon.calls.filter(c=>c.operation==='performance.overview').length===count);
+  await trigger.click();
+  await page.locator('[data-pick-all]').click();
+  await page.locator('[data-performance-page]').waitFor();
+  verify('all worktrees returns to repository reporting', !params().has('tree') && params().get('repository')===repo);
+  await openProjectView(page,'tests');
+  await trigger.click();
+  await row('w2c').click();
+  await page.waitForFunction(()=>location.hash.includes('tree=w2c') && document.querySelector('[data-worktree-trigger]')?.innerText.includes('feature/search'));
+  verify('linked checkout preserves its own identity within a single source', params().get('repository')==='release-clone'
+    && await trigger.innerText().then(s=>s.includes('feature/search')));
+  const prior = daemon.calls.filter(c=>c.operation==='test.list').length;
+  await page.goto(start+'&tree=w2c');
+  await page.locator('main [role="alert"], main .error, main .notice').first().waitFor();
+  verify('foreign worktree cannot borrow the parent scope', !await page.locator('[data-test-worktree]').count()
+    && daemon.calls.filter(c=>c.operation==='test.list').length===prior);
+
+  await isolateScenario(page, daemon, {...scenario, pickerReview:true});
+  await page.goto(start);
+  await page.locator('[data-test-worktree="w1"]').waitFor();
+  const contextRoute = '**/api/v3/project.context';
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const deferList = async route => {
+    if (route.request().postDataJSON().worktree_scope?.repository_id === repo) await gate;
+    await route.continue();
+  };
+  await page.route(contextRoute, deferList);
+  try {
+    await trigger.click();
+    const sibling = page.locator('[data-worktree-repository="r-atlas-web"]');
+    await sibling.focus();
+    const button = await sibling.elementHandle();
+    release();
+    await row('w1').waitFor();
+    verify('finishing a worktree lookup keeps the other repository button in place',
+      await button.evaluate(el=>el.isConnected && document.activeElement===el));
+    await sibling.press('Enter');
+    await row('w4').waitFor();
+    verify('expanding a sibling preserves both lists and keyboard focus',
+      await row('w1').isVisible() && await sibling.evaluate(el=>el===document.activeElement));
+    await search.press('Escape');
+  } finally {
+    release();
+    await page.unroute(contextRoute, deferList);
+  }
+}
+
 export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
   const repositoryId = 'r0123456789abcdef';
   const verify = (name, condition, detail = '') => check(`workspace ${theme} ${viewport.width}: ${name}`, condition, detail);
@@ -151,6 +260,10 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     await fs.writeFile(path.join(output, membershipFailure ? 'context-failure-state.json' : 'context-delay-timing.json'),
       JSON.stringify({project, repository:params.get('repository'), paintMs, box}, null, 2) + '\n', {mode:0o600});
     return;
+  }
+  if (viewport.width !== 927) {
+    await verifyWorktreePicker({page, daemon, scenario, baseUrl, verify, output, theme, viewport});
+    if (process.env.CONSOLE_VERIFY_WORKTREE_ONLY) return;
   }
   if (viewport.width === 927) {
     await isolateScenario(page, daemon, { ...scenario, sourceWarning: true });

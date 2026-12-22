@@ -885,6 +885,7 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
         "execution_hosts",
         "execution_jobs",
         "execution_admissions",
+        "project_bare_worktrees",
         "storage_scan_passes",
         "storage_scan_pages",
         "storage_scan_roots",

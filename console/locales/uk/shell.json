@@ -111,5 +111,8 @@
   "moreProjects": "Більше проєктів",
   "noProjects": "Немає доступних проєктів.",
   "loadingProjects": "Завантаження проєктів…",
-  "destination_storage": "Сховище"
+  "destination_storage": "Сховище",
+  "allTrees": "Усі робочі копії",
+  "findTree": "Знайти робочу копію",
+  "noMatchingTrees": "Відповідних робочих копій немає."
 }

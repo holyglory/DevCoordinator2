@@ -347,6 +347,7 @@ impl CheckoutFixture {
                 ),
                 expected_project_revision: 1,
                 targets: vec![removal::Target {
+                    retained_ignored_copy: None,
                     worktree_id: "feature-checkout".into(),
                     expected_revision: 1,
                 }],
@@ -414,6 +415,7 @@ impl CheckoutFixture {
             .unwrap()
     }
     fn execute(&self, start: removal::Start) -> removal::RemovalJob {
+        let project_id = start.project_id.clone();
         let job = self
             .service
             .checkout_remove_start(start, &caller())
@@ -424,7 +426,7 @@ impl CheckoutFixture {
         self.service
             .checkout_remove_job(
                 removal::JobReference {
-                    project_id: "product".into(),
+                    project_id,
                     job_id: job.job.job_id,
                 },
                 &caller(),
@@ -628,6 +630,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
             idempotency_key: "review-after-large-relocation".into(),
             expected_project_revision: 1,
             targets: vec![removal::Target {
+                retained_ignored_copy: None,
                 worktree_id: "feature-checkout".into(),
                 expected_revision: 1,
             }],
@@ -1005,6 +1008,7 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
             ),
             expected_project_revision: 1,
             targets: vec![removal::Target {
+                retained_ignored_copy: None,
                 worktree_id: "feature-checkout".into(),
                 expected_revision: 1,
             }],
@@ -1990,6 +1994,7 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
             idempotency_key: "corrupt-native-object-review".into(),
             expected_project_revision: 1,
             targets: vec![removal::Target {
+                retained_ignored_copy: None,
                 worktree_id: "feature-checkout".into(),
                 expected_revision: 1,
             }],
@@ -2067,6 +2072,7 @@ fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan
                 targets: ids
                     .iter()
                     .map(|id| removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: (*id).into(),
                         expected_revision: 1,
                     })
@@ -2815,6 +2821,7 @@ fn disjoint_sibling_does_not_hide_late_private_or_recovery_changes() {
                     idempotency_key: format!("late-{change}"),
                     expected_project_revision: 1,
                     targets: vec![removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: "feature-checkout".into(),
                         expected_revision: 1,
                     }],
@@ -3643,6 +3650,7 @@ fn queued_review_for_targets(
                 targets: ids
                     .iter()
                     .map(|id| removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: (*id).into(),
                         expected_revision: 1,
                     })
@@ -3742,6 +3750,7 @@ fn pending_review_exact_project_and_source_authorization_precedes_status_and_can
                 idempotency_key: "administrator-absolute-review".into(),
                 expected_project_revision: 1,
                 targets: vec![removal::Target {
+                    retained_ignored_copy: None,
                     worktree_id: "feature-checkout".into(),
                     expected_revision: 1,
                 }],
@@ -4304,8 +4313,18 @@ fn checkout_build_record(
     record.artifact.revision = 1;
     record.artifact.accounting_id = format!("allocation-{id}");
     record.artifact.name = id.into();
-    record.artifact.kind = storage_api::Kind::BuildOutput;
+    record.artifact.kind = if id == "external-build" {
+        storage_api::Kind::DependencyCache
+    } else {
+        storage_api::Kind::BuildOutput
+    };
     record.artifact.effect = storage_api::Effect::Rebuildable;
+    record.discovered_effect = storage_api::Effect::Rebuildable;
+    record.directory_baseline = measured.directory_baseline;
+    record.last_activity_signature = format!(
+        "{}:{}:{}",
+        measured.newest_modified_ns, measured.bytes, measured.entries
+    );
     record.artifact.allocated_bytes = Some(measured.bytes);
     record.artifact.removed_at_ms = None;
     record.locator = crate::storage::model::Locator::Directory {
@@ -4326,9 +4345,10 @@ fn checkout_build_record(
         })
         .collect();
     record.private_aliases = vec![path.into()];
+    record.fingerprint = format!("fixture-build-{id}");
     record.blockers.clear();
     fixture.fixture.database.call(|connection| {
-        connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES($1,'project-alpha','build_output',1,$2,1)",params![id,json(&record)?])?;
+        connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES($1,'project-alpha',$2,1,$3,1)",params![id,crate::storage::model::atom(record.artifact.kind),json(&record)?])?;
         Ok(())
     }).unwrap();
     record
@@ -4350,15 +4370,31 @@ fn bind_checkout_build(
     }).unwrap();
 }
 
+fn checkout_build_root(fixture: &CheckoutFixture) -> PathBuf {
+    let builds = fixture.fixture._temporary.path().join("builds");
+    fixture.fixture.database.call(|c| {
+        c.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('product','build','build','Builds',$1)", [builds.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
+    builds
+}
+
 fn check_cleanup_projection(reconciled: bool) {
     let fixture = CheckoutFixture::new();
     let first = fixture.plan();
     let template = fixture.storage.stored_plan(&first.plan_id).unwrap().records[0].clone();
-    let external_path = fixture.fixture._temporary.path().join("external-output");
+    let builds = checkout_build_root(&fixture);
+    let external_path = builds.join("shared-cache");
+    let owned_path = builds.join("owned");
+    let unrelated = builds.join("other-work");
     let inside_path = fixture.checkout.join(".devcoordinator/test/current");
     let external = checkout_build_record(&fixture, &template, &external_path, "external-build");
+    let owned = checkout_build_record(&fixture, &template, &owned_path, "owned-build");
     let inside = checkout_build_record(&fixture, &template, &inside_path, "inside-build");
-    bind_checkout_build(&fixture, &external, "feature-checkout", "exclusive");
+    fs::write(&unrelated, "unrelated build data").unwrap();
+    own_fixture_tree(fixture.fixture._temporary.path());
+    bind_checkout_build(&fixture, &external, "feature-checkout", "shared");
+    bind_checkout_build(&fixture, &owned, "feature-checkout", "exclusive");
     bind_checkout_build(&fixture, &inside, "feature-checkout", "exclusive");
     let mut row = empty_checkout(
         "feature-checkout",
@@ -4375,7 +4411,7 @@ fn check_cleanup_projection(reconciled: bool) {
     row.source_bytes = Some(999);
     row.build_bytes = Some(999);
     row.local_bytes = Some(1998);
-    row.locations = ["external-build", "inside-build"]
+    row.locations = ["external-build", "inside-build", "owned-build"]
         .map(|id| api::Location {
             kind: "artifact".into(),
             relative_path: id.into(),
@@ -4389,14 +4425,74 @@ fn check_cleanup_projection(reconciled: bool) {
         connection.execute("UPDATE project_checkouts SET record_json=$1 WHERE worktree_id='feature-checkout'", [json(&row)?])?;
         Ok(())
     }).unwrap();
+    let lease = fixture
+        .storage
+        .lease(
+            storage_api::LeaseSet {
+                lease_id: None,
+                artifact_ids: vec!["owned-build".into()],
+                duration_seconds: 600,
+            },
+            &caller(),
+        )
+        .unwrap();
+    let held = fixture.plan();
+    assert!(
+        held.blockers.iter().any(|b| b == "active_lease"),
+        "{held:?}"
+    );
+    assert!(!held.ready);
+    assert!(
+        fixture
+            .service
+            .checkout_remove_start(fixture.start(&held, None), &caller())
+            .is_err()
+    );
+    assert!(owned_path.is_dir() && inside_path.is_dir());
+    fixture
+        .storage
+        .release_lease(
+            storage_api::LeaseRelease {
+                lease_id: lease.lease_id,
+            },
+            &caller(),
+        )
+        .unwrap();
     let plan = fixture.plan();
-    assert_eq!(plan.targets[0].retained_external_artifacts, 1);
+    assert_eq!(
+        plan.targets[0].retained_external_artifacts, 1,
+        "only the shared external allocation should be retained"
+    );
     assert_eq!(
         plan.targets[0].retained_external_bytes,
         external.artifact.allocated_bytes
     );
     assert!(plan.blockers.is_empty(), "{:?}", plan);
+    let effects = serde_json::to_value(&plan.targets[0]).unwrap();
+    let effects = effects["artifacts"].as_array().unwrap();
+    assert_eq!(effects.len(), 3);
+    for (id, disposition) in [
+        ("external-build", "retain"),
+        ("inside-build", "remove_with_checkout"),
+        ("owned-build", "remove"),
+    ] {
+        let effect = effects.iter().find(|row| row["artifact_id"] == id).unwrap();
+        assert_eq!(effect["disposition"], disposition);
+        assert!(effect["blockers"].as_array().unwrap().is_empty());
+    }
+    let reviewed = fixture.storage.stored_plan(&plan.plan_id).unwrap();
+    let source = reviewed
+        .records
+        .iter()
+        .find(|record| record.artifact.kind == storage_api::Kind::Worktree)
+        .unwrap();
+    assert_eq!(
+        plan.estimated_reclaimable_bytes,
+        Some(source.artifact.allocated_bytes.unwrap() + owned.artifact.allocated_bytes.unwrap())
+    );
+    assert!(plan.effect.contains("owned-build"));
     let approval = fixture.approve(&plan);
+    assert_eq!(approval.effect, plan.effect);
     let start = fixture.start(&plan, Some(approval.receipt_id));
     let queued = fixture
         .service
@@ -4463,6 +4559,7 @@ fn check_cleanup_projection(reconciled: bool) {
                 "product",
                 "project-alpha",
                 &row,
+                true,
                 "t",
                 "refresh",
             )
@@ -4534,7 +4631,28 @@ fn check_cleanup_projection(reconciled: bool) {
         .unwrap();
     assert_eq!(events, 1);
     assert!(external_path.join("check-report.json").is_file());
+    assert_eq!(
+        fs::read_to_string(&unrelated).unwrap(),
+        "unrelated build data"
+    );
+    assert!(!owned_path.exists());
     assert!(!inside_path.exists());
+    for id in [
+        &template.artifact.artifact_id,
+        &owned.artifact.artifact_id,
+        &inside.artifact.artifact_id,
+    ] {
+        let receipts: Vec<_> = result
+            .job
+            .receipts
+            .iter()
+            .filter(|r| &r.artifact_id == id)
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, "removed");
+        assert!(receipts[0].removed_at_ms.is_some());
+    }
+    assert_eq!(result.job.receipts.len(), 3);
     let (active_external,active_inside,bytes,projection)=fixture.fixture.database.read(|connection|Ok((
         connection.query_row("SELECT active FROM project_checkout_artifacts WHERE artifact_id='external-build'",[],|row|row.get::<_,bool>(0))?,
         connection.query_row("SELECT active FROM project_checkout_artifacts WHERE artifact_id='inside-build'",[],|row|row.get::<_,bool>(0))?,
@@ -4595,7 +4713,154 @@ fn check_cleanup_projection(reconciled: bool) {
 
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
-fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_removed_bytes() {
+fn exact_cleanup_rechecks_exclusive_outputs_before_and_after_the_first_receipt() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for mode in [
+        "lease",
+        "ownership",
+        "new-child",
+        "consumer",
+        "git-owner",
+        "rewrite",
+        "cancel",
+        "partial",
+        "retry",
+    ] {
+        let fixture = CheckoutFixture::new();
+        let initial = fixture.plan();
+        let template = fixture
+            .storage
+            .stored_plan(&initial.plan_id)
+            .unwrap()
+            .records[0]
+            .clone();
+        let path = checkout_build_root(&fixture).join("owned");
+        let record = checkout_build_record(&fixture, &template, &path, "owned-build");
+        bind_checkout_build(&fixture, &record, "feature-checkout", "exclusive");
+        let plan = fixture.plan();
+        assert!(plan.ready && !plan.requires_approval, "{plan:?}");
+        let start = fixture.start(&plan, None);
+        let queued = fixture
+            .service
+            .checkout_remove_start(start.clone(), &caller())
+            .unwrap();
+        let request = removal::JobReference {
+            project_id: "product".into(),
+            job_id: queued.job.job_id.clone(),
+        };
+        match mode {
+            "lease" => {
+                fixture
+                    .storage
+                    .lease(
+                        storage_api::LeaseSet {
+                            lease_id: None,
+                            artifact_ids: vec!["owned-build".into()],
+                            duration_seconds: 600,
+                        },
+                        &caller(),
+                    )
+                    .unwrap();
+            }
+            "ownership" => {
+                fixture.fixture.database.call(|c| {
+                    c.execute("UPDATE project_checkout_artifacts SET ownership='shared',revision=revision+1 WHERE artifact_id='owned-build'", [])?;
+                    Ok(())
+                }).unwrap();
+            }
+            "new-child" => {
+                let child =
+                    checkout_build_record(&fixture, &template, &path.join("nested"), "nested");
+                bind_checkout_build(&fixture, &child, "primary", "shared");
+            }
+            "consumer" => {
+                checkout_build_record(
+                    &fixture,
+                    &template,
+                    &path.with_file_name("other"),
+                    "consumer",
+                );
+                fixture.fixture.database.call(|c| {
+                    c.execute("UPDATE storage_artifacts SET record_json=jsonb_set(record_json,
+                        '{artifact,dependencies}',jsonb_build_array('owned-build'::text)) WHERE artifact_id='consumer'", [])?;
+                    Ok(())
+                }).unwrap();
+            }
+            "git-owner" => {
+                git(path.parent().unwrap(), &["init", "-q", "-b", "main"]);
+            }
+            "rewrite" => fs::write(path.join("check-report.json"), "newer work").unwrap(),
+            "cancel" => {
+                fixture
+                    .service
+                    .checkout_remove_cancel(request.clone(), &caller())
+                    .unwrap();
+            }
+            "partial" => {
+                let output = path.clone();
+                CHECKOUT_MUTATION.set(Some((
+                    "feature-checkout",
+                    CheckoutStep::FilesRemoved,
+                    Box::new(move || {
+                        fs::write(output.join("check-report.json"), "newer work").unwrap()
+                    }),
+                )));
+            }
+            "retry" => fixture.now.store(plan.expires_at_ms + 1, Ordering::SeqCst),
+            _ => unreachable!(),
+        }
+        if mode != "cancel" {
+            fixture
+                .storage
+                .execute_queued_job_for_fixture(&queued.job.job_id)
+                .unwrap();
+        }
+        let result = fixture
+            .service
+            .checkout_remove_job(request, &caller())
+            .unwrap();
+        assert_eq!(
+            fixture
+                .service
+                .checkout_remove_start(start, &caller())
+                .unwrap()
+                .job
+                .job_id,
+            queued.job.job_id
+        );
+        if mode == "retry" {
+            assert!(result.targets[0].fully_removed, "{:?}", result.job);
+            assert_eq!(result.job.refreshed_plan_ids.len(), 1);
+            assert!(!path.exists() && !fixture.checkout.exists());
+            fs::create_dir(&path).unwrap();
+            assert!(
+                fixture
+                    .service
+                    .verified_checkout_removal("product", &queued.job.job_id, "feature-checkout")
+                    .is_err()
+            );
+            continue;
+        }
+        assert!(!result.targets[0].fully_removed, "{mode}: {:?}", result.job);
+        assert!(path.join("check-report.json").is_file());
+        if mode == "partial" {
+            assert!(CHECKOUT_MUTATION.take().is_none());
+            assert!(matches!(result.job.state, storage_api::JobState::Partial));
+            assert!(!fixture.checkout.exists());
+            let (source, build) = fixture.fixture.database.read(|c| {
+                Ok(c.query_row("SELECT (record_json->>'source_bytes')::bigint,(record_json->>'build_bytes')::bigint FROM project_checkouts WHERE worktree_id='feature-checkout'", [], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,Option<u64>>(1)?)))?)
+            }).unwrap();
+            assert_eq!(source, 0);
+            assert_eq!(build, None, "a changed output requires a fresh measurement");
+        } else {
+            assert!(fixture.checkout.exists(), "{mode}: {:?}", result.job);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn exact_cleanup_removes_exclusive_outputs_freezes_ownership_and_clears_only_removed_bytes() {
     check_cleanup_projection(true);
     check_cleanup_projection(false);
     let shared = CheckoutFixture::new();
@@ -4641,6 +4906,11 @@ fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_remo
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate_them() {
+    check_retirement_after_refresh(false);
+    check_retirement_after_refresh(true);
+}
+
+fn check_retirement_after_refresh(recreate_git_entry: bool) {
     let fixture = CheckoutFixture::new();
     own_fixture_tree(fixture.fixture._temporary.path());
     let registered = fixture
@@ -4669,6 +4939,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
                     .to_string_lossy()
                     .into_owned(),
             }],
+            bare_worktrees: vec![],
             repositories: vec![api::RepositoryInput {
                 repository_id: registered.repository_id.clone(),
                 name: "Source".into(),
@@ -4742,6 +5013,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         idempotency_key: "review-after-pure-refresh".into(),
         expected_project_revision: u64::from(loaded.project.revision),
         targets: vec![removal::Target {
+            retained_ignored_copy: None,
             worktree_id: target.worktree_id.clone(),
             expected_revision: u64::from(target.revision),
         }],
@@ -4772,7 +5044,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         .plan
         .expect("unchanged refresh must permit a complete real native review");
     assert!(plan.ready, "{plan:?}");
-    fixture
+    let edited = fixture
         .service
         .configure(
             configuration(
@@ -4783,7 +5055,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
             &caller(),
         )
         .unwrap();
-    let mut stale = request;
+    let mut stale = request.clone();
     stale.idempotency_key = "review-after-real-metadata-edit".into();
     let rejected = fixture
         .service
@@ -4794,7 +5066,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         .service
         .checkout_remove_start(
             removal::Start {
-                project_id: project,
+                project_id: project.clone(),
                 plan_id: plan.plan_id,
                 fingerprint: plan.fingerprint,
                 idempotency_key: "start-after-real-metadata-edit".into(),
@@ -4806,6 +5078,88 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
     assert_eq!(rejected_start.code, ErrorCode::StorageConflict);
     assert_eq!(rejected_start.message, "project_changed");
     assert!(fixture.checkout.join("source.txt").is_file());
+
+    // A real removal leaves one receipt. Re-reading Git and storage must not
+    // turn the missing, retired copy back into an unknown allocation.
+    let reviewed = fixture.review(
+        removal::Plan {
+            idempotency_key: "review-after-edit".into(),
+            expected_project_revision: u64::from(edited.revision),
+            ..request
+        },
+        &caller(),
+    );
+    let plan = reviewed.plan.unwrap();
+    assert!(plan.ready && !plan.requires_approval, "{plan:?}");
+    let result = fixture.execute(removal::Start {
+        project_id: project.clone(),
+        ..fixture.start(&plan, None)
+    });
+    assert!(result.targets[0].fully_removed, "{:?}", result.job);
+    let status = || {
+        fixture
+            .service
+            .status(
+                api::Reference {
+                    project_id: project.clone(),
+                },
+                &caller(),
+            )
+            .unwrap()
+    };
+    assert_eq!(status().storage.unmeasured_count, 0);
+    for pass in ["after-removal", "still-removed"] {
+        refresh(pass);
+        let view = status();
+        let retired = view
+            .checkouts
+            .iter()
+            .find(|row| row.worktree_id == target.worktree_id)
+            .unwrap();
+        assert_eq!(retired.lifecycle, "retired");
+        assert_eq!(retired.exists, Some(false));
+        assert_eq!(retired.source_bytes, Some(0));
+        assert_eq!(view.storage.unmeasured_count, 0, "{pass}");
+        assert_eq!(
+            view.storage.allocated_bytes,
+            Some(
+                crate::storage::fs::measure(&fixture.fixture.repository)
+                    .unwrap()
+                    .bytes
+            )
+        );
+        assert_eq!(view.project.local_bytes, view.storage.allocated_bytes);
+    }
+
+    // Seeing content at the same pathname invalidates the old removal.
+    // Its later disappearance must not silently restore that credit.
+    if recreate_git_entry {
+        let path = fixture.checkout.to_str().unwrap();
+        git(
+            &fixture.fixture.repository,
+            &["worktree", "add", "-q", "--detach", path],
+        );
+        let elsewhere = fixture.checkout.with_file_name("temporarily-away");
+        fs::rename(&fixture.checkout, &elsewhere).unwrap();
+        // The physical path is absent but Git lists its registration again.
+        refresh("replacement-git-entry");
+        assert!(status().storage.allocated_bytes.is_none());
+        fs::rename(&elsewhere, &fixture.checkout).unwrap();
+        git(&fixture.fixture.repository, &["worktree", "remove", path]);
+    } else {
+        fs::write(&fixture.checkout, b"unrelated replacement").unwrap();
+        refresh("replacement-file");
+        assert!(status().storage.allocated_bytes.is_none());
+        assert_eq!(
+            fs::read(&fixture.checkout).unwrap(),
+            b"unrelated replacement"
+        );
+        fs::remove_file(&fixture.checkout).unwrap();
+    }
+    refresh("replacement-disappeared");
+    let after = status();
+    assert!(after.storage.source_bytes.is_none());
+    assert_eq!(after.storage.unmeasured_count, 1);
 }
 
 #[test]
@@ -5163,3 +5517,6 @@ mod review_throughput_tests;
 
 #[path = "safe_recovery_tests.rs"]
 mod safe_recovery_tests;
+
+#[path = "preserved_ignored_tests.rs"]
+mod preserved_ignored_tests;

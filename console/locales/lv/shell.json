@@ -111,5 +111,8 @@
   "moreProjects": "Vairāk projektu",
   "noProjects": "Nav pieejamu projektu.",
   "loadingProjects": "Ielādē projektus…",
-  "destination_storage": "Krātuve"
+  "destination_storage": "Krātuve",
+  "allTrees": "Visas darba kopijas",
+  "findTree": "Meklēt darba kopiju",
+  "noMatchingTrees": "Nav atbilstošu darba kopiju."
 }

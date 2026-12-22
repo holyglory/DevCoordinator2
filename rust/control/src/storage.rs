@@ -860,14 +860,44 @@ impl StorageService {
         if p.artifact_ids.is_empty() || p.artifact_ids.len() > MAX_SELECTION {
             return Err(invalid("selection_requires_1_to_200_artifacts"));
         }
+        let atomic = p.atomic.unwrap_or_else(|| caller.is_console());
+        let local_uid = (!caller.is_console() && !p.automatic).then_some(caller.uid);
+        let mut plan = self.prepare_plan(&p, atomic, local_uid, repository_id)?;
+        let public = plan.public.clone();
+        let id = public.plan_id.clone();
+        let actor = caller.actor();
+        let now = public.created_at_ms;
+        self.database
+            .call(move |c| {
+                if plan.local_uid.is_some() {
+                    plan.storage_witnesses = plan.ownership_witnesses(c)?;
+                }
+                let encoded = json(&plan).map_err(DatabaseError::Domain)?;
+                c.execute(
+                    "INSERT INTO storage_plans VALUES($1,$2,$3,$4)",
+                    crate::database::params![id, encoded, now as i64, actor],
+                )?;
+                Ok(())
+            })
+            .map_err(db_error)?;
+        Ok(public)
+    }
+
+    // Checkout reviews use the same containment, dependency, lease and
+    // protection checks without publishing a separately executable plan.
+    fn prepare_plan(
+        &self,
+        p: &api::PlanRequest,
+        atomic: bool,
+        local_uid: Option<u32>,
+        repository_id: Option<&str>,
+    ) -> Result<StoredPlan, ProtocolError> {
         let records = self.plan_records(&p.artifact_ids)?;
         let (projected, projection_policies) = self.base_artifacts(&records)?;
         let held = self
             .database
             .read(|c| crate::deployment_state::retained::paths(c))
             .map_err(db_error)?;
-        let atomic = p.atomic.unwrap_or_else(|| caller.is_console());
-        let local_uid = (!caller.is_console() && !p.automatic).then_some(caller.uid);
         let mut visited = BTreeSet::new();
         let mut ordered = Vec::new();
         for id in &p.artifact_ids {
@@ -988,31 +1018,15 @@ impl StorageService {
             automatic: p.automatic,
             includes_persistent_data: p.include_persistent_data,
         };
-        let mut plan = StoredPlan {
-            public: public.clone(),
+        Ok(StoredPlan {
+            public,
             records: bound,
             policies,
             checkout_removal: None,
             local_uid,
             storage_witnesses: BTreeMap::new(),
             predecessor_id: None,
-        };
-        let id = public.plan_id.clone();
-        let actor = caller.actor();
-        self.database
-            .call(move |c| {
-                if plan.local_uid.is_some() {
-                    plan.storage_witnesses = plan.ownership_witnesses(c)?;
-                }
-                let encoded = json(&plan).map_err(DatabaseError::Domain)?;
-                c.execute(
-                    "INSERT INTO storage_plans VALUES($1,$2,$3,$4)",
-                    crate::database::params![id, encoded, now as i64, actor],
-                )?;
-                Ok(())
-            })
-            .map_err(db_error)?;
-        Ok(public)
+        })
     }
 
     pub fn scan(&self, p: api::Scan, caller: &Caller) -> Result<api::Job, ProtocolError> {

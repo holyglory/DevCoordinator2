@@ -2,7 +2,7 @@
 //! RPC clients only need replies. Opting out of the "error" notification still lets
 //! the server return errors for our own requests.
 //!
-//! Refresh from CodexMulti's `codex-rs/app-server-protocol/src/protocol/common.rs`.
+//! Refresh from the producer's `codex-rs/app-server-protocol/src/protocol/common.rs`.
 //! Collect the `server_notification_definitions!` wire names, including legacy
 //! `#[strum(serialize = "...")]` aliases, sort bytewise and update the handshake
 //! count in `usage_api_tests.rs`. The reader bounds any remaining notifications.

@@ -63,6 +63,22 @@
       <div class="project-title-line">
         <button type="button" data-project-toggle aria-controls="project-rail" aria-expanded="false" aria-label="Projects" data-i18n-attrs='{"aria-label":"common.projects_04e2a9"}'><span class="pe-icon pe-icon-folder" aria-hidden="true"></span><span data-i18n="common.projects_04e2a9">Projects</span></button>
         <div class="project-title" data-project-title></div>
+        <div class="worktree-picker" data-worktree-picker hidden>
+          <button type="button" class="btn worktree-trigger" data-worktree-trigger popovertarget="worktree-menu" aria-controls="worktree-menu" aria-expanded="false">
+            <span class="pe-icon pe-icon-git-branch" aria-hidden="true"></span>
+            <span data-worktree-caption></span>
+            <span class="pe-icon pe-icon-chevron-down" aria-hidden="true"></span>
+          </button>
+          <div class="worktree-menu" id="worktree-menu" data-worktree-menu popover="auto" role="group"
+               data-ui-contextual-overlay="The temporary worktree menu opens over the project directory and results until selection or dismissal"
+               data-i18n-attrs='{"aria-label":"shell.repository_selection_cdbb90"}'>
+            <label class="worktree-search">
+              <span class="pe-icon pe-icon-search" aria-hidden="true"></span>
+              <input type="search" data-worktree-search autocomplete="off" maxlength="200" data-i18n-attrs='{"aria-label":"shell.findTree","placeholder":"shell.findTree"}'>
+            </label>
+            <div data-worktree-choices></div>
+          </div>
+        </div>
         <span id="workspace-heading" class="project-repository-name" hidden></span>
         <label class="project-repository-picker" data-repository-picker hidden>
           <span data-i18n="shell.repository">Repository</span><select data-project-repository></select>

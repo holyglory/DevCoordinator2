@@ -6,6 +6,8 @@ use crate::{automation_test_support::Fixture, maintenance::Budget};
 use devcoordinator2_api::ClientKind;
 use std::{fs, process::Command, time::Duration};
 
+mod bare_worktrees;
+
 fn caller() -> Caller {
     Caller {
         via_edge: false,
@@ -81,6 +83,7 @@ fn configure(
                     path: f._temporary.path().to_string_lossy().into_owned(),
                 }],
                 repositories: sources,
+                bare_worktrees: vec![],
             },
             &caller(),
         )
@@ -532,6 +535,35 @@ fn independent_refreshes_take_turns_across_restarts_without_splitting_a_project(
     );
 }
 
+fn worktree_page(
+    service: &ProjectService,
+    project: &str,
+    caller: &Caller,
+    selector: serde_json::Value,
+) -> serde_json::Value {
+    let mut scope = serde_json::json!({"project_id":project,"repository_id":"project-alpha"});
+    scope
+        .as_object_mut()
+        .unwrap()
+        .extend(selector.as_object().unwrap().clone());
+    let request = serde_json::from_value(serde_json::json!({
+        "repository_ids":["project-alpha"], "worktree_scope":scope
+    }))
+    .unwrap();
+    let reply = serde_json::to_value(service.context(request, caller).unwrap()).unwrap();
+    assert!(reply.get("repositories").is_none());
+    let page = reply.get("worktree_page").unwrap();
+    for row in page["worktrees"].as_array().unwrap() {
+        assert_eq!(row.as_object().unwrap().len(), 5);
+        assert!(row.get("branch_name").is_some());
+        assert!(row.get("primary").unwrap().is_boolean());
+        assert!(row.get("repository_id").unwrap().is_string());
+        assert!(row.get("worktree_id").unwrap().is_string());
+        assert!(row.get("access_role").unwrap().is_string());
+    }
+    page.clone()
+}
+
 #[test]
 fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_intent() {
     let fixture = Fixture::new();
@@ -648,8 +680,46 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
     let invalid:api::BranchUpdate=serde_json::from_value(serde_json::json!({"project_id":status.project.project_id,"branch_id":edited.branch_id,"expected_revision":edited.revision,"lifecycle":"retired"})).unwrap();
     assert!(service.update_branch(invalid, &caller()).is_err());
     let wid = linked_row.worktree_id.clone();
+    let select = |scope| worktree_page(&service, &product.project.project_id, &caller(), scope);
+    let visible = select(serde_json::json!({}));
+    let rows = visible["worktrees"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(visible["next_worktree_id"].is_null());
+    assert_eq!(rows.iter().filter(|r| r["primary"] == true).count(), 1);
+    let primary = rows.iter().find(|r| r["primary"] == true).unwrap();
+    assert_eq!(primary["repository_id"], "project-alpha");
+    assert_eq!(primary["branch_name"], "main");
+    let filtered = select(serde_json::json!({"query":"EaTuR"}));
+    assert_eq!(
+        filtered["worktrees"],
+        serde_json::json!([{
+            "repository_id":"project-alpha","worktree_id":wid,
+            "branch_name":"feature","primary":false,"access_role":"administrator"
+        }])
+    );
+    assert_eq!(filtered, select(serde_json::json!({"worktree_id":wid})));
+    let clone_page = select(serde_json::json!({"query":"PHYSICAL-CLONE"}));
+    assert_eq!(
+        clone_page["worktrees"],
+        serde_json::json!([{
+            "repository_id":"physical-clone","worktree_id":"clone-checkout",
+            "branch_name":"main","primary":false,"access_role":"administrator"
+        }])
+    );
+    for selector in [
+        serde_json::json!({"query":"%"}),
+        serde_json::json!({"worktree_id":"second-checkout"}),
+        serde_json::json!({"project_id":other.project.project_id}),
+        serde_json::json!({"worktree_id":"unknown"}),
+    ] {
+        assert_eq!(select(selector)["worktrees"], serde_json::json!([]));
+    }
     fs::remove_dir_all(&linked).unwrap();
     drain(&service, &status.project.project_id, "missing");
+    assert_eq!(
+        select(serde_json::json!({"worktree_id":wid}))["worktrees"],
+        serde_json::json!([])
+    );
     let recreated = ProjectService::new(
         fixture.database.clone(),
         Registry::new(fixture.database.clone()),
@@ -709,11 +779,59 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
         .context(
             api::Context {
                 repository_ids: vec!["physical-clone".into()],
+                include_worktrees: false,
+                after_worktree_id: None,
+                worktree_scope: None,
             },
             &caller(),
         )
         .unwrap();
     assert_eq!(context.memberships[0].source_repository_id, "project-alpha");
+    assert!(context.repositories.is_empty());
+    assert!(
+        serde_json::to_value(&context)
+            .unwrap()
+            .get("worktree_page")
+            .is_none()
+    );
+    for invalid in [
+        serde_json::json!({"repository_ids":["physical-clone"]}),
+        serde_json::json!({"repository_ids":["project-alpha","physical-clone"]}),
+        serde_json::json!({"include_worktrees":true}),
+        serde_json::json!({"after_worktree_id":"first"}),
+        serde_json::json!({"worktree_scope":{"project_id":"p","repository_id":"project-alpha","worktree_id":"i","after_worktree_id":"a"}}),
+        serde_json::json!({"worktree_scope":{"project_id":"p","repository_id":"project-alpha","worktree_id":"i","query":"x"}}),
+        serde_json::json!({"worktree_scope":{"project_id":"p","repository_id":"project-alpha","query":"a".repeat(201)}}),
+        serde_json::json!({"worktree_scope":{"project_id":"p","repository_id":"project-alpha","worktree_id":"../path"}}),
+    ] {
+        let mut input = serde_json::json!({"repository_ids":["project-alpha"], "worktree_scope":{"project_id":"p","repository_id":"project-alpha"}});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        let request = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            service.context(request, &caller()).unwrap_err().code,
+            ErrorCode::ParamsInvalid
+        );
+    }
+    let invalid_cursor: api::Context = serde_json::from_value(serde_json::json!({
+        "repository_ids":["physical-clone","project-alpha"],"include_worktrees":true,"after_worktree_id":"clone-checkout"
+    })).unwrap();
+    assert!(service.context(invalid_cursor, &caller()).is_err());
+    let lookup = |id: &str, after: Option<&str>| {
+        let request = serde_json::from_value(serde_json::json!({
+            "repository_ids":[id], "include_worktrees":true, "after_worktree_id":after
+        }))
+        .unwrap();
+        let context = service.context(request, &caller()).unwrap();
+        serde_json::to_value(context).unwrap()["repositories"][0].clone()
+    };
+    let child = lookup("physical-clone", None);
+    assert_eq!(child["parent_repository_id"], "project-alpha");
+    assert_eq!(child["worktree_ids"], serde_json::json!(["clone-checkout"]));
+    assert_eq!(child["access_role"], "administrator");
+    assert!(lookup("project-alpha", None)["parent_repository_id"].is_null());
     // A deployment snapshot can appear in the same Git worktree inventory
     // while remaining unreadable to this source's registered owner. Retain
     // that copy as unavailable without losing readable branches or intent.
@@ -777,6 +895,10 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
         .find(|c| c.absolute_path.as_deref() == unavailable.to_str())
         .unwrap();
     assert_eq!(unavailable_copy.registration_state, "unregistered");
+    assert_eq!(
+        select(serde_json::json!({"worktree_id":unavailable_copy.worktree_id}))["worktrees"],
+        serde_json::json!([])
+    );
     assert_eq!(unavailable_copy.dirty, None);
     assert_eq!(unavailable_copy.local_bytes, None);
     assert!(partial.storage.unmeasured_count > 0);
@@ -831,6 +953,7 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
                     source("project-alpha", &["project-alpha", "physical-clone"]),
                     source("source-second", &["source-second"]),
                 ],
+                bare_worktrees: vec![],
             },
             &caller(),
         )
@@ -858,6 +981,16 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
         })
         .unwrap();
     assert_eq!(available_copy.registration_state, "registered");
+    let restored = select(serde_json::json!({"worktree_id":registration.worktree_id}));
+    assert_eq!(restored["worktrees"][0]["branch_name"], "snapshot");
+    assert_eq!(
+        select(serde_json::json!({"worktree_id":unavailable_copy.worktree_id}))["worktrees"],
+        serde_json::json!([])
+    );
+    let before_paging = select(serde_json::json!({}));
+    // The primary, approved clone and restored registration survive. The
+    // removed linked worktree and the earlier alias are not selections.
+    assert_eq!(before_paging["worktrees"].as_array().unwrap().len(), 3);
     assert_eq!(available_copy.dirty, Some(false));
     assert!(
         !available_copy
@@ -887,6 +1020,105 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
             .len(),
         2
     );
+    // Historical claims can refer to the same parent from multiple
+    // projects. Different parents cannot be resolved by order or path.
+    fixture.database.transaction(|c| {
+        c.execute("INSERT INTO project_sources(project_id,repository_id,name) VALUES($1,'project-alpha','Shared')", [&other.project.project_id])?;
+        c.execute("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES($1,'project-alpha','physical-clone')", [&other.project.project_id])?;
+        c.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) SELECT 'page-'||i,'physical-clone','/fixture/page-'||i,'t','t' FROM generate_series(1,35) i", [])?;
+        Ok(())
+    }).unwrap();
+    let page = lookup("physical-clone", None);
+    assert_eq!(page["parent_repository_id"], "project-alpha");
+    let first = page["worktree_ids"].as_array().unwrap();
+    let cursor = page["next_worktree_id"].as_str().unwrap();
+    assert_eq!(first.last().unwrap(), cursor);
+    let next = lookup("physical-clone", Some(cursor));
+    assert!(next["next_worktree_id"].is_null());
+    let all: BTreeSet<_> = first
+        .iter()
+        .chain(next["worktree_ids"].as_array().unwrap())
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert_eq!(all.len(), 36);
+    // Registrations made between refreshes must still appear. The child
+    // shares one ordered page with its source, including for a search.
+    for (query, expected) in [(None, 38), (Some("PAGE-"), 35)] {
+        let first = select(serde_json::json!({"query":query}));
+        let cursor = first["next_worktree_id"].as_str().unwrap();
+        let entries = first["worktrees"].as_array().unwrap();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries.last().unwrap()["worktree_id"], cursor);
+        let second = select(serde_json::json!({"query":query,"after_worktree_id":cursor}));
+        assert!(second["next_worktree_id"].is_null());
+        let rows: Vec<_> = entries
+            .iter()
+            .chain(second["worktrees"].as_array().unwrap())
+            .collect();
+        assert_eq!(rows.len(), expected);
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0]["worktree_id"].as_str() < pair[1]["worktree_id"].as_str())
+        );
+        for row in rows
+            .iter()
+            .filter(|row| row["worktree_id"].as_str().unwrap().starts_with("page-"))
+        {
+            assert!(row["branch_name"].is_null());
+            assert_eq!(row["primary"], false);
+        }
+        let last = rows.last().unwrap();
+        let exact = select(serde_json::json!({"worktree_id":last["worktree_id"]}));
+        assert_eq!(exact["worktrees"], serde_json::json!([last]));
+        assert!(exact["next_worktree_id"].is_null());
+        assert!(!first.to_string().contains("/fixture/"));
+    }
+    let child_page = || select(serde_json::json!({"worktree_id":"clone-checkout"}));
+    fixture.database.transaction(|c| {
+        c.execute("UPDATE project_branch_observations SET local_present=false WHERE project_id=$1 AND physical_repository_id='physical-clone'", [&product.project.project_id])?;
+        Ok(())
+    }).unwrap();
+    assert!(child_page()["worktrees"][0]["branch_name"].is_null());
+    assert!(
+        select(serde_json::json!({"query":"main"}))["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["repository_id"] == "project-alpha")
+    );
+    for id in ["physical-clone", "project-alpha"] {
+        fixture
+            .database
+            .transaction(|c| {
+                c.execute(
+                    "UPDATE repositories SET archived_at='t' WHERE repository_id=$1",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(child_page()["worktrees"], serde_json::json!([]));
+        fixture
+            .database
+            .transaction(|c| {
+                c.execute(
+                    "UPDATE repositories SET archived_at=NULL WHERE repository_id=$1",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        child_page()["worktrees"][0]["worktree_id"],
+        "clone-checkout"
+    );
+    fixture.database.transaction(|c| {
+        c.execute("UPDATE project_repository_memberships SET repository_id='source-unrelated' WHERE project_id=$1 AND physical_repository_id='physical-clone'", [&other.project.project_id])?;
+        Ok(())
+    }).unwrap();
+    assert!(lookup("physical-clone", None)["parent_repository_id"].is_null());
+    assert_eq!(child_page()["worktrees"], serde_json::json!([]));
 }
 
 #[test]
@@ -1540,8 +1772,87 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         ..caller()
     };
     let viewer = public("viewer");
+    let scope = |caller: &Caller| {
+        let request = serde_json::from_value(serde_json::json!({
+            "repository_ids":["project-alpha","private-clone"], "include_worktrees":true
+        }))
+        .unwrap();
+        let reply = service.context(request, caller).unwrap();
+        serde_json::to_value(reply).unwrap()["repositories"].clone()
+    };
+    let visible = scope(&viewer);
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+    assert_eq!(visible[0]["repository_id"], "project-alpha");
+    assert_eq!(visible[0]["access_role"], "viewer");
+    assert!(!visible.to_string().contains("private-checkout"));
+    assert!(
+        !visible
+            .to_string()
+            .contains(fixture._temporary.path().to_str().unwrap())
+    );
+    assert_eq!(scope(&public("operator"))[0]["access_role"], "operator");
+    assert_eq!(scope(&public("admin")).as_array().unwrap().len(), 2);
     let operator = public("operator");
     let admin = public("admin");
+    let select = |who, selector| worktree_page(&service, project, who, selector);
+    for (who, role) in [(&viewer, "viewer"), (&operator, "operator")] {
+        let page = select(who, serde_json::json!({}));
+        let rows = page["worktrees"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|row| row["repository_id"] == "project-alpha" && row["access_role"] == role)
+        );
+        assert!(!page.to_string().contains("private"));
+        assert!(!page.to_string().contains("unmanaged-parent"));
+        assert_eq!(
+            select(who, serde_json::json!({"worktree_id":"private-checkout"}))["worktrees"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            select(who, serde_json::json!({"query":"private"}))["worktrees"],
+            serde_json::json!([])
+        );
+        let detached = select(who, serde_json::json!({"worktree_id":external_id}));
+        assert_eq!(detached["worktrees"][0]["worktree_id"], external_id);
+        assert!(detached["worktrees"][0]["branch_name"].is_null());
+    }
+    assert_eq!(
+        select(
+            &admin,
+            serde_json::json!({"worktree_id":"private-checkout"})
+        )["worktrees"][0]["access_role"],
+        "administrator"
+    );
+    // The source is visible through a child grant, but its primary and other
+    // checkouts need their own physical grants. Roles cannot flow either way.
+    fixture.database.transaction(|c| {
+        c.execute_batch("INSERT INTO users(user_id,email,administrator,created_at,created_by) VALUES
+            ('child','child@example.invalid',0,'t','fixture'),('mixed','mixed@example.invalid',0,'t','fixture');
+            INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES
+            ('child','private-deployment','viewer','t','fixture'),
+            ('mixed','public-deployment','operator','t','fixture'),
+            ('mixed','private-deployment','viewer','t','fixture');")?;
+        Ok(())
+    }).unwrap();
+    let child = public("child");
+    assert_eq!(
+        select(&child, serde_json::json!({}))["worktrees"],
+        serde_json::json!([{"repository_id":"private-clone","worktree_id":"private-checkout",
+            "branch_name":"main","primary":false,"access_role":"viewer"}])
+    );
+    let mixed = public("mixed");
+    let combined = select(&mixed, serde_json::json!({}));
+    let rows = combined["worktrees"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let expected = if row["repository_id"] == "private-clone" {
+            "viewer"
+        } else {
+            "operator"
+        };
+        assert_eq!(row["access_role"], expected);
+    }
     let status = service
         .status(reference(&product.project.project_id), &viewer)
         .unwrap();
@@ -1600,7 +1911,10 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         service
             .context(
                 api::Context {
-                    repository_ids: vec!["private-clone".into()]
+                    repository_ids: vec!["private-clone".into()],
+                    include_worktrees: false,
+                    after_worktree_id: None,
+                    worktree_scope: None,
                 },
                 &viewer
             )
@@ -1955,6 +2269,7 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
                 &status.project.project_id,
                 "project-alpha",
                 &checkout,
+                false,
                 &timestamp(),
                 "delayed-filesystem-observation",
             )?;
@@ -2037,6 +2352,7 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
             path: fixture._temporary.path().to_string_lossy().into_owned(),
         }],
         repositories: vec![source("project-alpha", &["project-alpha"])],
+        bare_worktrees: vec![],
     };
     let updated = service.configure(configured.clone(), &caller()).unwrap();
     assert_eq!(updated.project.revision, edited_revision + 1);
@@ -2413,6 +2729,23 @@ fn measured_source_allocations_exclude_shared_git_and_declared_unmeasured_builds
         .unwrap();
     assert_eq!(gone.exists, Some(false));
     assert_eq!(gone.local_bytes, Some(0));
+    // A real source can disappear without a cleanup receipt. A refresh
+    // which no longer sees its path cannot certify zero occupied bytes.
+    let copy = missing
+        .checkouts
+        .iter()
+        .find(|row| row.absolute_path.as_deref() == linked.to_str())
+        .unwrap();
+    fixture.database.transaction(|c| {
+        c.execute("UPDATE project_checkouts SET exists_on_disk=false WHERE project_id=$1 AND worktree_id=$2", params![project,copy.worktree_id])?;
+        c.execute("DELETE FROM project_storage WHERE project_id=$1 AND worktree_id=$2 AND kind='source'", params![project,copy.worktree_id])?;
+        Ok(())
+    }).unwrap();
+    let unseen = service.status(reference(&project), &caller()).unwrap();
+    assert!(unseen.storage.source_bytes.is_none());
+    assert!(unseen.storage.allocated_bytes.is_none());
+    assert_eq!(unseen.storage.shared_bytes, Some(shared));
+    assert_eq!(unseen.storage.unmeasured_count, 1);
 }
 
 fn save_project_artifact(

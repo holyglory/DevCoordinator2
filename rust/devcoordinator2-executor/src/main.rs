@@ -190,6 +190,9 @@ fn launch_environment(
 
 async fn run(path: &Path, mode: Mode) -> Result<i32, String> {
     let plan = load_plan(path)?;
+    if plan.supervised_input.is_some() && !matches!(mode, Mode::ConfirmInputs) {
+        return Err("supervised input requires an authenticated local permit".into());
+    }
     let report_path = PathBuf::from(&plan.current_dir).join("check-report.json");
     let permits: Arc<dyn PermitProvider> = if matches!(mode, Mode::Local) {
         let logical_cpus = std::thread::available_parallelism()

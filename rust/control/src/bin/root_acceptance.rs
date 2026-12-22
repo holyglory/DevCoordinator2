@@ -154,6 +154,8 @@ mod request_responsiveness;
 mod storage_cases;
 #[path = "root_acceptance/storage_upstream.rs"]
 mod storage_upstream_cases;
+#[path = "root_acceptance/supervised.rs"]
+mod supervised;
 #[path = "root_acceptance/terminal_ipc.rs"]
 mod terminal_ipc;
 
@@ -1566,12 +1568,19 @@ fn routes(world: &World) -> Result<Value, String> {
 }
 
 fn http_get_json(port: u16) -> Result<Value, String> {
+    http_fixture_request(port, "/")
+}
+
+fn http_fixture_request(port: u16, path: &str) -> Result<Value, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|error| error.to_string())?;
     stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .map_err(|error| error.to_string())?;
     let mut response = Vec::new();
     stream
@@ -3792,6 +3801,7 @@ psql -XqAt -v ON_ERROR_STOP=1 -U app -d app_test -c 'SELECT count(*), max(sessio
         world
             .measurements
             .insert("postgres_concurrent_sessions".into(), 128);
+        database_lifecycle::parallel_shared_memory(world, container)?;
     }
     let volume = if disk {
         let name = postgres_disk_volume(container)?;
@@ -3894,6 +3904,12 @@ psql -XqAt -v ON_ERROR_STOP=1 -U app -d app_test -c 'SELECT count(*), max(sessio
         stderr
     );
     ensure!(stdout.contains("42"), "real SQL result was missing");
+    database_lifecycle::verify_storage_observation(
+        world,
+        &final_status,
+        disk,
+        max_connections.is_some(),
+    )?;
     ensure!(
         !final_status.to_string().contains("PGPASSWORD"),
         "status disclosed the PostgreSQL password"
@@ -4752,6 +4768,130 @@ fn case_repository_installer_drain_waits_then_restarts_and_reconnects(
     Ok(())
 }
 
+fn exercise_cold_site_restart(
+    world: &mut World,
+    applied: &Value,
+    route: &Value,
+    database_url: &str,
+    api_port: u16,
+) -> Result<(), String> {
+    let id = applied["deployment_id"].as_str().ok_or("missing site ID")?;
+    let binding = |name| {
+        component(applied, name)?["binding"]["identity"]
+            .as_str()
+            .ok_or_else(|| format!("missing {name} binding"))
+    };
+    let units = world.deployment_units()?;
+    let containers = docker_ids("instance", &world.unit_prefix)?;
+    let api = binding("api")?;
+    let worker = binding("worker")?;
+    let database = binding("db")?;
+    let cache = binding("cache")?;
+    ensure!(
+        fs::read(world.base.join(OWNERSHIP_MARKER)).is_ok_and(|bytes| bytes == b"schema=1\n")
+            && [api, worker]
+                .into_iter()
+                .all(|unit| units.iter().any(|u| u == unit))
+            && [database, cache]
+                .into_iter()
+                .all(|container| containers.iter().any(|c| c == container)),
+        "refusing to stop unverified restart fixtures"
+    );
+    world.stop_daemon(true)?;
+    run_status("systemctl", &["stop", api, worker])?;
+    run_status("docker", &["stop", database, cache])?;
+    ensure!(
+        !tcp_reachable(api_port)
+            && world.deployment_units()?.is_empty()
+            && docker_inspect_json(database, "{{json .State.Running}}")? == false
+            && docker_inspect_json(cache, "{{json .State.Running}}")? == false,
+        "cold restart did not actually lose the site and both dependencies"
+    );
+    world.start_daemon(None, None, None)?;
+    let deadline = (time::OffsetDateTime::now_utc() + time::Duration::seconds(40))
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| error.to_string())?;
+    let response = world.call(
+        "deployment.wait",
+        json!({"deployment_id": id, "state": "ready", "deadline_at": deadline}),
+    )?;
+    let result = data(&response)?;
+    let site = &result["status"];
+    ensure!(
+        result["completed"] == true
+            && result["timed_out"] == false
+            && site["readiness"]["ready"] == true
+            && site["current_generation"] == applied["current_generation"],
+        "automatic cold restart did not restore the complete saved site"
+    );
+    for name in ["db", "cache", "api", "worker"] {
+        let before = component(applied, name)?;
+        let after = component(site, name)?;
+        ensure!(
+            after["state"] == "running"
+                && after["binding"]["identity"] == before["binding"]["identity"]
+                && after["port"] == before["port"]
+                && after["generation"] == before["generation"],
+            "cold restart replaced the {name} binding or left it down"
+        );
+    }
+    let body = http_get_json(api_port)?;
+    ensure!(
+        body["dependencies_ready_at_start"] == true
+            && body["version"] == "v1"
+            && body["generation"] == "1"
+            && body["review_enabled"] == true
+            && route["lease_id"].is_string()
+            && routes(world)?["routes"] == json!([route]),
+        "cold restart exposed the site before its dependencies or changed its route"
+    );
+    ensure!(
+        command_stdout(
+            "/usr/bin/psql",
+            &[database_url, "-tA", "-c", "select x from keep"]
+        )? == "7",
+        "cold restart lost the saved database row"
+    );
+    let serving = http_fixture_request(api_port, "/saved-row")?;
+    ensure!(
+        serving["saved_row"] == 7 && serving["server_pid"].is_number(),
+        "cold restart did not serve the original database row through the web application"
+    );
+    ensure!(
+        docker_ids("instance", &world.unit_prefix)?
+            .iter()
+            .any(|c| c == database)
+            && component(site, "db")?["binding"]["identity"] == database,
+        "lost ownership of the disposable database before its outage check"
+    );
+    run_status("docker", &["stop", database])?;
+    ensure!(
+        http_fixture_request(api_port, "/saved-row")?["saved_row"].is_null(),
+        "fixture did not expose a database outage behind a live web listener"
+    );
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        if docker_inspect_json(database, "{{json .State.Running}}")? == true
+            && http_fixture_request(api_port, "/saved-row")?["saved_row"] == 7
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < until,
+            "live site did not regain its saved database row"
+        );
+        thread::sleep(Duration::from_secs(1));
+    }
+    let resumed = http_fixture_request(api_port, "/saved-row")?;
+    ensure!(
+        resumed["server_pid"] == serving["server_pid"]
+            && resumed["saved_row"] == 7
+            && routes(world)?["routes"] == json!([route]),
+        "database recovery replaced the running application, data or route"
+    );
+    Ok(())
+}
+
 fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<(), String> {
     // Keep this acceptance independent of the shared default Docker bridge.
     // The feature-gated daemon uses only this marker-bound fixture network.
@@ -4897,6 +5037,17 @@ fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<()
         http_get_json(api_port)?["review_enabled"] == true,
         "applied preview configuration was not available"
     );
+    command_stdout(
+        "/usr/bin/psql",
+        &[
+            &database_url,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            "create table keep(x int); insert into keep values (7)",
+        ],
+    )?;
+    exercise_cold_site_restart(world, &status, route, &database_url, api_port)?;
     // Change only the configuration; a worktree deployment still reads its
     // mutable source files, while restart must preserve the applied settings.
     world.write_config(&web_deployment_config(world, "v2", None)?)?;
@@ -4920,16 +5071,6 @@ fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<()
         fs::read(&credentials).map_err(|error| error.to_string())? == saved_credentials,
         "restart changed stored database credentials"
     );
-    command_stdout(
-        "/usr/bin/psql",
-        &[
-            &database_url,
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-c",
-            "create table keep(x int); insert into keep values (7)",
-        ],
-    )?;
     let database_id = component(&status, "db")?
         .pointer("/binding/identity")
         .and_then(Value::as_str)
@@ -6112,6 +6253,71 @@ fn case_native_compose_finite_service_receipt_and_start_semantics(
         worker_stopped["route_port"] == first["route_port"],
         "independent worker stop withdrew the healthy route"
     );
+    ensure!(
+        component(&worker_stopped, "compose")?["completed_services"]
+            == compose["completed_services"],
+        "explicit Compose recovery replaced an existing finite-service receipt"
+    );
+    // The operator intentionally stopped only the worker. Lose the serving
+    // container while the daemon is off, then check the original route,
+    // without calling deployment.start or replaying the finite bootstrap.
+    let original_route = routes(world)?["routes"][0].clone();
+    let id = first["deployment_id"].as_str().ok_or("missing site ID")?;
+    let worker = compose_service_id(&project, "worker")?;
+    let labels = docker_inspect_json(&cache, "{{json .Config.Labels}}")?;
+    ensure!(
+        fs::read(world.base.join(OWNERSHIP_MARKER)).is_ok_and(|bytes| bytes == b"schema=1\n")
+            && project == devcoordinator2_control::docker::compose_project(id, "compose")
+            && compose_service_id(&project, "cache")? == cache
+            && labels["com.docker.compose.project.working_dir"].as_str() == world.repo.to_str()
+            && original_route["deployment_id"] == id
+            && original_route["lease_id"].is_string(),
+        "refusing to change an unverified Compose restart fixture"
+    );
+    world.stop_daemon(false)?;
+    run_status("docker", &["stop", &cache])?;
+    ensure!(
+        docker_inspect_json(&cache, "{{json .State.Running}}")? == false,
+        "Compose site did not stop for cold restart"
+    );
+    world.start_daemon(None, None, None)?;
+    let resumed = wait_for_value(
+        "automatic Compose site restart",
+        Duration::from_secs(40),
+        || {
+            let current = world.call("deployment.status", json!({"deployment_id": id}))?;
+            let site = data(&current)?;
+            Ok((component(site, "compose")?["services"]
+                .as_array()
+                .is_some_and(|services| {
+                    services
+                        .iter()
+                        .any(|row| row["name"] == "cache" && row["state"] == "running")
+                })
+                && routes(world)?["routes"] == json!([original_route]))
+            .then(|| site.clone()))
+        },
+    )?;
+    ensure!(
+        resumed["state"] == "degraded"
+            && resumed["current_generation"] == first["current_generation"],
+        "cold restart changed the saved Compose aggregate state or generation"
+    );
+    ensure!(
+        component(&resumed, "compose")?["completed_services"] == compose["completed_services"]
+            && docker_exec(&cache, &["cat", "/state/count"])? == "1",
+        "cold restart replayed bootstrap or changed its receipt"
+    );
+    ensure!(
+        compose_service_id(&project, "worker")? == worker
+            && docker_inspect_json(&worker, "{{json .State.Running}}")? == false,
+        "cold restart changed the explicitly stopped Compose worker"
+    );
+    ensure!(
+        compose_service_id(&project, "cache")? == cache
+            && docker_exec(&cache, &["valkey-cli", "PING"])? == "PONG",
+        "cold restart failed to restore the saved Compose cache"
+    );
     let worker_started = world.call(
         "deployment.start",
         json!({
@@ -6556,7 +6762,7 @@ fn case_edge_identity_trust_roles_and_revocation(world: &mut World) -> Result<()
     world.start_route_consumer(edge_uid, edge_gid)?;
     let command = fixture_command(world, &["http-server", "access"]);
     let config = format!(
-        r#"schema = 2
+        r#"{}
 [deployment.svc]
 components = ["api"]
 domain = "svc"
@@ -6567,9 +6773,20 @@ port = true
 route = true
 health = {{ tcp = true, timeout_seconds = 30 }}
 "#,
+        unit_config(&["/usr/bin/true".into()], Some(60))?,
         command_json(&command)?
     );
     world.write_config(&config)?;
+    let started = world.call("test.start", json!({"path":world.repo}))?;
+    let run = world.wait_run_status(
+        data(&started)?,
+        &["passed", "failed"],
+        Duration::from_secs(60),
+    )?;
+    ensure!(
+        run["status"] == "passed",
+        "worktree context test did not pass"
+    );
     let applied = world.call(
         "deployment.apply",
         json!({"path": world.repo, "name": "svc"}),
@@ -6643,6 +6860,100 @@ health = {{ tcp = true, timeout_seconds = 30 }}
         Ok((viewed["state"] == "running").then_some(viewed))
     });
     viewed_result.map_err(|error| format!("{error}; last={}", bounded_json(&last_viewed)))?;
+    let repository_id = data(&applied)?["repository_id"].clone();
+    let owner = data(&listed)?["deployments"][0]["worktree_id"].clone();
+    let runs = edge_call(
+        "test.list",
+        json!({"repository_id":repository_id}),
+        "owner@example.test",
+    )?;
+    ensure!(
+        data(&runs)?["runs"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|entry| {
+                entry["run_id"] == run["run_id"]
+                    && entry["repository_id"] == repository_id
+                    && entry["worktree_id"] == owner
+            })),
+        "the test and deployment from one registered checkout lost their shared identity"
+    );
+    ensure!(
+        owner.is_string()
+            && owner == data(&applied)?["worktree_id"]
+            && owner == last_viewed["worktree_id"]
+            && last_viewed["generation_source_worktree_id"].is_null(),
+        "deployment identity diverged between apply, list and status"
+    );
+    let context = edge_call(
+        "project.context",
+        json!({"repository_ids":[repository_id],"include_worktrees":true}),
+        "dev@example.test",
+    )?;
+    let row = &data(&context)?["repositories"][0];
+    ensure!(
+        row["repository_id"] == repository_id
+            && row["worktree_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&owner))
+            && row["access_role"] == "viewer"
+            && !row
+                .to_string()
+                .contains(world.repo.to_string_lossy().as_ref()),
+        "viewer context lost the registered worktree or exposed its private path"
+    );
+    let project = world.call(
+        "project.configure",
+        json!({
+            "expected_revision":0,"name":"Access","slug":"access",
+            "roots":[{"kind":"source","label":"Source","path":world.repo}],
+            "repositories":[{"name":"Source","repository_id":repository_id,
+                "physical_repository_ids":[repository_id]}]
+        }),
+    )?;
+    let scope = json!({"repository_ids":[repository_id],"worktree_scope":{
+        "project_id":data(&project)?["project"]["project_id"],
+        "repository_id":repository_id,"worktree_id":owner
+    }});
+    let verify_access = |identity: &str, role: &str| {
+        let response = edge_call("project.context", scope.clone(), identity)?;
+        let page = &data(&response)?["worktree_page"];
+        ensure!(
+            page["worktrees"]
+                == json!([{
+                    "repository_id":repository_id,"worktree_id":owner,
+                    "primary":true,"branch_name":null,"access_role":role
+                }])
+                && page["next_worktree_id"].is_null(),
+            "worktree selection changed the caller's role or exposed an unverified label"
+        );
+        Ok::<(), String>(())
+    };
+    verify_access("owner@example.test", "administrator")?;
+    verify_access("dev@example.test", "viewer")?;
+    let exact = json!({"repository_id":repository_id,"worktree_id":owner});
+    let selected = edge_call("test.list", exact.clone(), "owner@example.test")?;
+    let selected = data(&selected)?;
+    ensure!(
+        selected["runs"]
+            .as_array()
+            .is_some_and(|runs| runs.len() == 1)
+            && selected["runs"][0]["run_id"] == run["run_id"]
+            && selected["runs"][0]["worktree_id"] == owner
+            && selected["next_worktree_id"].is_null(),
+        "the selected worktree lost its exact test run"
+    );
+    for (operation, params) in [
+        ("repository.list", json!({"repository_id":repository_id})),
+        ("test.list", json!({"repository_id":repository_id})),
+        ("test.list", exact.clone()),
+        ("usage.repository", json!({"repository_id":repository_id})),
+    ] {
+        let denied = edge_call(operation, params, "dev@example.test")?;
+        ensure!(
+            error_code(&denied) == Some("permission_denied"),
+            format!("viewer context widened access to {operation}")
+        );
+    }
     let forbidden = edge_call(
         "deployment.stop",
         json!({"deployment_id": deployment_id}),
@@ -6683,6 +6994,12 @@ health = {{ tcp = true, timeout_seconds = 30 }}
             "role": "operator",
         }),
     )?)?;
+    verify_access("dev@example.test", "operator")?;
+    let denied = edge_call("test.list", exact, "dev@example.test")?;
+    ensure!(
+        error_code(&denied) == Some("permission_denied"),
+        "operator access to the selected deployment exposed its test report"
+    );
     let stopped = edge_call(
         "deployment.stop",
         json!({"deployment_id": deployment_id}),
@@ -6693,6 +7010,11 @@ health = {{ tcp = true, timeout_seconds = 30 }}
         "operator could not stop deployment"
     );
     data(&world.call("user.remove", json!({"email": "dev@example.test"}))?)?;
+    let hidden = edge_call("project.context", scope, "dev@example.test")?;
+    ensure!(
+        error_code(&hidden) == Some("permission_denied"),
+        "revocation did not hide the selected worktree"
+    );
     let revoked = edge_call(
         "deployment.status",
         json!({"deployment_id": deployment_id}),
@@ -8130,6 +8452,10 @@ fn cases() -> Vec<Case> {
         (
             "selection_and_failed_check_retry_remain_non_readiness_proof",
             case_selection_and_failed_check_retry_remain_non_readiness_proof,
+        ),
+        (
+            "supervised_input_reaches_only_the_verified_child",
+            supervised::run,
         ),
         (
             "upgrade_drain_rejects_new_starts_and_stop_reason_is_operational",

@@ -36,7 +36,7 @@ pub(crate) fn requested(request: &RequestEnvelope) -> bool {
         && measurement_window(&request.id).is_some()
 }
 
-fn image(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn image(path: &Path) -> Option<(u64, u64)> {
     let m = path.metadata().ok()?;
     m.is_file().then_some((m.dev(), m.ino()))
 }

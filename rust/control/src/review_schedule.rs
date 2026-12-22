@@ -23,6 +23,20 @@ fn identifier(value: &str) -> Result<(), ProtocolError> {
     }
     Ok(())
 }
+fn validate_route(
+    thread: &str,
+    namespace: &str,
+    revision: u8,
+    expires: u64,
+    now: u64,
+) -> Result<(), ProtocolError> {
+    identifier(thread)?;
+    identifier(namespace)?;
+    if revision != 1 || expires <= now || expires > now.saturating_add(172_800_000) {
+        return Err(invalid("Unsupported or expired alarm capability"));
+    }
+    Ok(())
+}
 fn clock_action_name(action: ClockAction) -> &'static str {
     match action {
         ClockAction::FollowExisting => "follow_existing",
@@ -32,7 +46,17 @@ fn clock_action_name(action: ClockAction) -> &'static str {
     }
 }
 impl ReviewService {
+    #[cfg(test)]
     pub(crate) fn policy_set(&self, p: api::Set, now: u64) -> Result<Policy, ProtocolError> {
+        self.set_with_initial_owner(p, now, None)
+    }
+
+    pub(crate) fn set_with_initial_owner(
+        &self,
+        p: api::Set,
+        now: u64,
+        work: Option<&devcoordinator2_api::work_context::WorkContext>,
+    ) -> Result<Policy, ProtocolError> {
         self.repository(&p.repository_id)?;
         if let Some(scope) = &p.workstream_id {
             identifier(scope)?;
@@ -123,6 +147,28 @@ impl ReviewService {
         let repo = p.repository_id.clone();
         let scope = scope_key(&p.workstream_id);
         let active = p.active && !matches!(action, ClockAction::RetireExisting);
+        // Only creation establishes an implicit recipient. A clock choice
+        // on a pre-existing window never means "move it to this chat".
+        let initial_owner = work
+            .filter(|work| active && existing.is_none() && work.workstream_id == p.workstream_id)
+            .and_then(|work| work.alarm.as_ref().map(|alarm| (&work.thread_id, alarm)))
+            .filter(|(thread, alarm)| {
+                validate_route(
+                    thread,
+                    &alarm.alarm_namespace,
+                    alarm.capability_revision,
+                    alarm.lease_expires_at,
+                    now,
+                )
+                .is_ok()
+            })
+            .map(|(thread, alarm)| {
+                (
+                    thread.clone(),
+                    alarm.alarm_namespace.clone(),
+                    alarm.lease_expires_at,
+                )
+            });
         let previous_window = existing;
         let explanation = match action {
             ClockAction::FollowExisting => {
@@ -144,6 +190,13 @@ impl ReviewService {
             let current = tx.query_row("SELECT window_start_ms,window_end_ms,active,last_receipt,interval_ms,escalation_ms FROM review_policies WHERE repository_id=$1 AND workstream_key=$2", crate::database::params![repo,scope], |row| Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,bool>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,u64>(4)?,row.get::<_,u64>(5)?))).optional()?;
             if current != previous_window { return Err(crate::database::DatabaseError::Domain(ProtocolError::new(ErrorCode::ConfigurationConflict,"review clock changed; read its current dates before changing it"))); }
             tx.execute("INSERT INTO review_policies(repository_id,workstream_key,interval_ms,escalation_ms,active,window_start_ms,window_end_ms,last_receipt,next_reminder_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $5::bigint<>0 THEN $7::bigint ELSE NULL END) ON CONFLICT(repository_id,workstream_key) DO UPDATE SET interval_ms=excluded.interval_ms,escalation_ms=excluded.escalation_ms,active=excluded.active,window_start_ms=excluded.window_start_ms,window_end_ms=excluded.window_end_ms,last_receipt=excluded.last_receipt,next_reminder_at_ms=excluded.next_reminder_at_ms", crate::database::params![repo,scope,interval as i64,escalation as i64,active,start as i64,(start+interval) as i64,last_receipt])?;
+            if let Some((thread, namespace, expires)) = initial_owner {
+                tx.execute(
+                    "UPDATE review_policies SET owner_thread_id=$1,alarm_namespace=$2,lease_expires_at=$3
+                     WHERE repository_id=$4 AND workstream_key=$5 AND owner_thread_id IS NULL",
+                    crate::database::params![thread, namespace, expires as i64, repo, scope],
+                )?;
+            }
             tx.execute("INSERT INTO review_clock_history(repository_id,workstream_key,action,source,previous_window_start_ms,previous_window_end_ms,new_window_start_ms,new_window_end_ms,recorded_at_ms,explanation) VALUES($1,$2,$3,'coordinator',$4,$5,$6,$7,$8,$9)", crate::database::params![repo,scope,clock_action_name(action),previous_window.as_ref().map(|v|v.0 as i64),previous_window.as_ref().map(|v|v.1 as i64),start as i64,(start+interval) as i64,now as i64,explanation])?;
             Ok(())
         }).map_err(database_error)?;
@@ -192,19 +245,27 @@ impl ReviewService {
         now: u64,
         mode: RegistrationMode,
     ) -> Result<Policy, ProtocolError> {
-        identifier(&p.owner_thread_id)?;
-        identifier(&p.alarm_namespace)?;
-        if p.capability_revision != 1
-            || p.lease_expires_at <= now
-            || p.lease_expires_at > now.saturating_add(172_800_000)
-        {
-            return Err(invalid("Unsupported or expired alarm capability"));
-        }
+        validate_route(
+            &p.owner_thread_id,
+            &p.alarm_namespace,
+            p.capability_revision,
+            p.lease_expires_at,
+            now,
+        )?;
         self.repository(&p.repository_id)?;
         let repo = p.repository_id.clone();
         let scope = scope_key(&p.workstream_id);
         let update = |c: &crate::database::Connection| {
-            Ok(c.execute("UPDATE review_policies SET owner_thread_id=$1,alarm_namespace=$2,lease_expires_at=$3 WHERE repository_id=$4 AND workstream_key=$5 AND ($6<>0 OR owner_thread_id IS NULL OR owner_thread_id=$1 OR lease_expires_at IS NULL OR lease_expires_at<=$7)",crate::database::params![p.owner_thread_id,p.alarm_namespace,p.lease_expires_at as i64,repo,scope,matches!(mode,RegistrationMode::Replace),now as i64])?)
+            // Compare under the write lock. A stale renewal can neither undo
+            // an explicit handoff nor shorten a fresher registration.
+            Ok(c.execute(
+                "UPDATE review_policies SET owner_thread_id=$1,alarm_namespace=$2,lease_expires_at=$3
+                 WHERE repository_id=$4 AND workstream_key=$5
+                   AND ($6<>0 OR (active=1 AND owner_thread_id=$1 AND alarm_namespace=$2
+                        AND (lease_expires_at IS NULL OR lease_expires_at<$3)))",
+                crate::database::params![p.owner_thread_id,p.alarm_namespace,p.lease_expires_at as i64,
+                    repo,scope,matches!(mode,RegistrationMode::Replace)],
+            )?)
         };
         match mode {
             RegistrationMode::Replace => {

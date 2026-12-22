@@ -181,6 +181,36 @@ pub(crate) fn owned_compose(
     root: &Path,
     files: &[String],
 ) -> Result<(), ProtocolError> {
+    if ["Running", "Paused", "Restarting"].iter().any(|field| {
+        info.get("State")
+            .and_then(|state| state.get(field))
+            .and_then(Value::as_bool)
+            != Some(false)
+    }) {
+        return Err(blocked(
+            "Compose native identity, owner or actual stopped state differs from its recorded deployment",
+        ));
+    }
+    verify_compose_owner(
+        info, id, deployment, repository, worktree, component, generation, project, root, files,
+    )
+}
+
+/// Check native ownership without authorizing a start or a source rebind.
+/// Those operations must additionally prove the container is stopped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_compose_owner(
+    info: &Value,
+    id: &str,
+    deployment: &str,
+    repository: &str,
+    worktree: &str,
+    component: &str,
+    generation: u32,
+    project: &str,
+    root: &Path,
+    files: &[String],
+) -> Result<(), ProtocolError> {
     let labels = info
         .pointer("/Config/Labels")
         .ok_or_else(|| blocked("Compose ownership labels are absent"))?;
@@ -199,15 +229,9 @@ pub(crate) fn owned_compose(
                 .get(key)
                 .is_some_and(|actual| actual.as_str() != Some(value))
         })
-        || ["Running", "Paused", "Restarting"].iter().any(|field| {
-            info.get("State")
-                .and_then(|state| state.get(field))
-                .and_then(Value::as_bool)
-                != Some(false)
-        })
     {
         return Err(blocked(
-            "Compose native identity, owner or actual stopped state differs from its recorded deployment",
+            "Compose native identity or owner differs from its recorded deployment",
         ));
     }
     if expected.iter().all(|(key, _)| labels.get(key).is_some()) {
@@ -261,14 +285,14 @@ mod tests {
 
     #[test]
     fn legacy_compose_accepts_a_shared_config_subdirectory() {
-        let root = Path::new("/tmp/skydive-smtp");
+        let root = Path::new("/tmp/legacy-config");
         let info = serde_json::json!({
             "Id": "container-id",
             "State": {"Running": false, "Paused": false, "Restarting": false},
             "Config": {"Labels": {
                 "com.docker.compose.project": "compose-project",
-                "com.docker.compose.project.config_files": "/tmp/skydive-smtp/deploy/compose.yml",
-                "com.docker.compose.project.working_dir": "/tmp/skydive-smtp/deploy",
+                "com.docker.compose.project.config_files": "/tmp/legacy-config/deploy/compose.yml",
+                "com.docker.compose.project.working_dir": "/tmp/legacy-config/deploy",
                 "com.docker.compose.config-hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "com.docker.compose.service": "smtp"
             }}

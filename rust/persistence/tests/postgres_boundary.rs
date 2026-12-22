@@ -508,15 +508,22 @@ fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
         db.read::<_, Error, _>(|c| {
             c.query_row(
                 "SELECT (SELECT max(version) FROM dc2_schema_migrations),
-          to_regclass('public.storage_checkout_path_live') IS NOT NULL",
+          to_regclass('public.storage_checkout_path_live') IS NOT NULL,
+          to_regclass('public.project_bare_worktrees') IS NOT NULL",
                 [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
             )
         })
         .unwrap()
     };
     let before = snapshot(&database);
-    assert_eq!(installed(&database), (29, false));
+    assert_eq!(installed(&database), (29, false, false));
     let blocker = database.acquire(Lane::Write).unwrap();
     let held = blocker.unchecked_transaction().unwrap();
     held.execute_batch("LOCK TABLE storage_artifacts IN ROW EXCLUSIVE MODE")
@@ -524,16 +531,62 @@ fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
     let result = database.migrate();
     held.rollback().unwrap();
     assert!(matches!(result,Err(error) if error.is_timeout()));
-    assert_eq!(installed(&database), (29, false));
+    assert_eq!(installed(&database), (29, false, false));
     assert_eq!(snapshot(&database), before);
     database.migrate().unwrap();
     let migrated = installed(&database);
-    assert!(migrated.0 >= 30 && migrated.1);
+    assert!(migrated.0 >= 40 && migrated.1 && migrated.2);
     assert_eq!(snapshot(&database), before);
     let restarted = Persistence::connect(database.config()).unwrap();
     restarted.migrate().unwrap();
     assert_eq!(installed(&restarted), migrated);
     assert_eq!(snapshot(&restarted), before);
+}
+
+#[test]
+fn maintenance_upgrade_preserves_deadlines_leases_and_known_failures() {
+    let cluster = FixtureCluster::start().unwrap();
+    let db = origin_upgrade_fixture(&cluster, "maintenance_retries", 41);
+    db.transaction::<_, Error, _>(|tx| {
+        tx.execute_batch(
+            "INSERT INTO coordinator_maintenance
+             (job_key,attempts,last_status,due_at_ms,lease_until_ms,last_error_code,cursor)
+             VALUES ('healthy',123,'complete',1000,0,NULL,'null'),
+                    ('waiting',456,'retry',2000,0,'job_failed','\"page\"'),
+                    ('claimed',789,'running',3000,4000,'job_failed','\"page\"')",
+        )
+    })
+    .unwrap();
+    let snapshot = |database: &Persistence| {
+        database
+            .read::<_, Error, _>(|c| {
+                c.query_row(
+                    "SELECT jsonb_agg(to_jsonb(m) - 'consecutive_retries' ORDER BY job_key)
+                     FROM coordinator_maintenance m",
+                    [],
+                    |r| r.get::<_, serde_json::Value>(0),
+                )
+            })
+            .unwrap()
+    };
+    let before = snapshot(&db);
+    db.migrate().unwrap();
+    let reopened = Persistence::connect(db.config()).unwrap();
+    reopened.migrate().unwrap();
+    assert_eq!(snapshot(&reopened), before);
+    let retries = reopened
+        .read::<_, Error, _>(|c| {
+            c.query_row(
+                "SELECT jsonb_object_agg(job_key,consecutive_retries) FROM coordinator_maintenance",
+                [],
+                |r| r.get::<_, serde_json::Value>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        retries,
+        serde_json::json!({"healthy":0,"waiting":1,"claimed":1})
+    );
 }
 
 #[test]

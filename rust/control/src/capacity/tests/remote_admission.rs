@@ -524,7 +524,13 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
         c.execute("INSERT INTO execution_hosts(name,target,owner_uid,worker_id,health) VALUES('runner',$1,$2,$3,jsonb_build_object('transport_claims',true))", crate::database::params![format!("fixture/{}", destination.display()),uid,worker_id])?;
         Ok(())
     }).unwrap();
-    let target = Target::resolve(&database, "runner", uid).unwrap();
+    assert!(Target::resolve(&database, "runner", uid, true).is_none());
+    database.call(|c| {
+        c.execute("UPDATE execution_hosts SET health=jsonb_build_object('transport_claims',true,'verified_transport_return',true) WHERE name='runner'", [])?;
+        Ok(())
+    }).unwrap();
+    let protected = Target::resolve(&database, "runner", uid, true).unwrap();
+    let target = Target::resolve(&database, "runner", uid, false).unwrap();
     let ticket = || {
         target
             .clone()
@@ -558,6 +564,12 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
     for (run_id, program, expected) in [
         ("passed", "/usr/bin/true", RunStatus::Passed),
         ("failed", "/usr/bin/false", RunStatus::Failed),
+        ("premature", "/usr/bin/true", RunStatus::Failed),
+        (
+            "verified",
+            "verified_return_controller_fixture",
+            RunStatus::Passed,
+        ),
     ] {
         let root = temp.path().join(run_id);
         let current = root.join(".devcoordinator/test/current");
@@ -572,6 +584,34 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
                 .unwrap()
                 .success()
         );
+        let verified = matches!(run_id, "verified" | "premature");
+        let declaration = if verified {
+            r#"{"verified_return":true}"#
+        } else {
+            "{}"
+        };
+        let command = if run_id == "verified" {
+            std::fs::write(
+                root.join("controller-fixture.json"),
+                serde_json::to_vec(&(
+                    std::env::var("DEVCOORDINATOR2_TEST_WORKER").unwrap(),
+                    &destination,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            vec![
+                std::env::current_exe()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                "--ignored".into(),
+                program.into(),
+            ]
+        } else {
+            vec![program.to_string()]
+        };
         let plan: ExecutionPlan = serde_json::from_value(serde_json::json!({
             "schema":2, "run_id":run_id, "test":"desktop-chain-product-readback-740",
             "worktree_root":root,"current_dir":current,"log_dir":logs,
@@ -579,8 +619,8 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
             "source_digest":source_digest(&root).unwrap(),"config_digest":"c".repeat(64),"reused":{},
             "checks":[{
                 "name":"transfer","tier":"development","role":"work","after":[],"requires":[],"invalidates":[],
-                "cwd":".","env":{"DC2_TRANSPORT":"{}"},"completion":"process","on_failure":"continue",
-                "produces":[],"command":[program]
+                "cwd":".","env":{"DC2_TRANSPORT":declaration},"completion":"process","on_failure":"continue",
+                "produces":[],"command":command
             }]
         })).unwrap();
         let permit = UnixPermitProvider::new(broker.socket_path())
@@ -604,13 +644,29 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
             UnixPermitProvider::digest(&plan, &BTreeMap::new()),
             Arc::new(|_, _, _| Decision::Approved),
         );
-        let claim = ticket();
+        let claim = if verified {
+            protected
+                .clone()
+                .ticket(
+                    "project",
+                    "transfer",
+                    Demand {
+                        cores: 1,
+                        memory_mb: 32,
+                        exclusive: vec!["gpu".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        } else {
+            ticket()
+        };
         run.tickets.insert("transfer".into(), claim.clone());
         broker.register_run(run_id, uid).unwrap();
         broker.register_remote_run(run_id, run).unwrap();
         let executor = Executor::new(plan, Arc::new(permit), Cancellation::default()).unwrap();
         let operation = tokio::spawn(executor.run());
-        if expected == RunStatus::Passed {
+        if run_id == "passed" {
             wait_for(&broker, |s| s.remote.destination.len() == 1).await;
             let snapshot = broker.snapshot().unwrap();
             assert_eq!(snapshot.active, 0);
@@ -627,13 +683,31 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
             .unwrap()
             .unwrap();
         assert_eq!(result.status, expected, "{result:?}");
+        if let Some(grant) = claim.grant() {
+            let report = serde_json::to_string(&result).unwrap();
+            assert!(
+                !report.contains(&grant.controller_key.0) && !report.contains(&grant.wrapper_key.0)
+            );
+            if run_id == "verified" {
+                assert_eq!(
+                    std::fs::read(temp.path().join("local-result")).unwrap(),
+                    b"private synthetic result"
+                );
+                claim.release().await.unwrap();
+            }
+        }
         broker.unregister_run(run_id).unwrap();
         let other = ticket();
         assert_eq!(other.ready().await.unwrap(), expected == RunStatus::Passed);
         if expected == RunStatus::Failed {
             // A real failed child closes the Unix permit. Capacity on the far
             // end belongs to that original ticket until explicit recovery.
-            claim.release().await.unwrap();
+            if verified {
+                assert!(claim.release().await.is_err());
+                claim.cancel_unstarted().await.unwrap();
+            } else {
+                claim.release().await.unwrap();
+            }
             assert!(other.ready().await.unwrap());
         }
         other.release().await.unwrap();
@@ -641,4 +715,107 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
     shutdown.send(true).unwrap();
     server.await.unwrap().unwrap();
     worker.kill().await.unwrap();
+}
+
+/// A child of the real executor. All files and worker processes belong to
+/// the disposable broker fixture. No program argument contains a grant.
+#[test]
+#[ignore = "launched only by the authenticated broker fixture"]
+fn verified_return_controller_fixture() {
+    use devcoordinator2_worker::{
+        Reply, Request, TicketGrant, TicketKey, TicketStep as Step, digest_file,
+    };
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let Ok(value) = std::env::var("DEVCOORDINATOR_TRANSPORT_GRANT") else {
+        return;
+    };
+    let grant: TicketGrant = serde_json::from_str(&value).unwrap();
+    assert_eq!(
+        grant.id,
+        std::env::var("DEVCOORDINATOR_TRANSPORT_ID").unwrap()
+    );
+    let (binary, root): (String, std::path::PathBuf) =
+        serde_json::from_slice(&fs::read("controller-fixture.json").unwrap()).unwrap();
+    let rpc = |key: &TicketKey, step: Step| {
+        let mut peer = Command::new(&binary)
+            .env_clear()
+            .args(["rpc", "--root"])
+            .arg(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = peer.stdin.take().unwrap();
+        serde_json::to_writer(
+            &mut input,
+            &Request::Ticket {
+                id: grant.id.clone(),
+                origin: grant.origin.clone(),
+                worker_id: grant.worker_id.clone(),
+                key: key.clone(),
+                step,
+            },
+        )
+        .unwrap();
+        input.write_all(b"\n").unwrap();
+        drop(input);
+        let output = peer.wait_with_output().unwrap();
+        let reply: Reply = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply.error, None);
+        reply
+    };
+    let wrapper = &grant.wrapper_key;
+    let preflight = rpc(wrapper, Step::Preflight);
+    let claim = preflight.ticket.unwrap();
+    assert_eq!(claim.id, grant.id);
+    assert_eq!(claim.demand.exclusive, ["gpu"]);
+    assert!(
+        rpc(
+            wrapper,
+            Step::Take {
+                demand: claim.demand
+            }
+        )
+        .launch
+    );
+    let workspace = root.join("worker-data").join(&grant.id);
+    fs::create_dir(&workspace).unwrap();
+    let result = workspace.join("result");
+    fs::write(&result, b"private synthetic result").unwrap();
+    let proof = rpc(
+        wrapper,
+        Step::Result {
+            sha256: digest_file(&result).unwrap(),
+            bytes: result.metadata().unwrap().len(),
+            exit_code: 0,
+        },
+    );
+    // Keep the durable local copy outside the checkout being verified.
+    let local = root.parent().unwrap().join("local-result");
+    fs::copy(&result, &local).unwrap();
+    fs::File::open(&local).unwrap().sync_all().unwrap();
+    fs::File::open(local.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let sha256 = digest_file(&local).unwrap();
+    assert_eq!(proof.result_sha256, sha256);
+    assert_eq!(
+        rpc(
+            &grant.controller_key,
+            Step::Received {
+                sha256: sha256.clone()
+            }
+        )
+        .phase,
+        "received"
+    );
+    fs::remove_file(result).unwrap();
+    fs::remove_dir(&workspace).unwrap();
+    assert_eq!(rpc(wrapper, Step::Cleaned { sha256 }).phase, "cleaned");
+    // The broker must confirm the independent check before recording success.
 }

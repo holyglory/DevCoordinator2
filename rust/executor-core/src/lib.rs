@@ -13,6 +13,7 @@ mod process;
 mod retention;
 mod reuse;
 mod runner;
+pub mod supervised;
 
 pub use capacity::{
     CapacityObservation, LocalPermitProvider, PermitFuture, PermitProvider, PermitRequest,

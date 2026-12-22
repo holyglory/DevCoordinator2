@@ -100,20 +100,18 @@ async fn main() -> ExitCode {
             ),
         };
     }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive(
-                "devcoordinator2.agent_tool=info"
-                    .parse()
-                    .expect("agent tool log directive is valid"),
-            ),
-        )
-        .init();
+    // Never echo malformed registration arguments or enable generic tracing
+    // for a private exchange. Normal help contains only static command text.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        // Clap can include an invalid argument verbatim, including private
-        // JSON pasted on the command line in place of --params-file.
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|arg| arg == "agent-hub-register-private") =>
+        {
+            return client::private_registration::Outcome::NotSent.report();
+        }
         Err(error)
             if error.use_stderr()
                 && std::env::args_os()
@@ -130,10 +128,22 @@ async fn main() -> ExitCode {
         }
         Err(error) => error.exit(),
     };
+    if !cli.uses_private_channel() {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env().add_directive(
+                    "devcoordinator2.agent_tool=info"
+                        .parse()
+                        .expect("agent tool log directive is valid"),
+                ),
+            )
+            .init();
+    }
     let format = cli.format;
     // The per-turn private channel has no general service identity or RPC
     // work context. Reading one can register a separate alarm route.
-    let context = if cli.is_agent_inbox() {
+    let context = if cli.uses_private_channel() {
         Default::default()
     } else {
         cli.client_context()
@@ -151,6 +161,9 @@ async fn main() -> ExitCode {
         }
     };
     match invocation {
+        Invocation::AgentHubRegisterPrivate(profile) => {
+            client::private_registration::register(&profile).await
+        }
         Invocation::TelegramSendFile { params_file } => {
             let Ok(config) = Config::load() else {
                 return configuration_error(format, "Telegram file delivery is unavailable");
@@ -221,6 +234,29 @@ async fn main() -> ExitCode {
                 ),
             },
             Err(error) => configuration_error(format, &error.to_string()),
+        },
+        Invocation::Supervised {
+            operation,
+            params,
+            approval_fd,
+        } => match Config::load() {
+            Ok(config) => match client::supervised_call(
+                &config.socket_path,
+                operation.clone(),
+                params,
+                context,
+                approval_fd,
+            )
+            .await
+            {
+                Ok(response) => render_response(response, format, Some(&operation)),
+                Err(error) => render_response(
+                    ResponseEnvelope::failure("", error),
+                    format,
+                    Some(&operation),
+                ),
+            },
+            Err(_) => configuration_error(format, "Supervised local execution is unavailable"),
         },
         Invocation::Remote { operation, params } => match Config::load() {
             Ok(config) => {

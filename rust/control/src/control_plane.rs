@@ -427,6 +427,24 @@ impl ControlPlane {
             .refresh_capabilities(&self.config, now_ms, budget)
     }
 
+    fn review_context<'a>(
+        &self,
+        caller: &'a Caller,
+    ) -> Option<&'a devcoordinator2_api::work_context::WorkContext> {
+        let work = caller.work.as_ref()?.context.as_ref()?;
+        if work.alarm.is_none()
+            || caller.via_edge
+            || self
+                .config
+                .socket_path
+                .with_file_name("daemon.pre-cutover.sock")
+                .exists()
+        {
+            return None;
+        }
+        Some(work)
+    }
+
     fn capture_usage_context(&self, params: &Value, caller: &Caller) {
         if !caller.via_edge
             && let Some(work) = &caller.work
@@ -2004,9 +2022,10 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64,
                 )
             };
-    ReviewPolicySet => self.reviews.policy_set(
+    ReviewPolicySet => self.reviews.set_with_initial_owner(
                 params,
                 (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64,
+                self.review_context(caller),
             );
     ReviewPolicyStatus => self.reviews.policy_status(
                 params,
@@ -2150,6 +2169,15 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
 }
 
 impl OperationExecutor for ControlPlane {
+    fn with_supervised_input(
+        &self,
+        input: devcoordinator2_executor_core::supervised::Handoff,
+    ) -> Option<Arc<dyn OperationExecutor>> {
+        let mut request = self.clone();
+        request.tests = self.tests.with_supervised_input(input);
+        Some(Arc::new(request))
+    }
+
     fn with_project_witness(
         &self,
         witness: crate::local_project::Witness,
@@ -2207,23 +2235,23 @@ impl OperationExecutor for ControlPlane {
         if !private_delivery {
             self.capture_usage_context(&authorization.params, caller);
         }
-        let result = self.dispatch_authorized(operation, authorization.params.clone(), caller)?;
+        let mut result =
+            self.dispatch_authorized(operation, authorization.params.clone(), caller)?;
         if private_delivery {
             self.capture_usage_context(
                 &serde_json::json!({"repository_id": result["repository_id"]}),
                 caller,
             );
         }
-        // Only an actual native capability selects the alarm route; client names do not.
-        if !caller.via_edge
-            && !operation.starts_with("review.delivery.")
-            && !self
-                .config
-                .socket_path
-                .with_file_name("daemon.pre-cutover.sock")
-                .exists()
-            && let Some(work) = caller.work.as_ref().and_then(|work| work.context.as_ref())
+        // A request can renew its own registration. Reading another scope,
+        // including an expired one, must never appoint a new owner.
+        if !operation.starts_with("review.delivery.")
+            && let Some(work) = self.review_context(caller)
             && let Some(capability) = &work.alarm
+            && authorization
+                .params
+                .get("workstream_id")
+                .is_none_or(|value| value.as_str() == work.workstream_id.as_deref())
             && let Ok(repository) = self.resolve_registered_repository(
                 authorization.params.get("path").and_then(Value::as_str),
                 authorization
@@ -2236,26 +2264,25 @@ impl OperationExecutor for ControlPlane {
             let now = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
             let scope = devcoordinator2_api::review_policy::Scope {
                 repository_id: repository.repository_id.clone(),
-                workstream_id: authorization
-                    .params
-                    .get("workstream_id")
-                    .map(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| work.workstream_id.clone()),
+                workstream_id: work.workstream_id.clone(),
             };
             if self
                 .reviews
                 .policy_status(scope, now)
                 .ok()
                 .flatten()
-                .is_some()
-                && let Err(error) = self.reviews.delivery_register(
+                .is_some_and(|policy| {
+                    policy.active
+                        && policy.owner_thread_id.as_ref() == Some(&work.thread_id)
+                        && policy
+                            .lease_expires_at
+                            .is_none_or(|until| until < capability.lease_expires_at)
+                })
+            {
+                match self.reviews.delivery_register(
                     devcoordinator2_api::review_policy::Register {
                         repository_id: repository.repository_id,
-                        workstream_id: authorization
-                            .params
-                            .get("workstream_id")
-                            .map(|value| value.as_str().map(str::to_owned))
-                            .unwrap_or_else(|| work.workstream_id.clone()),
+                        workstream_id: work.workstream_id.clone(),
                         owner_thread_id: work.thread_id.clone(),
                         mode: devcoordinator2_api::review_policy::DeliveryMode::CodexAlarm,
                         alarm_namespace: capability.alarm_namespace.clone(),
@@ -2264,9 +2291,19 @@ impl OperationExecutor for ControlPlane {
                     },
                     now,
                     crate::review::RegistrationMode::Refresh,
-                )
-            {
-                tracing::warn!(code=%error.code,"native review delivery registration unavailable; message fallback remains available");
+                ) {
+                    Ok(policy)
+                        if matches!(operation, "review.policy.status" | "review.policy.set")
+                            && policy.workstream_id.as_deref()
+                                == result["workstream_id"].as_str() =>
+                    {
+                        result = encode(policy)?;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(code=%error.code,"native review delivery registration unavailable; message fallback remains available")
+                    }
+                }
             }
         }
         let mut result = authorization.apply_result(result)?;
@@ -2285,6 +2322,7 @@ impl OperationExecutor for ControlPlane {
                     limit: 2,
                 },
                 Some("performance_review.reminder"),
+                caller.work.as_ref().and_then(|work| work.context.as_ref()),
             )
             && !messages.messages.is_empty()
             && let Some(object) = result.as_object_mut()

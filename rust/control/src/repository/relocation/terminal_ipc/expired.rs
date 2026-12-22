@@ -153,6 +153,8 @@ fn evidence(
         || summary.finished_at.is_none()
         || summary.execution_uid.unwrap_or(summary.caller_uid) != owner.0
         || history.status != summary.status
+        || history.supervised_input_id != summary.supervised_input_id
+        || !crate::test_state::terminal_report::input_matches(&plan, &summary, &report)
         || history.started_at != summary.started_at
         || history.finished_at != summary.finished_at
         || plan.run_id != summary.run_id

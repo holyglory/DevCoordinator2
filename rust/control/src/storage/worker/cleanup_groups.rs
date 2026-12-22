@@ -326,12 +326,15 @@ impl StorageService {
                 if !matches!(current.state, api::JobState::Running) {
                     return Ok(None);
                 }
-                if group.checkout_removal.is_none()
-                    && let Some(Hold {
-                        item: Some(index),
-                        error,
-                        failed_observation: true,
-                    }) = &hold
+                if let Some(Hold {
+                    item: Some(index),
+                    error,
+                    failed_observation: true,
+                }) = &hold
+                    && group
+                        .checkout_removal
+                        .as_ref()
+                        .is_none_or(|d| *index >= d.targets.len())
                 {
                     Self::invalidate_failed_observation(
                         c,
@@ -350,7 +353,9 @@ impl StorageService {
                         continue;
                     }
                     let loss = group.checkout_removal.as_ref().is_some_and(|data| {
-                        !data.targets[index].observed.possible_data_loss.is_empty()
+                        data.targets
+                            .get(index)
+                            .is_some_and(|t| !t.observed.possible_data_loss.is_empty())
                     });
                     let code = item
                         .blockers
@@ -484,7 +489,12 @@ impl StorageService {
             self.database
                 .transaction(|c| Self::checkout_execution_revision(c, data, false))
                 .map_err(db_error)?;
-        } else {
+        }
+        if plan
+            .checkout_removal
+            .as_ref()
+            .is_none_or(|d| plan.records.len() > d.targets.len())
+        {
             self.database
                 .read(|c| plan.require_owners(c))
                 .map_err(db_error)?;
@@ -531,6 +541,17 @@ impl StorageService {
                 .transaction(|c| Self::checkout_execution_revision(c, data, refresh))
                 .map_err(db_error)?;
             reissue |= revision != data.public.project_revision;
+            if group.records.len() > data.targets.len() {
+                self.database
+                    .read(|c| group.require_owners(c))
+                    .map_err(db_error)?;
+                let outputs = &ids[data.targets.len()..];
+                if self.plan_records(outputs)?.values().any(|r| {
+                    r.artifact.removed_at_ms.is_none() && !outputs.contains(&r.artifact.artifact_id)
+                }) {
+                    return Err(conflict("artifact_changed").into());
+                }
+            }
             self.reconcile_matches(&ids)?
         } else {
             // A newly nested artifact or dependency was never selected.
@@ -545,8 +566,19 @@ impl StorageService {
             }
             records
         };
-        let observed = if group.checkout_removal.is_none() {
+        let source_count = group
+            .checkout_removal
+            .as_ref()
+            .map_or(0, |d| d.targets.len());
+        let observed = if source_count == 0 {
             self.base_artifacts(&current)?.0
+        } else if source_count < ids.len() {
+            let outputs = current
+                .iter()
+                .filter(|(id, _)| ids[source_count..].contains(id))
+                .map(|(id, r)| (id.clone(), r.clone()))
+                .collect();
+            self.base_artifacts(&outputs)?.0
         } else {
             BTreeMap::new()
         };
@@ -561,7 +593,7 @@ impl StorageService {
                 require_unchanged(bound, current)?;
                 let item = &group.public.items[i];
                 let mut revalidate = item.requires_revalidation;
-                if group.checkout_removal.is_none() {
+                if i >= source_count {
                     let row = observed
                         .get(&ids[i])
                         .ok_or_else(|| conflict("artifact_changed"))?;
@@ -706,6 +738,8 @@ impl StorageService {
                 .as_mut()
                 .expect("checked review")
                 .witnesses = data.witnesses.clone();
+            plan.storage_witnesses = group.storage_witnesses.clone();
+            plan.policies = group.policies.clone();
             plan
         } else {
             let mut plan = group.clone();

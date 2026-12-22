@@ -111,5 +111,8 @@
   "moreProjects": "მეტი პროექტი",
   "noProjects": "ხელმისაწვდომი პროექტები არ არის.",
   "loadingProjects": "პროექტები იტვირთება…",
-  "destination_storage": "საცავი"
+  "destination_storage": "საცავი",
+  "allTrees": "ყველა სამუშაო ასლი",
+  "findTree": "სამუშაო ასლის ძიება",
+  "noMatchingTrees": "შესაბამისი სამუშაო ასლი ვერ მოიძებნა."
 }

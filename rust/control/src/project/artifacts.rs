@@ -68,6 +68,61 @@ pub(crate) fn active_records(
     }).collect()
 }
 
+/// The same bounded inventory as refresh, including contained allocations
+/// without explicit links. These can only be settled with the checkout.
+pub(crate) fn checkout_records(
+    connection: &Connection,
+    project_id: &str,
+    worktree_id: &str,
+    physical: &str,
+    path: &Path,
+) -> Result<Vec<Record>, DatabaseError> {
+    let mut records = active_records(connection, project_id, worktree_id)?;
+    let mut seen: BTreeSet<_> = records
+        .iter()
+        .map(|r| r.artifact.artifact_id.clone())
+        .collect();
+    let rows = connection
+        .prepare(super::refresh::CHECKOUT_STORAGE)?
+        .query_map(
+            params![
+                physical,
+                project_id,
+                worktree_id,
+                path.to_string_lossy().into_owned()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<crate::database::Result<Vec<_>>>()?;
+    if rows.len() > 4096 {
+        return Err(unavailable_artifact(
+            "checkout storage inventory exceeds its inspection bound",
+        )
+        .into());
+    }
+    for (id, raw) in rows {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let record: Record = from_json(&raw)?;
+        if record.artifact.kind == devcoordinator2_api::storage::Kind::Worktree {
+            continue;
+        }
+        let (device, inode) = identity(&record)?;
+        if id != record.artifact.artifact_id
+            || !native_path(&record)?.starts_with(path)
+            || !binding_valid(&record, physical, &device, &inode)
+        {
+            return Err(
+                association_conflict("a nested allocation changed during checkout review").into(),
+            );
+        }
+        records.push(record);
+    }
+    records.sort_by(|a, b| a.artifact.artifact_id.cmp(&b.artifact.artifact_id));
+    Ok(records)
+}
+
 fn location(record: &Record, roots: &[(String, String)]) -> Location {
     let fallback = PathBuf::new();
     let path = match &record.locator {
@@ -108,7 +163,7 @@ fn location(record: &Record, roots: &[(String, String)]) -> Location {
     }
 }
 
-fn roots(
+pub(crate) fn roots(
     connection: &Connection,
     project_id: &str,
 ) -> Result<Vec<(String, String)>, DatabaseError> {

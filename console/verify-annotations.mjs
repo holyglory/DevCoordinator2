@@ -15,14 +15,21 @@ export async function verifyAnnotations({ page, daemon, check, scenario, baseUrl
   const initialView = await page.evaluate(() => {
     const image = document.querySelector('#evidence-scroll').getBoundingClientRect();
     const name = document.querySelector('[data-project-title] a');
+    const trigger = document.querySelector('[data-worktree-trigger]');
+    const caption = trigger.querySelector('[data-worktree-caption]');
+    const views = document.querySelector('[data-project-directory-toggle]');
     return {
       visibleImage: Math.max(0, Math.min(innerHeight, image.bottom) - Math.max(0, image.top)) / innerHeight,
+      fullCheckoutAvailable: caption.clientWidth > 0 && trigger.title === caption.textContent,
+      controlsShareRow: Math.abs(trigger.getBoundingClientRect().top - views.getBoundingClientRect().top) < 4,
       nameHeight: name.getBoundingClientRect().height,
       nameLineHeight: parseFloat(getComputedStyle(name).lineHeight),
       fullNameAvailable: name.scrollWidth <= name.clientWidth + 1 || name.title === name.textContent || name.parentElement.title === name.textContent,
     };
   });
   verify('long project names keep the screenshot visible on arrival', initialView.visibleImage >= 0.2, JSON.stringify(initialView));
+  verify('the checkout name remains available beside the phone view controls',
+    initialView.fullCheckoutAvailable && (viewport.width !== 390 || initialView.controlsShareRow), JSON.stringify(initialView));
   verify('project heading stays compact with its full name available', initialView.nameHeight <= initialView.nameLineHeight + 1 && initialView.fullNameAvailable, JSON.stringify(initialView));
   const canvas = page.locator('#evidence-canvas');
   const composer = page.locator('#evidence-composer');

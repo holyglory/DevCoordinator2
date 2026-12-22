@@ -82,7 +82,7 @@ fn native_identity(file: &File) -> Result<String, ProtocolError> {
     ))
 }
 
-pub(in crate::repository::relocation) fn attributes(
+pub(crate) fn attributes(
     file: &File,
     symlink: Option<(&File, &std::ffi::OsStr)>,
 ) -> Result<Vec<(Vec<u8>, String)>, ProtocolError> {

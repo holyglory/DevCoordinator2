@@ -20,6 +20,21 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
     await settled();
   };
   const fullButton = page.locator('[data-evidence-fullscreen]');
+  const waitForFullscreen = async expected => {
+    // Transitions finish asynchronously. A disabled button means the click
+    // handler is still awaiting the browser, even after the next paint.
+    await page.waitForFunction(active => {
+      const button = document.querySelector('[data-evidence-fullscreen]');
+      return button && !button.disabled && button.getAttribute('aria-pressed') === String(active)
+        && document.body.classList.contains('evidence-fullscreen-mode') === active
+        && (active || !document.fullscreenElement);
+    }, expected);
+    await settled();
+  };
+  const setFullscreen = async expected => {
+    await fullButton.click();
+    await waitForFullscreen(expected);
+  };
   const canvas = page.locator('#evidence-canvas');
   daemon.setScenario(scenario);
   await page.addInitScript(selectedTheme => localStorage.setItem('dc2-theme', selectedTheme), theme);
@@ -43,7 +58,7 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   await panelButton('journey').click();
   const originalImage = await page.locator('#evidence-image').getAttribute('src');
   const normalPreferences = await page.evaluate(() => localStorage.getItem('dc2-evidence-panels'));
-  await fullButton.click(); await settled();
+  await setFullscreen(true);
   const fullBounds = await page.locator('.evidence-page').boundingBox();
   verify('full screen fills the viewport and initially collapses both panels', fullBounds.width >= viewport.width - 2 && fullBounds.height >= viewport.height - 2 && !await page.locator('#evidence-journey').isVisible() && await detailsCollapsed(), JSON.stringify(fullBounds));
   verify('full screen preserves the exact screenshot', await page.locator('#evidence-image').getAttribute('src') === originalImage);
@@ -55,9 +70,20 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   await textarea.fill('Keep this full-screen review draft.');
   verify('full-screen annotations immediately focus an on-screen editor', await textarea.evaluate(element => document.activeElement === element) && (await textarea.boundingBox()).y < viewport.height);
   await page.screenshot({ path: path.join(output, `evidence-fullscreen-${theme}-${viewport.width}.png`), mask: [page.locator('#who-email:visible')] });
-  await fullButton.click(); await settled();
+  // Exercise an asynchronous browser exit that takes longer than two paint
+  // frames. Use the actual browser transition and restore it after one exit.
+  await page.evaluate(() => {
+    if (!document.fullscreenElement) return;
+    const exit = document.exitFullscreen.bind(document);
+    document.exitFullscreen = async () => {
+      delete document.exitFullscreen;
+      for (let frame = 0; frame < 8; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
+      return exit();
+    };
+  });
+  await setFullscreen(false);
   verify('leaving full screen preserves the draft and normal panel choices', await canvas.getAttribute('data-draft-count') === '1' && await textarea.inputValue() === 'Keep this full-screen review draft.' && await page.locator('#evidence-journey').isVisible() && await detailsCollapsed());
-  await fullButton.click(); await settled();
+  await setFullscreen(true);
   await page.locator('[data-evidence-next]').click(); await settled();
   await page.locator('[data-evidence-prev]').click(); await settled();
   verify('image navigation in full screen keeps each draft on its image', await canvas.getAttribute('data-draft-count') === '1' && await textarea.inputValue() === 'Keep this full-screen review draft.' && await fullButton.getAttribute('aria-pressed') === 'true');
@@ -82,12 +108,11 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   await page.locator('.evidence-thread').waitFor({ state: 'detached' });
   await closeDetails();
   await page.keyboard.press('Escape');
-  await page.waitForFunction(() => !document.fullscreenElement && !document.body.classList.contains('evidence-fullscreen-mode'));
-  await settled();
+  await waitForFullscreen(false);
   verify('Escape exits and restores the normal layout', await fullButton.getAttribute('aria-pressed') === 'false' && await page.evaluate(() => !document.fullscreenElement && !document.body.classList.contains('evidence-fullscreen-mode')));
   verify('full-screen panel changes do not overwrite normal preferences', await page.evaluate(() => localStorage.getItem('dc2-evidence-panels')) === normalPreferences);
   await page.evaluate(() => Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, value: false }));
-  await fullButton.click(); await settled();
+  await setFullscreen(true);
   const fallback = await page.locator('.evidence-page').boundingBox();
   verify('the expanded viewer works when browser fullscreen is unavailable', fallback.width >= viewport.width - 2 && fallback.height >= viewport.height - 2 && await page.evaluate(() => !document.fullscreenElement));
   await page.evaluate(() => {
@@ -96,7 +121,7 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   });
   await page.keyboard.press('Tab');
   verify('keyboard focus stays in the expanded viewer', await page.locator('.evidence-page').evaluate(element => element.contains(document.activeElement)));
-  await page.keyboard.press('Escape'); await settled();
+  await page.keyboard.press('Escape'); await waitForFullscreen(false);
   await page.evaluate(() => { delete document.fullscreenEnabled; });
   verify('fallback exit restores background interaction', await page.locator('[data-project-title]').evaluate(element => !element.closest('[inert]')) && await fullButton.getAttribute('aria-pressed') === 'false');
   const toolbar = await page.locator('.evidence-toolbar').evaluate(element => ({ overflow: element.scrollWidth - element.clientWidth, compact: element.classList.contains('evidence-toolbar-compact'), rows: new Set([...element.children].map(child => { const rect = child.getBoundingClientRect(); return Math.round((rect.top + rect.bottom) / 2); })).size }));

@@ -65,6 +65,18 @@ fn real_stopped_deployment_copies_across_devices_restarts_and_rolls_back() {
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_stopped_deployment_keeps_a_failed_update_visible_after_move_and_restart() {
+    stopped_deployment_journey(Journey::FailedUpdate);
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_stopped_deployment_keeps_a_failed_update_visible_after_copy_and_restart() {
+    stopped_deployment_journey(Journey::FailedCopy);
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_checkout_keeps_current_rollback_and_unapplied_draft_separate() {
     stopped_deployment_journey(Journey::Draft);
 }
@@ -78,13 +90,17 @@ fn real_pre_unbound_pending_draft_receipt_preserves_configured_input_roots() {
 enum Journey {
     Rename,
     Copy,
+    FailedUpdate,
+    FailedCopy,
     Draft,
     LegacyDraft,
 }
 
 fn stopped_deployment_journey(journey: Journey) {
-    let copied = matches!(journey, Journey::Copy);
+    let copied = matches!(journey, Journey::Copy | Journey::FailedCopy);
     let unapplied_draft = matches!(journey, Journey::Draft | Journey::LegacyDraft);
+    let last_apply_failed =
+        unapplied_draft || matches!(journey, Journey::FailedUpdate | Journey::FailedCopy);
     let legacy_context = matches!(journey, Journey::LegacyDraft);
     let mut world = World::new();
     let _destination = if copied {
@@ -165,6 +181,34 @@ fn stopped_deployment_journey(journey: Journey) {
         .unwrap();
     assert_eq!(first.deployment_id, id);
     wait_history(&data.join("history"), "one\n");
+    let store = DeploymentStore::new(world.database.clone());
+    let fail_apply = || {
+        let failing = declaration.replace(
+            "components=['worker']",
+            "build=['/bin/false']\ncomponents=['worker']",
+        );
+        write_owned(world.old.join(".devcoordinator.toml"), failing);
+        assert!(
+            deployments
+                .apply(world.old.to_str(), Some("service"), None, &world.caller)
+                .is_err()
+        );
+        write_owned(world.old.join(".devcoordinator.toml"), &declaration);
+        let failed = store
+            .generations(&id)
+            .unwrap()
+            .into_iter()
+            .find(|generation| generation.state == "failed")
+            .expect("failed apply retains its diagnostic receipt");
+        assert!(
+            !failed.path.exists(),
+            "the normal failed-apply path retires its checkout"
+        );
+        failed
+    };
+    // A successful apply prunes the failed generation. A restart alone must
+    // leave the last failed update visible, including after relocation.
+    let superseded = (!last_apply_failed).then(fail_apply);
     write_owned(world.old.join("version.txt"), "two\n");
     git(&world.old, &["add", "version.txt"]);
     git(&world.old, &["commit", "-qm", "version two"]);
@@ -173,30 +217,10 @@ fn stopped_deployment_journey(journey: Journey) {
         .unwrap();
     assert_eq!(second.deployment_id, id);
     wait_history(&data.join("history"), "one\ntwo\n");
-    // A failed checkout build retires its physical worktree while preserving
-    // the diagnostic generation row and the successful rollback pointers.
-    let failing = declaration.replace(
-        "components=['worker']",
-        "build=['/bin/false']\ncomponents=['worker']",
-    );
-    write_owned(world.old.join(".devcoordinator.toml"), failing);
-    assert!(
-        deployments
-            .apply(world.old.to_str(), Some("service"), None, &world.caller)
-            .is_err()
-    );
-    let store = DeploymentStore::new(world.database.clone());
-    let failed = store
-        .generations(&id)
-        .unwrap()
-        .into_iter()
-        .find(|generation| generation.state == "failed")
-        .expect("failed apply retains its diagnostic receipt");
-    assert!(
-        !failed.path.exists(),
-        "the normal failed-apply path retires its checkout"
-    );
-    write_owned(world.old.join(".devcoordinator.toml"), &declaration);
+    if let Some(superseded) = superseded {
+        assert!(store.generation(&id, superseded.number).unwrap().is_none());
+    }
+    let failed = last_apply_failed.then(fail_apply);
     let stopped = deployments
         .control("stop", None, None, Some(&id), None, &world.caller)
         .unwrap();
@@ -218,45 +242,47 @@ fn stopped_deployment_journey(journey: Journey) {
             "missing current or rollback data must remain protected"
         );
     }
-    world
-        .database
-        .transaction(|connection| {
-            connection.execute(
-                "UPDATE components SET generation=$1 WHERE deployment_id=$2 AND name='worker'",
-                (failed.number, &id),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let referenced = world
-        .registry
-        .relocate_prepare(world.request.clone(), &world.caller);
-    world
-        .database
-        .transaction(|connection| {
-            connection.execute(
-                "UPDATE components SET generation=$1 WHERE deployment_id=$2 AND name='worker'",
-                (current, &id),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        referenced.is_err(),
-        "a component reference keeps even a failed generation required"
-    );
-    std::fs::create_dir(&failed.path).unwrap();
-    own(&failed.path);
-    write_owned(failed.path.join("valuable"), "unreviewed retained data\n");
-    let existing = world
-        .registry
-        .relocate_prepare(world.request.clone(), &world.caller);
-    std::fs::remove_file(failed.path.join("valuable")).unwrap();
-    std::fs::remove_dir(&failed.path).unwrap();
-    assert!(
-        existing.is_err(),
-        "an extant failed-generation directory cannot be ignored"
-    );
+    if let Some(failed) = &failed {
+        world
+            .database
+            .transaction(|connection| {
+                connection.execute(
+                    "UPDATE components SET generation=$1 WHERE deployment_id=$2 AND name='worker'",
+                    (failed.number, &id),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let referenced = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller);
+        world
+            .database
+            .transaction(|connection| {
+                connection.execute(
+                    "UPDATE components SET generation=$1 WHERE deployment_id=$2 AND name='worker'",
+                    (current, &id),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            referenced.is_err(),
+            "a component reference keeps even a failed generation required"
+        );
+        std::fs::create_dir(&failed.path).unwrap();
+        own(&failed.path);
+        write_owned(failed.path.join("valuable"), "unreviewed retained data\n");
+        let existing = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller);
+        std::fs::remove_file(failed.path.join("valuable")).unwrap();
+        std::fs::remove_dir(&failed.path).unwrap();
+        assert!(
+            existing.is_err(),
+            "an extant failed-generation directory cannot be ignored"
+        );
+    }
     world.database.transaction(|connection| {connection.execute("INSERT INTO users(user_id,email,created_at,created_by) VALUES('fixture-viewer','fixture@example.invalid','t','fixture')",[])?;connection.execute("INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES('fixture-viewer', $1,'viewer','t','fixture')",[&id])?;Ok(())}).unwrap();
     let draft = declaration.replace(
         "cat version.txt",
@@ -336,11 +362,13 @@ fn stopped_deployment_journey(journey: Journey) {
         .unwrap();
     assert_eq!(committed.state, "committed");
     assert!(committed.pending_deployments.is_empty());
-    assert_eq!(
-        store.generation(&id, failed.number).unwrap().unwrap(),
-        failed,
-        "relocation preserves the failed diagnostic receipt"
-    );
+    if let Some(failed) = failed {
+        assert_eq!(
+            store.generation(&id, failed.number).unwrap().unwrap(),
+            failed,
+            "relocation preserves the failed diagnostic receipt"
+        );
+    }
     let after = store.get(&id).unwrap().unwrap();
     assert_eq!(
         (
@@ -383,25 +411,23 @@ fn stopped_deployment_journey(journey: Journey) {
     let status = deployments
         .status(None, None, Some(&id), &world.caller)
         .unwrap();
+    let readiness = status.readiness.as_ref().unwrap();
+    assert_eq!(readiness.pending_apply, Some(unapplied_draft));
+    assert_eq!(
+        readiness
+            .blockers
+            .iter()
+            .any(|b| b.code == ErrorCode::DeploymentApplyFailed),
+        last_apply_failed
+    );
+    assert_eq!(readiness.ready, !last_apply_failed);
     if unapplied_draft {
-        assert!(
-            status
-                .readiness
-                .as_ref()
-                .is_some_and(|readiness| readiness.pending_apply == Some(true) && !readiness.ready)
-        );
         assert!(
             !data.join("never-applied").exists(),
             "normal restart must still use the saved applied recipe"
         );
     } else {
-        assert!(
-            status
-                .readiness
-                .as_ref()
-                .is_some_and(|readiness| readiness.ready),
-            "the restarted deployment must prove the relocated source identity and applied source readiness"
-        );
+        assert_eq!(readiness.source_state, "current");
     }
     let rollback = deployments
         .rollback(None, None, Some(&id), &world.caller)

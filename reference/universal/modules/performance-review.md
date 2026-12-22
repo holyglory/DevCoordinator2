@@ -10,7 +10,9 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
   or handoff. Deactivate only when work is inactive or complete.
 - Coordinator owns the clock, escalation, evidence and completion. A live
   registration selects native durable alarms. Otherwise use Coordinator agent
-  messages. Never select by client name or add another watcher or review worker.
+  messages. Use `review.delivery.register` for an intentional handoff or to
+  register an existing unassigned scope. Check the recipient and dates again.
+  Never select by client name or add another watcher or review worker.
 - Act on each review reminder before unrelated work. Check the current policy
   and latest receipt first; acknowledge inactive, transferred or already-covered windows
   without repeating a completed review. Read `review.prepare` for the exact

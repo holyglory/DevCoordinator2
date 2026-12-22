@@ -36,6 +36,7 @@ impl Service {
                 version: VERSION,
                 exact_output_files: true,
                 transport_claims: true,
+                verified_transport_return: true,
                 worker_id: store.worker_id().to_owned(),
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
@@ -165,6 +166,35 @@ impl Service {
 
     fn handle(&mut self, request: Request) -> io::Result<Reply> {
         match request {
+            Request::ReserveTicket {
+                claim,
+                worker_id,
+                controller_sha256,
+                wrapper_sha256,
+            } => {
+                if self.store.jobs.contains_key(&claim.id) {
+                    return Err(reject("different_job"));
+                }
+                let id = self.transports.reserve_ticket(
+                    claim,
+                    worker_id,
+                    controller_sha256,
+                    wrapper_sha256,
+                )?;
+                self.update()?;
+                self.transports.status(&id)
+            }
+            Request::Ticket {
+                id,
+                origin,
+                worker_id,
+                key,
+                step,
+            } => {
+                self.update()?;
+                self.transports
+                    .advance(&id, &origin, &worker_id, &key, step, &self.health)
+            }
             Request::Transport { claim } => {
                 if self.store.jobs.contains_key(&claim.id) {
                     return Err(reject("different_job"));
@@ -179,7 +209,9 @@ impl Service {
                     .activate(&id, &origin, self.health.accepting)
             }
             Request::ReleaseTransport { id, origin } => self.transports.release(&id, &origin),
-            Request::Begin { job } if self.transports.contains(&job.id) => {
+            Request::Begin { job }
+                if self.transports.contains(&job.id) || self.transports.completed(&job.id)? =>
+            {
                 Err(reject("different_job"))
             }
             Request::Health | Request::Pause { .. } => {

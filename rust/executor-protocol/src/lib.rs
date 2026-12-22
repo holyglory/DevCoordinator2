@@ -749,6 +749,22 @@ pub struct CheckPlan {
 }
 
 impl CheckPlan {
+    pub fn supports_supervision(&self) -> bool {
+        self.command
+            .as_ref()
+            .and_then(|c| c.first())
+            .is_some_and(|program| Path::new(program).is_absolute())
+            && !self.is_fanout()
+            && self.role == CheckRole::Work
+            && self.phase == CheckPhase::Check
+            && self.completion == CompletionMode::Process
+            && !self.cacheable
+            && self.cache_inputs.is_empty()
+            && !self.expect_failure
+            && self.qualification_of.is_none()
+            && self.env.is_empty()
+    }
+
     pub fn validate(&self) -> Result<(), ContractError> {
         validate_check(self)
     }
@@ -778,7 +794,17 @@ impl CheckPlan {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct SupervisedInput {
+    pub check: String,
+    /// Opaque commitment to a separately verified local handoff, never a path or a grant.
+    pub binding_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input: Option<SupervisedInput>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub database_checks: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -847,6 +873,27 @@ impl ExecutionPlan {
         validate_name("test", &self.test, MAX_TEST_NAME_BYTES)?;
         validate_digest("source_digest", &self.source_digest)?;
         validate_digest("config_digest", &self.config_digest)?;
+        if let Some(input) = &self.supervised_input {
+            validate_digest("supervised input identifier", &input.binding_id)?;
+            let Some(check) = self.active_checks().find(|c| c.name == input.check) else {
+                return Err(ContractError::new(
+                    "supervised check is outside the active plan",
+                ));
+            };
+            if !check.supports_supervision()
+                || self.reused.contains_key(&check.name)
+                || self.reused_qualifications.contains(&check.name)
+                || self.database_checks.contains(&check.name)
+                || self.environment_files.contains_key(&check.name)
+                || self
+                    .active_checks()
+                    .any(|c| c.env.contains_key("DC2_TRANSPORT"))
+            {
+                return Err(ContractError::new(
+                    "supervision requires a direct, uncached local process",
+                ));
+            }
+        }
         if self.checks.is_empty() {
             return Err(ContractError::new("executor plan has no checks"));
         }
@@ -1149,6 +1196,8 @@ fn validate_output_ownership(
                     check
                         .retained_artifacts
                         .iter()
+                        // Omitted paths are private to the check's scratch directory.
+                        .filter(|artifact| !artifact.path.is_empty())
                         .map(|artifact| artifact.path.as_str()),
                 )
                 .collect::<Vec<_>>()
@@ -2022,6 +2071,8 @@ impl FailureIndexEntry {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input: Option<SupervisedInput>,
     pub schema: Schema2,
     pub run_id: String,
     pub test: String,
@@ -2066,6 +2117,18 @@ impl ExecutionReport {
         validate_name("report test", &self.test, MAX_TEST_NAME_BYTES)?;
         validate_digest("report source_digest", &self.source_digest)?;
         validate_digest("report config_digest", &self.config_digest)?;
+        if let Some(input) = &self.supervised_input {
+            validate_digest("supervised input identifier", &input.binding_id)?;
+            if !self.checks.iter().any(|check| {
+                check.name == input.check
+                    && check.status != LeafStatus::Reused
+                    && (self.status != RunStatus::Passed || check.status == LeafStatus::Passed)
+            }) {
+                return Err(ContractError::new(
+                    "supervised check receipt is missing or reused",
+                ));
+            }
+        }
         if !self.duration_seconds.is_finite() || self.duration_seconds < 0.0 {
             return Err(ContractError::new(
                 "report duration_seconds must be finite and non-negative",
@@ -2713,6 +2776,7 @@ mod tests {
 
     fn plan(checks: Vec<CheckPlan>) -> ExecutionPlan {
         ExecutionPlan {
+            supervised_input: None,
             database_checks: Default::default(),
             fixture_program: None,
             environment_files: BTreeMap::new(),
@@ -2769,6 +2833,7 @@ mod tests {
         let mut counts = report_count_template();
         counts.insert("passed".into(), 1);
         ExecutionReport {
+            supervised_input: None,
             schema: Schema2,
             run_id: "run-1".into(),
             test: "complete".into(),
@@ -2803,6 +2868,32 @@ mod tests {
     fn reports_are_strict_identity_bound_and_self_consistent() {
         let encoded = serde_json::to_vec(&report()).expect("report JSON");
         ExecutionReport::from_json(&encoded).expect("valid report");
+        assert!(
+            serde_json::to_value(report())
+                .unwrap()
+                .get("supervised_input")
+                .is_none()
+        );
+        let mut supervised = report();
+        supervised.supervised_input = Some(SupervisedInput {
+            check: "unit".into(),
+            binding_id: "c".repeat(64),
+        });
+        supervised.validate().unwrap();
+        let mut changed = supervised.clone();
+        changed.supervised_input.as_mut().unwrap().check = "other".into();
+        assert!(changed.validate().is_err());
+        let mut reused = supervised;
+        reused.checks[0].status = LeafStatus::Reused;
+        reused.counts.insert("passed".into(), 0);
+        reused.counts.insert("reused".into(), 1);
+        assert!(
+            reused
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("supervised")
+        );
 
         let mut inconsistent = report();
         inconsistent.counts.insert("passed".into(), 0);
@@ -2906,6 +2997,40 @@ mod tests {
 
     #[test]
     fn qualification_reuse_flags_cannot_substitute_for_bound_receipts() {
+        let mut ordinary = check("reader", ValidationTier::Release);
+        ordinary.command = Some(vec!["/usr/bin/test".into()]);
+        let mut local = plan(vec![ordinary]);
+        assert!(
+            serde_json::to_value(&local)
+                .unwrap()
+                .get("supervised_input")
+                .is_none()
+        );
+        local.supervised_input = Some(SupervisedInput {
+            check: "reader".into(),
+            binding_id: "c".repeat(64),
+        });
+        local.validate().unwrap();
+        let mut cached = local.clone();
+        cached.checks[0].cacheable = true;
+        assert!(
+            cached
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("supervision")
+        );
+        local.checks[0]
+            .env
+            .insert("DC2_TRANSPORT".into(), "remote".into());
+        assert!(
+            local
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("supervision")
+        );
+
         let mut qualifier = check("qualification", ValidationTier::Development);
         qualifier.phase = CheckPhase::Qualification;
         qualifier.role = CheckRole::Preflight;
@@ -2994,12 +3119,43 @@ mod tests {
             max_bytes: 1024,
         }];
         assert!(
-            plan(vec![first, second])
+            plan(vec![first.clone(), second.clone()])
                 .validate()
                 .unwrap_err()
                 .to_string()
                 .contains("overlapping output")
         );
+        let mut managed = check("managed", ValidationTier::Development);
+        managed.retained_artifacts = second.retained_artifacts.clone();
+        managed.retained_artifacts[0].path.clear();
+        second.retained_artifacts.push(RetainedArtifactSpec {
+            name: "extra".into(),
+            path: String::new(),
+            max_bytes: 1024,
+        });
+        first.produces = vec!["out/result".into()];
+        plan(vec![managed.clone(), first.clone(), second.clone()])
+            .validate()
+            .unwrap();
+        for path in ["build", "build/nested"] {
+            first.retained_artifacts = vec![RetainedArtifactSpec {
+                name: "fixed".into(),
+                path: path.into(),
+                max_bytes: 1024,
+            }];
+            assert!(
+                plan(vec![managed.clone(), first.clone(), second.clone()])
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overlapping output")
+            );
+            first.after = vec![second.name.clone()];
+            plan(vec![managed.clone(), first.clone(), second.clone()])
+                .validate()
+                .unwrap();
+            first.after.clear();
+        }
     }
 
     #[test]

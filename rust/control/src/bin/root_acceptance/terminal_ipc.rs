@@ -796,7 +796,8 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             )?)?
             .clone();
             request["expected_checkout_revision"] = refreshed["revision"].clone();
-            let retry = data(&world.call("project.checkout.relocate.prepare", request)?)?.clone();
+            let retry =
+                data(&world.call("project.checkout.relocate.prepare", request.clone())?)?.clone();
             fs::rename(&source, &target).map_err(|e| e.to_string())?;
             world.repo = target.clone();
             run_status(
@@ -900,6 +901,47 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             after["run_id"] == finished["run_id"] && after["status"] == outcome,
             "moved real test history became unavailable"
         );
+        if profile == "passed" {
+            // These are fresh authorizations after commit, including a return
+            // to the original plan path. Keep every byte and endpoint inode.
+            let next = short.path().join("moved-again");
+            for (key, from, to) in [
+                ("terminal-second-move", &target, &next),
+                ("terminal-return-move", &next, &source),
+            ] {
+                let checkout = data(&world.call(
+                    "project.checkout.get",
+                    json!({"project_id":project_id,"worktree_id":registered["worktree_id"]}),
+                )?)?
+                .clone();
+                request["old_path"] = json!(from);
+                request["new_path"] = json!(to);
+                request["expected_checkout_revision"] = checkout["revision"].clone();
+                request["idempotency_key"] = json!(key);
+                let prepared =
+                    data(&world.call("project.checkout.relocate.prepare", request.clone())?)?
+                        .clone();
+                fs::rename(from, to).map_err(|e| e.to_string())?;
+                world.repo = to.clone();
+                run_status("git", &["-C", to.to_str().unwrap(), "worktree", "repair"])?;
+                let reference = json!({"relocation_id":prepared["relocation_id"],"expected_fingerprint":prepared["fingerprint"]});
+                data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
+                let committed =
+                    data(&world.call("project.checkout.relocate.commit", reference)?)?.clone();
+                let status = data(&world.call("test.status", json!({"path":to}))?)?.clone();
+                ensure!(
+                    committed["state"] == "committed"
+                        && committed["worktree_id"] == registered["worktree_id"]
+                        && status["run_id"] == finished["run_id"]
+                        && status["status"] == outcome
+                        && retained_state(&to.join(".devcoordinator/test"))? == retained,
+                    "repeated move changed the checkout, terminal evidence, logs or runtime endpoints"
+                );
+            }
+            world
+                .measurements
+                .insert("terminal_committed_moves".into(), 3);
+        }
         world.measurements.insert(
             "preserved_runtime_endpoints".into(),
             if fifo_only { 2 } else { 3 },
@@ -908,12 +950,12 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
     })();
     // Keep failure evidence under the harness's exact marker-owned case root.
     let retained = world.base.join("terminal-runtime-source");
-    let moved = target.exists();
+    let active = world
+        .repo
+        .strip_prefix(short.path())
+        .map_err(|e| e.to_string())?
+        .to_owned();
     fs::rename(short.path(), &retained).map_err(|e| e.to_string())?;
-    world.repo = retained.join(if moved {
-        "moved"
-    } else {
-        source.file_name().unwrap().to_str().unwrap()
-    });
+    world.repo = retained.join(active);
     result
 }

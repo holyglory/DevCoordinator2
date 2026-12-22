@@ -284,6 +284,10 @@ impl Clock for FinalizationClock {
 }
 
 struct PostgresDocker {
+    disk: bool,
+    usage_unavailable: bool,
+    readiness_timeout: bool,
+    samples: AtomicU64,
     removed: AtomicU64,
     provisioned: AtomicU64,
     present: AtomicBool,
@@ -306,6 +310,10 @@ struct PostgresDocker {
 impl PostgresDocker {
     fn new() -> Self {
         Self {
+            disk: false,
+            usage_unavailable: false,
+            readiness_timeout: false,
+            samples: AtomicU64::new(0),
             removed: AtomicU64::new(0),
             provisioned: AtomicU64::new(0),
             present: AtomicBool::new(false),
@@ -364,8 +372,61 @@ impl DockerControl for PostgresDocker {
         self.present.store(true, Ordering::SeqCst);
         ExactContainerId::parse("d".repeat(64))
     }
-    fn invoke(&self, _invocation: DockerInvocation) -> Result<DockerOutput, DockerError> {
-        Err(DockerError::InvalidRequest("unexpected Docker call".into()))
+    fn invoke(&self, invocation: DockerInvocation) -> Result<DockerOutput, DockerError> {
+        let args = invocation
+            .args()
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        let mut output = DockerOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        match args.as_slice() {
+            [
+                "exec",
+                id,
+                "df",
+                "-Pk",
+                "/var/lib/postgresql/data",
+                "/dev/shm",
+            ] => {
+                assert_eq!(*id, "d".repeat(64));
+                let capacity = if self.disk { 4_194_304 } else { 1_048_576 };
+                output.stdout = format!(
+                    "Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture {capacity} 512 {} 1% /var/lib/postgresql\nshm 65536 64 65472 1% /dev/shm\n",
+                    capacity - 512
+                );
+            }
+            ["exec", id, "du", "-sk", "/var/lib/postgresql/data"] => {
+                assert_eq!(*id, "d".repeat(64));
+                let used = if self.samples.fetch_add(1, Ordering::SeqCst) == 0 {
+                    384
+                } else {
+                    256
+                };
+                output.stdout = format!("{used}\t/var/lib/postgresql/data\n");
+            }
+            ["logs", id] => {
+                assert_eq!(*id, "d".repeat(64));
+                if self.readiness_timeout {
+                    // Exercise the real private log sink with only fixture data.
+                    return devcoordinator2_control::docker::DockerCli::new("/bin/echo")
+                        .invoke(invocation);
+                }
+                output.stderr = self.diagnostic_logs.lock().unwrap().clone();
+                return Ok(output);
+            }
+            _ => return Err(DockerError::InvalidRequest("unexpected Docker call".into())),
+        }
+        if self.usage_unavailable {
+            output.exit_code = 1;
+            output.stderr = "never-forward".into();
+        }
+        Ok(output)
     }
 
     fn spawn_follow_logs(
@@ -403,9 +464,21 @@ impl DockerControl for PostgresDocker {
         assert_eq!(request.env_values["PGDATA"], "/var/lib/postgresql/data");
         assert_eq!(request.publish, ["127.0.0.1::5432"]);
         assert_eq!(
-            request.tmpfs,
-            ["/var/lib/postgresql/data:rw,size=1g,mode=0700"]
+            request.parallel_postgres,
+            self.disk
+                && request
+                    .command
+                    .last()
+                    .is_some_and(|cmd| cmd == "max_connections=512")
         );
+        if self.disk {
+            assert!(request.tmpfs.is_empty());
+        } else {
+            assert_eq!(
+                request.tmpfs,
+                ["/var/lib/postgresql/data:rw,size=1g,mode=0700"]
+            );
+        }
         assert_eq!(request.label_context.purpose, "test");
         assert_eq!(request.label_context.data_class, "disposable");
         *self.labels.lock().unwrap() = devcoordinator2_control::docker::managed_labels(
@@ -438,6 +511,11 @@ impl DockerControl for PostgresDocker {
         _timeout: Duration,
     ) -> Result<(), DockerError> {
         assert_eq!((user, database), ("app", "app_test"));
+        if self.readiness_timeout {
+            return Err(DockerError::Timeout {
+                operation: "postgres readiness".into(),
+            });
+        }
         Ok(())
     }
 
@@ -603,6 +681,7 @@ impl UnitProcess for FixtureProcess {
 }
 
 struct FixtureSystemd {
+    executor_pid: u32,
     runs: Mutex<HashMap<String, SharedFixtureProcess>>,
     next_exit: AtomicI32,
     starts: AtomicU64,
@@ -622,6 +701,7 @@ struct FixtureSystemd {
 impl FixtureSystemd {
     fn new() -> Self {
         Self {
+            executor_pid: 500,
             runs: Mutex::new(HashMap::new()),
             next_exit: AtomicI32::new(0),
             starts: AtomicU64::new(0),
@@ -664,6 +744,10 @@ impl FixtureSystemd {
     fn write_report(specification: &TransientUnitSpec, exit: i32) {
         let plan_path = PathBuf::from(&specification.command[2]);
         let plan = ExecutionPlan::from_json(&std::fs::read(plan_path).unwrap()).unwrap();
+        if plan.supervised_input.is_some() {
+            // These tests run the real executor and persist its actual report.
+            return;
+        }
         let passed = exit == 0;
         let leaf = if passed {
             LeafStatus::Passed
@@ -727,6 +811,7 @@ impl FixtureSystemd {
             .collect();
         let current_dir = plan.current_dir.clone();
         let report = ExecutionReport {
+            supervised_input: None,
             schema: Schema2,
             run_id: plan.run_id,
             test: plan.test,
@@ -813,7 +898,7 @@ impl SystemdControl for FixtureSystemd {
             active_state: if running { "active" } else { "inactive" }.into(),
             sub_state: "fixture".into(),
             result: if running { "" } else { "success" }.into(),
-            main_pid: u32::from(running) * 500,
+            main_pid: u32::from(running) * self.executor_pid,
             restarts: 0,
             cgroup: "/fixture".into(),
         })
@@ -847,7 +932,7 @@ impl SystemdControl for FixtureSystemd {
                 let value = match *name {
                     "ActiveState" if running => "active".into(),
                     "ActiveState" => "inactive".into(),
-                    "MainPID" if running => "500".into(),
+                    "MainPID" if running => self.executor_pid.to_string(),
                     "MainPID" => "0".into(),
                     "ExecMainStatus" => exit.to_string(),
                     "Result" if running => String::new(),
@@ -949,7 +1034,7 @@ impl SystemdControl for FixtureSystemd {
         }
         self.runs.lock().unwrap().values().find_map(|state| {
             let state = state.0.lock().unwrap();
-            (!state.done && pid == 500).then_some(
+            (!state.done && pid == self.executor_pid).then_some(
                 [if self.mismatch_uid.load(Ordering::SeqCst) {
                     state.uid.saturating_add(1)
                 } else {
@@ -1033,39 +1118,95 @@ fn execute_admitted_database_setup(
     started: &TestStarted,
     worktree: &Path,
 ) {
+    assert!(attempt_admitted_database(capacity, started, worktree, None).1);
+}
+
+fn attempt_admitted_database(
+    capacity: &CapacityBroker,
+    started: &TestStarted,
+    worktree: &Path,
+    before_cleanup: Option<&dyn Fn()>,
+) -> (String, bool) {
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
+    use devcoordinator2_executor_protocol::CheckPhase;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let plan = ExecutionPlan::from_json(
         &std::fs::read(worktree.join(".devcoordinator/test/current/check-plan.json")).unwrap(),
     )
     .unwrap();
-    let setup = plan
-        .checks
-        .iter()
-        .find(|check| check.phase == devcoordinator2_executor_protocol::CheckPhase::Setup)
-        .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (shutdown,receive)=tokio::sync::watch::channel(false);
-        let (ready,ready_wait)=tokio::sync::oneshot::channel();
-        let broker=capacity.clone();
-        let server=tokio::spawn(async move {broker.serve_with_readiness(receive,Some(ready)).await});
-        tokio::time::timeout(Duration::from_secs(5),ready_wait).await.unwrap().unwrap();
-        let provider=UnixPermitProvider::new(capacity.socket_path().to_owned()).unwrap();
-        let permit=provider.acquire(PermitRequest{run_id:started.run_id.clone(),leaf_id:setup.name.clone()}).await.unwrap();
-        let mut stream=tokio::net::UnixStream::connect(capacity.socket_path()).await.unwrap();
-        let mut payload=serde_json::to_vec(&serde_json::json!({"schema":1,"action":"fixture","run_id":started.run_id,"leaf_id":setup.name})).unwrap();payload.push(b'\n');
-        stream.write_all(&payload).await.unwrap();
-        let mut response=String::new();
-        BufReader::new(stream).read_line(&mut response).await.unwrap();
-        let result:serde_json::Value=serde_json::from_str(&response).unwrap();
-        assert_eq!(result["ok"],true);
-        drop(permit);shutdown.send(true).unwrap();
+        let (shutdown, receive) = tokio::sync::watch::channel(false);
+        let (ready, ready_wait) = tokio::sync::oneshot::channel();
+        let broker = capacity.clone();
+        let server =
+            tokio::spawn(async move { broker.serve_with_readiness(receive, Some(ready)).await });
+        tokio::time::timeout(Duration::from_secs(5), ready_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let provider = UnixPermitProvider::new(capacity.socket_path().to_owned()).unwrap();
+        let run = async |phase: CheckPhase| {
+            let node = plan
+                .checks
+                .iter()
+                .find(|check| check.phase == phase)
+                .unwrap();
+            let permit = provider
+                .acquire(PermitRequest {
+                    run_id: started.run_id.clone(),
+                    leaf_id: node.name.clone(),
+                })
+                .await
+                .unwrap();
+            let mut stream = tokio::net::UnixStream::connect(capacity.socket_path())
+                .await
+                .unwrap();
+            let mut payload = serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "action": "fixture",
+                "run_id": started.run_id,
+                "leaf_id": node.name,
+            }))
+            .unwrap();
+            payload.push(b'\n');
+            stream.write_all(&payload).await.unwrap();
+            let mut response = String::new();
+            BufReader::new(stream)
+                .read_line(&mut response)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_str(&response).unwrap();
+            drop(permit);
+            (node.name.clone(), result["ok"].as_bool().unwrap())
+        };
+        let mut result = run(CheckPhase::Setup).await;
+        if let Some(before_cleanup) = before_cleanup {
+            assert!(result.1);
+            before_cleanup();
+            result = run(CheckPhase::Cleanup).await;
+        }
+        shutdown.send(true).unwrap();
         server.await.unwrap().unwrap();
-    });
+        result
+    })
+}
+
+fn private_database_observation(worktree: &Path, cleanup: &str) -> serde_json::Value {
+    let path = worktree
+        .join(".devcoordinator/test/current/scratch")
+        .join(cleanup)
+        .join("native.log");
+    let log = std::fs::read_to_string(path).unwrap();
+    let mut entries = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("postgres_observation "));
+    let entry = serde_json::from_str(entries.next().unwrap()).unwrap();
+    assert!(entries.next().is_none());
+    entry
 }
 
 impl LifecycleWorld {
@@ -1098,6 +1239,16 @@ impl LifecycleWorld {
         clock: Arc<dyn Clock>,
         uid: u32,
         gid: u32,
+    ) -> Self {
+        Self::with_executor(docker, clock, uid, gid, None)
+    }
+
+    fn with_executor(
+        docker: Arc<dyn DockerControl>,
+        clock: Arc<dyn Clock>,
+        uid: u32,
+        gid: u32,
+        executor: Option<PathBuf>,
     ) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1168,7 +1319,11 @@ command=["true"]
         let capacity =
             CapacityBroker::new(database.clone(), config.capacity_socket_path()).unwrap();
         let logs = TestLogService::new(database.clone(), registry.clone());
-        let systemd = Arc::new(FixtureSystemd::new());
+        let mut manager = FixtureSystemd::new();
+        if executor.is_some() {
+            manager.executor_pid = std::process::id();
+        }
+        let systemd = Arc::new(manager);
         let (lifetime, released) = std::sync::mpsc::channel();
         let command = Arc::new(FixtureCommand {
             _lifetime: Some(lifetime),
@@ -1194,7 +1349,7 @@ command=["true"]
             clock,
             monotonic.clone(),
             Arc::new(SequenceRandom(AtomicU64::new(0))),
-            PathBuf::from("/fixture/devcoordinator2-executor"),
+            executor.unwrap_or_else(|| PathBuf::from("/fixture/devcoordinator2-executor")),
         )
         .unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -1256,6 +1411,7 @@ command=["true"]
     ) -> Result<TestStarted, devcoordinator2_api::ProtocolError> {
         self.lifecycle.start(
             StartTest {
+                supervised_check: None,
                 targets: Vec::new(),
                 cases: Default::default(),
                 path: self.worktree.to_string_lossy().into_owned(),
@@ -1300,6 +1456,7 @@ command=["true"]
             .lifecycle
             .start(
                 StartTest {
+                    supervised_check: None,
                     targets: Vec::new(),
                     cases: Default::default(),
                     path: path.to_string_lossy().into_owned(),
@@ -1384,6 +1541,7 @@ command=["true"]
     }
     std::fs::write(world.worktree.join(".devcoordinator.toml"), config).unwrap();
     let request = StartTest {
+        supervised_check: None,
         path: world.worktree.to_string_lossy().into_owned(),
         test: None,
         targets: vec!["beta".into(), "alpha".into()],
@@ -1682,6 +1840,7 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
             .list_current_page(devcoordinator2_api::params::TestList {
                 repository_id: None,
                 after_worktree_id: cursor,
+                worktree_id: None,
                 limit: Some(1),
             })
             .unwrap();
@@ -1714,6 +1873,7 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
             .list_current_page(devcoordinator2_api::params::TestList {
                 repository_id: Some(expected.repository_id.clone()),
                 after_worktree_id: None,
+                worktree_id: None,
                 limit: Some(1),
             })
             .unwrap();
@@ -1725,6 +1885,57 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
             assert_eq!(page.runs[0].worktree_id, expected.worktree_id);
             assert_eq!(page.runs[0].repository_id, expected.repository_id);
         }
+    }
+    let selected = &complete.runs[0];
+    let exact = |repository_id: &str, worktree_id: &str| {
+        world
+            .lifecycle
+            .list_current_page(devcoordinator2_api::params::TestList {
+                repository_id: Some(repository_id.to_owned()),
+                worktree_id: Some(worktree_id.to_owned()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    // A selected worktree may follow many registrations without a current run.
+    // A normal limit-one page would stop before the selected worktree.
+    world.database.transaction(|connection| {
+        connection.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at)
+            SELECT '000-'||i,$1,$2||'/absent-'||i,'t','t' FROM generate_series(1,1000) i",
+            devcoordinator2_control::database::params![selected.repository_id,world._temporary.path().to_string_lossy().to_string()])?;
+        Ok(())
+    }).unwrap();
+    let picked = exact(&selected.repository_id, &selected.worktree_id);
+    assert_eq!(picked.runs.len(), 1);
+    assert_eq!(picked.runs[0].worktree_id, selected.worktree_id);
+    assert_eq!(picked.runs[0].summary.run_id, selected.summary.run_id);
+    assert!(picked.next_worktree_id.is_none());
+    for absent in [
+        exact(&selected.repository_id, &sparse.worktree_id),
+        exact(&sparse.repository_id, &sparse.worktree_id),
+        exact(&selected.repository_id, "000-1"),
+        exact(&selected.repository_id, "unknown"),
+    ] {
+        assert!(absent.runs.is_empty() && absent.next_worktree_id.is_none());
+    }
+    for (repository, tree, after) in [
+        (None, "tree".to_string(), None),
+        (Some("repo"), String::new(), None),
+        (Some("repo"), "t".repeat(129), None),
+        (Some("repo"), "t\0invalid".to_string(), None),
+        (Some("repo"), "tree".to_string(), Some("after")),
+    ] {
+        let invalid = devcoordinator2_api::params::TestList {
+            repository_id: repository.map(str::to_string),
+            worktree_id: Some(tree),
+            after_worktree_id: after.map(str::to_string),
+            limit: None,
+        };
+        assert_eq!(
+            world.lifecycle.list_current_page(invalid).unwrap_err().code,
+            ErrorCode::ParamsInvalid
+        );
     }
     for invalid in [String::new(), "r".repeat(129), "r\0invalid".into()] {
         assert_eq!(
@@ -1777,6 +1988,7 @@ fn current_run_list_skips_worktrees_with_replaced_state_paths() {
         .list_current_page(devcoordinator2_api::params::TestList {
             repository_id: None,
             after_worktree_id: None,
+            worktree_id: None,
             limit: Some(50),
         })
         .expect("one stale worktree must not fail the global list");
@@ -1910,6 +2122,7 @@ fn interrupted_executor_retains_a_retry_receipt_without_rewriting_its_report() {
             .lifecycle
             .retry(
                 RetryTest {
+                    supervised_check: None,
                     mode: devcoordinator2_api::params::StartMode::Attach,
                     replace_run_id: None,
                     expected_worktree_id: None,
@@ -2816,6 +3029,7 @@ fn legacy_terminal_snapshot_is_reconciled_and_can_recover_its_missing_retry_rece
             .lifecycle
             .retry(
                 RetryTest {
+                    supervised_check: None,
                     mode: devcoordinator2_api::params::StartMode::Attach,
                     replace_run_id: None,
                     expected_worktree_id: None,
@@ -2845,6 +3059,7 @@ fn legacy_terminal_snapshot_is_reconciled_and_can_recover_its_missing_retry_rece
         .lifecycle
         .retry(
             RetryTest {
+                supervised_check: None,
                 mode: devcoordinator2_api::params::StartMode::Attach,
                 replace_run_id: None,
                 expected_worktree_id: None,
@@ -2870,6 +3085,7 @@ fn passing_checks_do_not_become_retry_targets() {
     world.wait_status(TestStatus::Passed);
     let result = world.lifecycle.retry(
         RetryTest {
+            supervised_check: None,
             mode: devcoordinator2_api::params::StartMode::Attach,
             replace_run_id: None,
             expected_worktree_id: None,
@@ -2941,6 +3157,187 @@ fn postgres_18_tag_uses_explicit_disposable_data_directory() {
     world.systemd.finish(&started.unit);
     world.wait_status(TestStatus::Passed);
     assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shared_postgres_readiness_timeout_keeps_setup_logs_private() {
+    let docker = Arc::new(PostgresDocker {
+        readiness_timeout: true,
+        ..PostgresDocker::new()
+    });
+    let world = shared_postgres_world(docker.clone());
+    world.systemd.next_exit.store(1, Ordering::SeqCst);
+    let started = world.start();
+    let (setup, ok) = attempt_admitted_database(&world.capacity, &started, &world.worktree, None);
+    assert!(!ok);
+    assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+    let path = world
+        .worktree
+        .join(".devcoordinator/test/current/scratch")
+        .join(setup)
+        .join("native.log");
+    let private = std::fs::read_to_string(path).unwrap();
+    world.systemd.finish(&started.unit);
+    let summary = world.wait_status(TestStatus::Failed);
+    let marker = format!("logs {}", "d".repeat(64));
+    assert!(private.contains(&marker));
+    assert!(!serde_json::to_string(&summary).unwrap().contains(&marker));
+}
+
+#[test]
+fn shared_postgres_capacity_reports_first_error_peak_and_downstream_failures() {
+    for (mode, settings, first, class, unavailable) in [
+        (
+            "memory",
+            "max_connections=512",
+            "could not extend file \"base/42/private\": No space left on device",
+            "data_full",
+            false,
+        ),
+        (
+            "disk",
+            "max_connections=512",
+            "could not resize shared memory segment \"/PostgreSQL.123\" to 33554432 bytes: No space left on device",
+            "shared_memory_full",
+            false,
+        ),
+        (
+            "disk",
+            "max_connections=100",
+            "permission denied to create database",
+            "permission_denied",
+            true,
+        ),
+    ] {
+        let docker = Arc::new(PostgresDocker {
+            disk: mode == "disk",
+            usage_unavailable: unavailable,
+            ..PostgresDocker::new()
+        });
+        let world = LifecycleWorld::with_docker(docker.clone());
+        let path = world.worktree.join(".devcoordinator.toml");
+        let mut config = std::fs::read_to_string(&path).unwrap();
+        config.push_str(&format!(
+            "\n[test.all.postgres]\nimage='postgres:18'\nuser='app'\ndatabase='app_test'\nstorage='{mode}'\n{settings}\n"
+        ));
+        config.push_str(
+            "[[test.all.check]]\nname='dependent'\ntier='release'\nrequires=['unit']\ncommand=['true']\n"
+        );
+        std::fs::write(path, config).unwrap();
+        world.systemd.next_exit.store(1, Ordering::SeqCst);
+        let started = world.start();
+        execute_admitted_database_setup(&world.capacity, &started, &world.worktree);
+        let prefix = "2026-12-22 12:01:02.321 UTC [81]";
+        *docker.diagnostic_logs.lock().unwrap() = format!(
+            "{prefix} STATEMENT:  SELECT 'ERROR: permission denied to create database'\n\
+             {prefix} ERROR:  {first}\n\
+             {prefix} DETAIL:  never-forward\n\
+             {prefix} ERROR:  {first}\n\
+             {prefix} FATAL:  the database system is in recovery mode\n"
+        );
+        // The supervisor finishes cleanup directly if the executor never
+        // reaches its cleanup node. Retain the same observation either way.
+        let report_path = world
+            .worktree
+            .join(".devcoordinator/test/current")
+            .join(REPORT_FILE);
+        let mut report = ExecutionReport::from_json(&std::fs::read(&report_path).unwrap()).unwrap();
+        let cleanup = report
+            .checks
+            .iter()
+            .find(|c| c.phase == devcoordinator2_executor_protocol::CheckPhase::Cleanup)
+            .unwrap()
+            .name
+            .clone();
+        let blocked = report
+            .checks
+            .iter_mut()
+            .find(|c| c.name == "dependent")
+            .unwrap();
+        blocked.status = LeafStatus::NotMeaningful;
+        blocked.exit = DiagnosticExit::default();
+        *report.counts.get_mut("failed").unwrap() -= 1;
+        report.counts.insert("not_meaningful".into(), 1);
+        let consumer = report.checks.iter_mut().find(|c| c.name == "unit").unwrap();
+        consumer.case_count = 3;
+        consumer.cases_truncated = true;
+        consumer
+            .cases
+            .push(devcoordinator2_executor_protocol::CaseReport {
+                id: "case-only-label".into(),
+                phases: Vec::new(),
+                execution: None,
+                status: LeafStatus::Failed,
+                exit: DiagnosticExit {
+                    code: Some(1),
+                    signal: None,
+                },
+                duration_ms: 1,
+                streams: Vec::new(),
+            });
+        report.validate().unwrap();
+        std::fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
+        world.systemd.finish(&started.unit);
+        let summary = world.wait_status(TestStatus::Failed);
+        assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+        let observation = private_database_observation(&world.worktree, &cleanup);
+        assert_eq!(observation["first_error"], class);
+        assert!(!observation.to_string().contains("never-forward"));
+        assert!(
+            !serde_json::to_string(&summary)
+                .unwrap()
+                .contains("never-forward")
+        );
+        let events = world
+            .events_changed
+            .wait_timeout_while(
+                world.events.lock().unwrap(),
+                Duration::from_secs(3),
+                |events| !events.iter().any(|e| e.kind == "test.finished"),
+            )
+            .unwrap()
+            .0;
+        let event = events.iter().find(|e| e.kind == "test.finished").unwrap();
+        let facts = devcoordinator2_control::telegram::TelegramEvent::from(event.clone());
+        let entries = serde_json::to_value(&event.database_incidents).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(facts.fields["run_id"], started.run_id);
+        let incident = &entries[0];
+        assert_eq!(incident["storage"], mode);
+        assert_eq!(incident["first_error"], class);
+        assert_eq!(incident["errors"][class], 2);
+        assert_eq!(incident["errors"]["connection_unavailable"], 1);
+        assert_eq!(incident["failed_checks"], 1);
+        assert_eq!(incident["blocked_checks"], 1);
+        assert_eq!(incident["failed_cases_observed"], 1);
+        assert_eq!(incident["cases_truncated"], true);
+        assert_eq!(incident["peak_data_bytes"], observation["peak_data_bytes"]);
+        if unavailable {
+            assert!(incident["capacity_bytes"].is_null());
+            assert!(incident["peak_data_bytes"].is_null());
+        } else {
+            assert_eq!(
+                incident["capacity_bytes"],
+                if mode == "disk" {
+                    4_u64 << 30
+                } else {
+                    1_u64 << 30
+                }
+            );
+            assert_eq!(incident["peak_data_bytes"], 384 * 1024);
+            assert_eq!(incident["shm_capacity_bytes"], 64 * 1024 * 1024);
+            assert!(docker.samples.load(Ordering::SeqCst) >= 3);
+        }
+        for value in [
+            "private",
+            "never-forward",
+            "PostgreSQL.123",
+            "app_test",
+            "case-only-label",
+        ] {
+            assert!(!entries.to_string().contains(value));
+        }
+    }
 }
 
 #[test]
@@ -3583,6 +3980,7 @@ fn equivalent_start_attaches_to_the_active_run_by_default() {
     let first = world.start();
     let starts = world.systemd.starts.load(Ordering::SeqCst);
     let request = StartTest {
+        supervised_check: None,
         targets: Vec::new(),
         cases: Default::default(),
         path: world.worktree.to_string_lossy().into_owned(),
@@ -3647,6 +4045,7 @@ fn repeated_registration_start_and_retry_explain_a_held_relocation_fence() {
     let retry = || {
         world.lifecycle.retry(
             RetryTest {
+                supervised_check: None,
                 mode: devcoordinator2_api::params::StartMode::Attach,
                 replace_run_id: None,
                 expected_worktree_id: None,
@@ -3803,6 +4202,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
         .lifecycle
         .retry(
             RetryTest {
+                supervised_check: None,
                 mode: devcoordinator2_api::params::StartMode::Attach,
                 replace_run_id: None,
                 expected_worktree_id: None,
@@ -3831,6 +4231,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     world.systemd.fail_spawn.store(true, Ordering::SeqCst);
     let failed_launch = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),
@@ -3863,6 +4264,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     let stops_before = world.systemd.stops.load(Ordering::SeqCst);
     let capture_start = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),
@@ -3893,6 +4295,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     world.systemd.mismatch_uid.store(true, Ordering::SeqCst);
     let mismatch = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),
@@ -4024,6 +4427,7 @@ database="app_test"
     let started = lifecycle
         .start(
             StartTest {
+                supervised_check: None,
                 targets: Vec::new(),
                 cases: Default::default(),
                 path: worktree.to_string_lossy().into_owned(),
@@ -4620,11 +5024,26 @@ fn shared_postgres_failed_cleanup_survives_replacement_and_refuses_a_reused_name
     let docker = Arc::new(PostgresDocker::new());
     let world = shared_postgres_world(docker.clone());
     let started = world.start();
-    execute_admitted_database_setup(&world.capacity, &started, &world.worktree);
+    let (cleanup, ok) = attempt_admitted_database(
+        &world.capacity,
+        &started,
+        &world.worktree,
+        Some(&|| {
+            docker.fail_remove.store(true, Ordering::SeqCst);
+            *docker.diagnostic_logs.lock().unwrap() =
+                "2026-12-22 12:01:02.321 UTC [81] FATAL:  sorry, too many clients already\n".into();
+        }),
+    );
     let reference = shared_postgres_reference(&world, &docker, &started);
-    docker.fail_remove.store(true, Ordering::SeqCst);
+    assert!(!ok);
+    let observation = private_database_observation(&world.worktree, &cleanup);
+    assert_eq!(observation["first_error"], "connections_full");
     world.systemd.finish(&started.unit);
     let summary = world.wait_status(TestStatus::Failed);
+    assert_eq!(
+        private_database_observation(&world.worktree, &cleanup),
+        observation
+    );
     assert_eq!(
         summary.container_cleanup_status,
         Some(ContainerCleanupStatus::Failed)
@@ -5726,6 +6145,7 @@ fn deferred_recovery_cannot_erase_newly_admitted_release_runs() {
     let during = world.lifecycle.admission_status().unwrap();
     let attempt = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),

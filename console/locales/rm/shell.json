@@ -111,5 +111,8 @@
   "moreProjects": "Dapli projects",
   "noProjects": "Nagins projects disponibels.",
   "loadingProjects": "Chargiar ils projects…",
-  "destination_storage": "Memoria"
+  "destination_storage": "Memoria",
+  "allTrees": "Tuttas las copias da lavur",
+  "findTree": "Tschertgar ina copia da lavur",
+  "noMatchingTrees": "Naginas copias da lavur correspundentas."
 }

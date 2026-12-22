@@ -301,6 +301,7 @@ fn frozen_qa_reference_journey(historic: bool) {
         shutdown,
     };
     let start = devcoordinator2_api::params::StartTest {
+        supervised_check: None,
         path: world.old.to_string_lossy().into_owned(),
         test: Some("qa".into()),
         checks: Vec::new(),

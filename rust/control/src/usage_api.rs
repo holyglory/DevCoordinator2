@@ -1,4 +1,4 @@
-//! Bounded consumer of CodexMulti's existing localUsage/summary contract.
+//! Bounded consumer of the local producer's existing localUsage/summary contract.
 //! This module never opens, migrates, or writes the producer's accounting store.
 use super::*;
 use crate::codex_ipc::{self, DeadlineStream, exchange};

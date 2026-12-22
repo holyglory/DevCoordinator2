@@ -433,6 +433,66 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 .project-context:has(.project-title:empty) { display:none; }
 .project-repository-picker { margin-inline-start: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; max-width: 100%; }
 .project-repository-picker select { min-width: 0; max-width: min(320px,64vw); font: inherit; color: var(--fg); }
+.worktree-picker { min-width: 0; max-width: 100%; }
+.worktree-trigger.btn {
+  display: inline-flex; align-items: center; gap: 9px; min-height: 34px;
+  padding: 5px 11px; max-width: min(420px, 100%); background: var(--panel);
+  color: var(--fg); border: 1px solid var(--line); border-radius: 6px;
+  font-size: 15px; font-weight: 500; line-height: 1.35;
+}
+.worktree-trigger.btn:hover, .worktree-trigger.btn[aria-expanded="true"] { border-color: var(--line-strong); }
+.worktree-trigger .pe-icon, .worktree-menu .pe-icon {
+  width: 18px; height: 18px; flex-basis: 18px; color: var(--fg);
+}
+[data-worktree-caption], .worktree-menu button > :is(strong, span:not(.pe-icon)) {
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.worktree-menu {
+  position: fixed; inset: auto; margin: 0; box-sizing: border-box;
+  width: min(340px, calc(100vw - 20px)); padding: 10px 12px;
+  color: var(--fg); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 7px; box-shadow: 0 3px 10px rgb(0 0 0 / 15%); overflow: auto; overscroll-behavior: contain;
+  font-size: 15px; line-height: 1.4;
+}
+.worktree-search { display: flex; position: relative; align-items: center; margin-block-end: 6px; }
+.worktree-search .pe-icon { position: absolute; inset-inline-start: 9px; pointer-events: none; }
+.worktree-search input {
+  box-sizing: border-box; width: 100%; min-width: 0; height: 33px; margin: 0;
+  border: 1px solid var(--line-strong); border-radius: 5px; background: var(--panel); color: var(--fg);
+  padding-inline: 34px 8px; font: inherit;
+}
+.worktree-search input::placeholder { color: var(--muted); }
+.worktree-menu button, .worktree-menu [role="status"] {
+  display: block; width: 100%; border: 0; border-radius: 5px; box-sizing: border-box;
+  background: transparent; padding: 5px 7px; text-align: start; color: var(--muted);
+  font: inherit; min-height: 32px;
+}
+.worktree-menu button { cursor: pointer; color: var(--accent); }
+.worktree-menu :is(.worktree-repository, .worktree-row) {
+  display: grid; align-items: center; grid-template-columns: 19px 19px minmax(0,1fr) auto;
+  column-gap: 6px; color: var(--fg);
+}
+.worktree-menu .worktree-repository strong { font-weight: 600; grid-column: 3 / -1; }
+.worktree-menu .worktree-row {
+  margin-inline-start: 4px; padding-inline: 14px 5px;
+  width: calc(100% - 4px); grid-template-columns: 31px 19px minmax(0,1fr) auto;
+}
+.worktree-menu .worktree-row .pe-icon:not(.pe-icon-check) { grid-column: 2; }
+.worktree-menu .pe-icon-check { --pe-icon: url('/icons/tabler/check.svg'); color: var(--accent); }
+.worktree-menu .pe-icon-file { --pe-icon: url('/icons/tabler/file.svg'); }
+.worktree-menu .worktree-row small {
+  padding: 1px 7px; border-radius: 7px; font-size: 13px; font-weight: 600; color: var(--muted);
+  background: var(--surface-hover); max-width: 10em; overflow-wrap: anywhere;
+}
+.worktree-menu .worktree-row[aria-current="true"] { background: var(--accent-soft); font-weight: 500; }
+.worktree-menu .worktree-row[aria-current="true"] small {
+  background: var(--accent-soft); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 15%, transparent);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 8%);
+}
+.worktree-menu button:hover { background: var(--surface-hover); }
+.worktree-menu :is(input, button):focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.worktree-menu [data-worktree-group] + [data-worktree-group] { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
 [data-project-toggle], [data-project-directory-toggle] {
   display: none; align-items: center; gap: 5px; background: var(--panel); color: var(--fg); font: inherit;
   border: 1px solid var(--line-strong); border-radius: 5px; padding: 6px 10px; cursor: pointer;
@@ -502,6 +562,8 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 }
 @container project-pane (max-width:849px) {
   .evidence-shell .project-title { flex: 1 1 8rem; }
+  /* Let long checkout names share a row with the edit and view controls. */
+  .evidence-shell .worktree-picker { flex: 1 1 10rem; }
   [data-project-directory-toggle] { display: inline-flex; }
   .project-context { display: block; padding: 12px 0 10px; margin-inline: 14px; }
   .project-title { font-size: 20px; }

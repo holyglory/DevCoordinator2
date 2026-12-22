@@ -46,19 +46,6 @@ window.DevCoordinatorWorkspace = (() => {
           && isPathInside(path, candidate.root_path))
         .sort((left, right) => (right.root_path?.length || 0) - (left.root_path?.length || 0))[0] || null;
     };
-    // Some Codex checkouts are registered as standalone records because their
-    // local Git metadata cannot prove the origin relationship. A generated
-    // state checkout beneath a verified repository root is still presented as
-    // that repository's worktree while retaining its own record identity.
-    const generatedStateOwner = (row) => {
-      const path = row.worktree_path || row.root_path;
-      if (!path || !path.includes('/.state/')) return null;
-      return repositories
-        .filter((candidate) => candidate.repository_id !== row.repository_id
-          && candidate.repository_source?.key
-          && isPathInside(path, candidate.root_path))
-        .sort((left, right) => (right.root_path?.length || 0) - (left.root_path?.length || 0))[0] || null;
-    };
     const add = (row) => {
       if (!row.repository_id) return;
       const previous = records.get(row.repository_id);
@@ -69,7 +56,7 @@ window.DevCoordinatorWorkspace = (() => {
       const registeredOwner = registeredOwnerCandidate?.repository_id === row.repository_id
         ? null
         : registeredOwnerCandidate;
-      const owner = registeredOwner || scratchOwner(row) || registeredRootOwner(row) || generatedStateOwner(row);
+      const owner = registeredOwner || scratchOwner(row) || registeredRootOwner(row);
       const ownerSource = owner?.repository_source;
       const ownerGroupKey = owner ? (ownerSource?.key || owner.repository_id) : row.repository_group_key;
       const ownerGroupName = owner ? (ownerSource?.name || owner.display_name) : row.repository_group_name;
@@ -94,6 +81,7 @@ window.DevCoordinatorWorkspace = (() => {
     }
     for (const group of groups.values()) {
       group.records.sort((left, right) => Number(right.repository_id === right.source_repository_id) - Number(left.repository_id === left.source_repository_id)
+        || Number(right.repository_id === group.key) - Number(left.repository_id === group.key)
         || Number(right.display_name === group.name) - Number(left.display_name === group.name)
         || left.display_name.localeCompare(right.display_name) || left.repository_id.localeCompare(right.repository_id));
       group.repositoryId = group.records[0].repository_id;
@@ -153,6 +141,21 @@ window.DevCoordinatorWorkspace = (() => {
       }
       signal.throwIfAborted();
       return result;
+    }
+
+    // The registry joins the canonical source and its visible physical copies.
+    // Names, checkout paths and Git remotes never establish this relationship.
+    async function worktrees(projectId, repositoryId, selection, signal) {
+      signal.throwIfAborted();
+      const {worktree_page:page} = await apiPage('project.context', {
+        repository_ids:[repositoryId],
+        worktree_scope:{project_id:projectId, repository_id:repositoryId, ...selection},
+      });
+      signal.throwIfAborted();
+      if (!Array.isArray(page?.worktrees) || page.next_worktree_id && page.next_worktree_id <= (selection.after_worktree_id || '')) {
+        throw fault('bad_response', 'common.error_network');
+      }
+      return page;
     }
 
     async function recordOwner(route, signal) {
@@ -253,6 +256,7 @@ window.DevCoordinatorWorkspace = (() => {
     async function filterDeployments(rows, signal) {
       const route = activeRoute;
       if (!route?.repositoryId) return [];
+      if (route.tree) return rows.filter(row => row.repository_id === route.tree.repository_id && row.worktree_id === route.tree.worktree_id);
       if (route.repositoryId !== route.sourceRepositoryId) return rows.filter(row => row.repository_id === route.repositoryId);
       const others = rows.filter(row => row.repository_id && row.repository_id !== route.repositoryId);
       const memberships = await readMemberships(others.map(row => row.repository_id), signal);
@@ -278,6 +282,9 @@ window.DevCoordinatorWorkspace = (() => {
       catalogueComplete = true;
       catalogueError = null;
       const route = {...parsed, params:new URLSearchParams(parsed.params)};
+      const treeId = route.params.get('tree');
+      if (route.params.has('tree') && (!treeId || !route.repositoryId || route.params.getAll('tree').length !== 1
+          || !nav.worktreeViews?.has(route.view) || (route.params.has('worktree') && route.params.get('worktree') !== treeId))) throw notFound();
       if (route.kind === 'global') {
         if (route.alias) replace('#/admin?' + route.params);
         return route;
@@ -363,6 +370,19 @@ window.DevCoordinatorWorkspace = (() => {
         }
       }
       signal.throwIfAborted();
+      if (treeId) {
+        if (!source || route.kind !== 'project') throw notFound();
+        const page = await worktrees(route.projectId, source.repository_id, {worktree_id:treeId}, signal);
+        const selected = page.worktrees[0];
+        if (page.worktrees.length !== 1 || selected.repository_id !== requested || selected.worktree_id !== treeId
+            || (deployment && deployment.worktree_id !== treeId)
+            || (currentRun && currentRun.worktree_id !== treeId)
+            || (retainedEvidence && retainedEvidence.context.worktree_id !== treeId)) throw notFound();
+        route.tree = selected;
+        const permissions = { admin:selected.access_role === 'administrator', edit:['administrator','operator'].includes(selected.access_role) };
+        if (!nav.visible(route.view, identity(), permissions)) throw notFound();
+        route.repositories = route.repositories.map(row => row.repository_id === requested ? {...row,permissions} : row);
+      }
       route.repositoryId = requested || '';
       route.sourceRepositoryId = source?.repository_id || '';
       route.needsRepository = nav.ownRepository(route.view) && !requested;
@@ -375,7 +395,7 @@ window.DevCoordinatorWorkspace = (() => {
       const record = route.repositories.find(row => row.repository_id === requested);
       currentGroup = {name:status.project.name, projectId:route.projectId, repositoryId:requested, records:record ? [record] : []};
       remember(route);
-      if (route.view === 'tests' && requested && requested === source?.repository_id && !route.arg && identity()?.administrator) {
+      if (route.view === 'tests' && !route.tree && requested && requested === source?.repository_id && !route.arg && identity()?.administrator) {
         catalogueComplete = false;
         void loadTestRecords(route,signal).catch(err => { if (!signal.aborted) catalogueError = err; })
           .finally(() => { if (!signal.aborted) { catalogueComplete = true; notify(); } });
@@ -383,7 +403,8 @@ window.DevCoordinatorWorkspace = (() => {
       return route;
     }
     return {
-      resolve, filterDeployments, current:() => currentGroup,
+      resolve, filterDeployments, worktrees, current:() => currentGroup,
+      get tree() { return activeRoute?.tree || null; },
       get active() { return activeRoute?.kind === 'project'; },
       get repositoryId() { return activeRoute?.repositoryId || ''; },
       get retainedEvidence() { return retainedEvidence; },

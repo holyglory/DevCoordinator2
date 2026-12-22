@@ -12,7 +12,7 @@ pub struct Measurement {
     /// Private evidence from the nofollow directory walk. Checkout snapshots
     /// use their own content proof and never supply this observation.
     #[serde(skip)]
-    pub(super) directory_baseline: Option<[u8; 32]>,
+    pub(crate) directory_baseline: Option<[u8; 32]>,
 }
 
 /// A zero-byte regular `.git` is neither a Git directory nor a gitdir pointer.
@@ -23,23 +23,26 @@ pub(crate) fn inert_empty_git_marker(name: &std::ffi::OsStr, mode: u32, size: u6
 }
 
 pub(crate) fn protected_metadata_name(name: &std::ffi::OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some(
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | "sessions"
-                | "archived_sessions"
-                | ".env"
-                | ".netrc"
-                | ".npmrc"
-                | "auth.json"
-                | "credentials.json"
-                | "id_rsa"
-                | "id_ed25519"
+    name.to_str()
+        .and_then(|n| n.strip_prefix("checkout-recovery-"))
+        .is_some_and(crate::storage::lifecycle::valid_copy_id)
+        || matches!(
+            name.to_str(),
+            Some(
+                ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | "sessions"
+                    | "archived_sessions"
+                    | ".env"
+                    | ".netrc"
+                    | ".npmrc"
+                    | "auth.json"
+                    | "credentials.json"
+                    | "id_rsa"
+                    | "id_ed25519"
+            )
         )
-    )
 }
 
 /// Reuse the existing ignored-file review scope for checkout removal. Parent

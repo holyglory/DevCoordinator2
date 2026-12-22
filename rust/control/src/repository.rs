@@ -2081,14 +2081,14 @@ mod tests {
                 OsStr::new("remote"),
                 OsStr::new("add"),
                 OsStr::new("origin"),
-                OsStr::new("https://github.com/owner/hdlripper.git"),
+                OsStr::new("https://github.com/owner/fixture-app.git"),
             ],
         );
         let linked = fixture
             .root
             .parent()
             .unwrap()
-            .join("hdlripper-windows-0.1.4");
+            .join("unrelated-build-location");
         git(
             &fixture.root,
             &[
@@ -2148,7 +2148,7 @@ mod tests {
                 OsStr::new("remote"),
                 OsStr::new("add"),
                 OsStr::new("origin"),
-                OsStr::new("https://github.com/owner/hdlripper.git"),
+                OsStr::new("https://github.com/owner/fixture-app.git"),
             ],
         );
         assert!(test_repository_source(&nested, identity()).is_none());

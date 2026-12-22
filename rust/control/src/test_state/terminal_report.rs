@@ -4,6 +4,22 @@ use devcoordinator2_executor_protocol::{
     CheckReport, ExecutionPlan, ExecutionReport, LeafStatus, RunStatus,
 };
 
+/// A retained plan, summary and report must carry one consistent local
+/// binding. Legacy ordinary runs omit every field.
+pub(crate) fn input_matches(
+    plan: &ExecutionPlan,
+    summary: &TestSummary,
+    report: &ExecutionReport,
+) -> bool {
+    super::valid_input_receipt(&summary.run_id, summary.supervised_input_id.as_deref())
+        && plan.supervised_input == report.supervised_input
+        && summary.supervised_input_id.as_ref()
+            == plan
+                .supervised_input
+                .as_ref()
+                .map(|input| &input.binding_id)
+}
+
 /// Bind the validated plan and report to the controller's terminal record.
 /// Each reader still decides which pairs of run statuses it can authorize.
 pub(crate) fn matches(
@@ -14,6 +30,7 @@ pub(crate) fn matches(
     validate_summary(summary).is_ok()
         && is_terminal(&summary.status)
         && summary.run_id == plan.run_id
+        && input_matches(plan, summary, report)
         && summary.test == plan.test
         && summary.requested_tier == api_tier(plan.requested_tier)
         && summary.proof == api_proof(plan.proof)
@@ -163,6 +180,7 @@ pub(crate) fn receipt_matches(
     report: &ExecutionReport,
 ) -> bool {
     receipt.run_id == report.run_id
+        && receipt.supervised_input == report.supervised_input
         && receipt.test == report.test
         && receipt.source_digest == report.source_digest
         && receipt.source_changed == report.source_changed

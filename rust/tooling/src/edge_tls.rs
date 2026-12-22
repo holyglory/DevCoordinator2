@@ -4,9 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +22,7 @@ const PROBE: &str = include_str!("../../../deploy/edge-tls-probe.cjs");
 #[derive(Clone)]
 struct Layout {
     runtime_dir: PathBuf,
+    source_cache: PathBuf,
     configuration: PathBuf,
     manifest: PathBuf,
     edge_env: PathBuf,
@@ -38,6 +38,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             runtime_dir: "/run/devcoordinator2".into(),
+            source_cache: devcoordinator2_api::project::INSTALLER_SOURCE_ROOT.into(),
             configuration: "/etc/devcoordinator2/edge/tls-renewal.json".into(),
             manifest: "/etc/devcoordinator2/install-manifest.json".into(),
             edge_env: "/etc/devcoordinator2/edge.env".into(),
@@ -112,6 +113,14 @@ fn configure_at<R: CommandRunner>(
     runner: &R,
 ) -> Result<RenewalReceipt, String> {
     let _lock = lock(layout)?;
+    let _window = crate::cutover::maintenance::Claim::acquire(
+        &layout.runtime_dir,
+        layout.owner,
+        crate::cutover::maintenance::Operation::TlsRenewal,
+        None,
+        None,
+        Some(source_commit),
+    )?;
     let _edge_guard = crate::cutover::edge_maintenance_guard(&layout.runtime_dir)?;
     verify_installation(layout, source_commit, runner)?;
     let lineage = real_directory(lineage)?;
@@ -167,6 +176,14 @@ fn deploy_at<R: CommandRunner>(
             recovery_retained: false,
         });
     }
+    let _window = crate::cutover::maintenance::Claim::acquire(
+        &layout.runtime_dir,
+        layout.owner,
+        crate::cutover::maintenance::Operation::TlsRenewal,
+        None,
+        None,
+        Some(source_commit),
+    )?;
     let _edge_guard = crate::cutover::edge_maintenance_guard(&layout.runtime_dir)?;
     verify_installation(layout, source_commit, runner)?;
     service_identity(layout, runner)?;
@@ -268,15 +285,43 @@ fn verify_installation<R: CommandRunner>(
         install::read_and_verify_manifest_owned(&layout.manifest, runner, layout.owner.0)
             .map_err(|_| "installed release verification failed")?;
     let root = Path::new(&manifest.source_root);
-    let checkout = install::validate_live_checkout(root, true, runner)
-        .map_err(|_| "canonical source is not clean current main")?;
-    if checkout != manifest.source_commit || checkout != source_commit {
+    if source_commit != manifest.source_commit {
         return Err("TLS maintenance requires the currently installed canonical release".into());
     }
-    let expected = install::render_edge_unit(root, false)?;
+    let (checkout, _) = install::installed_checkout(root, source_commit, runner)?;
     let unit = read_file(&layout.edge_unit, layout.owner.0, false)?;
-    if unit.bytes != expected.as_bytes() {
-        return Err("stable edge unit differs from the reviewed canonical source".into());
+    let served = if checkout == source_commit
+        && unit.bytes == install::render_edge_unit(root, false)?.as_bytes()
+    {
+        root.to_owned()
+    } else {
+        let pin = install::edge_source::retained(
+            &manifest,
+            &layout.source_cache,
+            layout.owner.0,
+            runner,
+        )?;
+        let expected = install::edge_source::pinned_unit(
+            &pin,
+            &install::render_edge_unit(&pin.checkout, false)?,
+        )?;
+        if unit.bytes != expected.as_bytes() {
+            return Err("stable edge unit differs from the reviewed installed source".into());
+        }
+        pin.checkout
+    };
+    let environment = read_file(&layout.edge_env, layout.owner.0, false)?;
+    let text = std::str::from_utf8(&environment.bytes).map_err(|_| "invalid edge environment")?;
+    if !install::edge_source::exact_binding(
+        text,
+        "EDGE_UI_SOURCE_REVISION",
+        &format!("git:{source_commit}"),
+    ) || !install::edge_source::exact_binding(
+        text,
+        "EDGE_CONSOLE_DIR",
+        &format!("{}/console", served.display()),
+    ) {
+        return Err("stable edge Console and installed source must match exactly".into());
     }
     Ok(())
 }
@@ -478,7 +523,7 @@ fn private_directory(path: &Path, owner: (u32, u32)) -> Result<(), String> {
     Ok(())
 }
 
-fn lock(layout: &Layout) -> Result<File, String> {
+fn lock(layout: &Layout) -> Result<crate::cutover::maintenance::MaintenanceLock, String> {
     private_directory(&layout.recovery, layout.owner)?;
     let file = OpenOptions::new()
         .read(true)
@@ -495,11 +540,8 @@ fn lock(layout: &Layout) -> Result<File, String> {
     if !metadata.is_file() || metadata.uid() != layout.owner.0 || metadata.mode() & 0o077 != 0 {
         return Err("TLS maintenance lock must be private and owner-controlled".into());
     }
-    // SAFETY: the descriptor is valid throughout the call and owned by `file`.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("another TLS renewal maintenance operation is active".into());
-    }
-    Ok(file)
+    crate::cutover::maintenance::MaintenanceLock::acquire(file)
+        .map_err(|_| "another TLS renewal maintenance operation is active. Check install maintenance-status and retry after it finishes.".into())
 }
 
 fn private_transaction(layout: &Layout) -> Result<PathBuf, String> {

@@ -111,5 +111,8 @@
   "moreProjects": "更多项目",
   "noProjects": "没有可用项目。",
   "loadingProjects": "正在加载项目…",
-  "destination_storage": "存储"
+  "destination_storage": "存储",
+  "allTrees": "全部工作副本",
+  "findTree": "查找工作副本",
+  "noMatchingTrees": "没有匹配的工作副本。"
 }

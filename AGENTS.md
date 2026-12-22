@@ -3,6 +3,17 @@
 These instructions apply to every coding agent working in this repository.
 The universal cross-repository policy is `reference/universal/AGENTS.md`.
 
+## Project independence
+
+- Implement behavior for every project through the same declared settings,
+  capabilities, verified ownership and evidence. Never branch on a particular
+  consumer's name, domain, ID, directory layout or host. A folder name alone
+  cannot establish project membership. Keep local inventory and one-time
+  repair details in the registry and private evidence.
+- Reproduce reports with disposable projects. Vary names, paths and settings
+  independently. Include a case where similar-looking resources have different
+  owners. Check shared callers for the same assumption before handoff.
+
 ## Canonical checkout and worktrees
 
 - There is exactly one live canonical source for the daemon, edge, command

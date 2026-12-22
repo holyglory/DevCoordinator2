@@ -272,6 +272,7 @@ const routes = {
 function routeNamespaces(route) {
   const project = ['project', 'chooser', 'legacy'].includes(route.kind);
   const fragments = project && window.DevCoordinatorNavigation.sourceViews.has(route.view) ? [] : routes[route.view] || [];
+  if (project && route.view === 'performance' && route.params?.has('tree')) return ['projects', ...fragments, 'usage'];
   return project ? ['projects', ...fragments] : fragments;
 }
 i18n.route = async (route = window.DevCoordinatorNavigation.parse()) => i18n.ensure(...routeNamespaces(route));

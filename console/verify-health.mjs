@@ -15,8 +15,8 @@ export function healthReadFixture(operation) {
   if(operation==='health.summary')return {host,alerts:[],unhealthy_deployments:[],active_tests:[],container_counts:{}};
   if(operation==='health.history')return {points:[0,1,2,3,4,5].map(i=>({minute:`2026-09-23T17:0${i}:00Z`,avg:20+i,min:19+i,max:22+i}))};
   if(operation==='health.repositories')return {host,repositories:[
-    {repository_id:'r1111111111111111',display_name:'Kaizen',root_path:'/fixture/Kaizen',cpu_percent:1,memory_bytes:2**30,storage_bytes:20*2**30,deployments:[{deployment_id:'d1111111111111111',name:'web',source:'worktree',state:'failed'}]},
-    ...[0,1].map(i=>({repository_id:`hdlripper-${i}`,display_name:i?'0.1.7-generated-workspace':'hdlripper',root_path:i?'/fixture/hdlripper/.local/workspaces/release':'/fixture/hdlripper',repository_source:{key:'verified-git-hdlripper',name:'hdlripper'},cpu_percent:i+1,memory_bytes:2**30,storage_bytes:(i?2:20)*2**30,deployments:Array.from({length:30},(_,n)=>({deployment_id:`fixture-${i}-${n}`,name:'web-build',source:'worktree',state:'completed'}))}))
+    {repository_id:'r1111111111111111',display_name:'Mintleaf',root_path:'/fixture/sites/a9',cpu_percent:1,memory_bytes:2**30,storage_bytes:20*2**30,deployments:[{deployment_id:'d1111111111111111',name:'web',source:'worktree',state:'failed'}]},
+    ...[0,1].map(i=>({repository_id:`test-tree-${i}`,display_name:i?'7.4.2-generated-workspace':'quartz-kit',root_path:i?'/fixture/copies/release-r8':'/fixture/sources/q4',repository_source:{key:'verified-group-17',name:'quartz-kit'},cpu_percent:i+1,memory_bytes:2**30,storage_bytes:(i?2:20)*2**30,deployments:Array.from({length:30},(_,n)=>({deployment_id:`fixture-${i}-${n}`,name:'web-build',source:'worktree',state:'completed'}))}))
   ]};
   if(operation==='execution.list')return healthExecutionFixture();
   return null;
@@ -448,7 +448,7 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
   },page);
   await check('Search filters the inbox without replacing the focused control',async()=>{
     const field=page.locator('[data-hi-search]');await field.fill('unmatched condition');assert.equal(await page.locator('[data-hi-row]:visible').count(),0);assert.ok(await page.getByText('No incidents match your search.').isVisible());
-    assert.equal(await field.evaluate(e=>e===document.activeElement),true);await field.fill('Kaizen');assert.equal(await page.locator('[data-hi-row]:visible').count(),1);await field.fill('');
+    assert.equal(await field.evaluate(e=>e===document.activeElement),true);await field.fill('Mintleaf');assert.equal(await page.locator('[data-hi-row]:visible').count(),1);await field.fill('');
   },page);
   await check('Dismiss is saved in PostgreSQL and visible in a new browser context',async()=>{
     await page.locator(`[data-hi-select="${web.incident_id}"]`).click();
@@ -527,10 +527,10 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
     await page.reload();await page.locator('#hi-incidents-toggle').click();await page.locator(`[data-hi-select="${disk.incident_id}"]`).click();await page.locator('[data-hi-resources]').click();assert.equal(await page.locator('[data-hi-sort="storage_bytes"]').getAttribute('aria-pressed'),'true');assert.equal(await page.locator('#hi-repositories-heading').evaluate(e=>e===document.activeElement),true);
   },page);
   await check('Repository families contain generated checkouts and summarize repeat deployments',async()=>{
-    const row=page.locator('.hi-repo-row').filter({hasText:'hdlripper'});assert.equal(await row.count(),1);assert.ok((await row.innerText()).includes('60 completed'));
-    assert.equal(await page.locator('.hi-repo-name').filter({hasText:'0.1.7'}).count(),0);
+    const row=page.locator('.hi-repo-row').filter({hasText:'quartz-kit'});assert.equal(await row.count(),1);assert.ok((await row.innerText()).includes('60 completed'));
+    assert.equal(await page.locator('.hi-repo-name').filter({hasText:'7.4.2'}).count(),0);
     await row.locator('summary').click();assert.equal(await row.locator('.hi-checkout').count(),2);assert.equal(await row.locator('.hi-checkout li').count(),2);
-    const field=page.locator('[data-hi-repo-search]');await field.fill('0.1.7');assert.equal(await page.locator('.hi-repo-row').count(),1);await field.fill('');
+    const field=page.locator('[data-hi-repo-search]');await field.fill('7.4.2');assert.equal(await page.locator('.hi-repo-row').count(),1);await field.fill('');
     await page.locator('.hi-attribution summary').click();assert.equal(await page.locator('.hi-storage-breakdown>div').count(),5);
   },page);
   if(process.env.HEALTH_FORMAL === '1') {

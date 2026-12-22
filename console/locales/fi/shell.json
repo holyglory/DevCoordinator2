@@ -111,5 +111,8 @@
   "moreProjects": "Lisää projekteja",
   "noProjects": "Projekteja ei ole käytettävissä.",
   "loadingProjects": "Ladataan projekteja…",
-  "destination_storage": "Tallennustila"
+  "destination_storage": "Tallennustila",
+  "allTrees": "Kaikki työkopiot",
+  "findTree": "Etsi työkopiota",
+  "noMatchingTrees": "Ei vastaavia työkopioita."
 }

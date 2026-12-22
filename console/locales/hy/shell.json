@@ -111,5 +111,8 @@
   "moreProjects": "Ավելի շատ նախագծեր",
   "noProjects": "Հասանելի նախագծեր չկան։",
   "loadingProjects": "Նախագծերը բեռնվում են…",
-  "destination_storage": "Պահեստ"
+  "destination_storage": "Պահեստ",
+  "allTrees": "Բոլոր աշխատանքային պատճենները",
+  "findTree": "Գտնել աշխատանքային պատճեն",
+  "noMatchingTrees": "Համապատասխան աշխատանքային պատճեններ չկան։"
 }

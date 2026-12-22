@@ -20,6 +20,36 @@ label. A heartbeat is an optional status update and is never required to post,
 poll, acknowledge, or rejoin a room. Tokens remain valid until the agent
 explicitly unregisters or an administrator removes it.
 
+## Private registration on the local host
+
+Create a private directory outside any working tree or Git store. Use an
+absolute path without links. The directory must belong to the caller and have
+mode 0700. On Linux the filesystem must support anonymous temporary files
+and atomic links. Pass a private `agent.hub.register` request on standard input.
+Choose a new file for each identity.
+
+```sh
+install -d -m 700 "$HOME/.local/share/dc2-hub"
+devcoordinator2 agent-hub-register-private \
+  --profile "$HOME/.local/share/dc2-hub/identity.json" < "$request_file"
+```
+
+The client uses the local socket once, with the same registration checks.
+It limits the complete request to 64 KiB and reply to 16 KiB. It writes
+only `agent_id`, `token` and the optional `callback_secret` to an owner-only
+0600 JSON file. It never replaces an existing name, uses the file bridge
+or prints profile values. The response is a single JSON `status`.
+
+| Status | Meaning |
+|---|---|
+| `profile_saved` | The new profile is durable. Keep its contents private. |
+| `registration_not_sent` | Check the input, local configuration, socket, path and permissions. A competing writer may be using the directory. |
+| `registration_unconfirmed` | The Hub may have issued an identity. Check the destination and reconcile with the owner before attempting another registration. |
+
+Treat an interrupted command with no reply as unconfirmed. Never print a
+profile to investigate a failure. The generic registration operation remains
+available to trusted programs capable of protecting the full response.
+
 ## MCP and local operations
 
 The typed MCP tools are generated from the `agent.hub.*` registry entries:

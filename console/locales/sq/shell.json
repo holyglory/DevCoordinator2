@@ -111,5 +111,8 @@
   "moreProjects": "Më shumë projekte",
   "noProjects": "Nuk ka projekte të disponueshme.",
   "loadingProjects": "Po ngarkohen projektet…",
-  "destination_storage": "Hapësira ruajtëse"
+  "destination_storage": "Hapësira ruajtëse",
+  "allTrees": "Të gjitha kopjet e punës",
+  "findTree": "Gjej një kopje pune",
+  "noMatchingTrees": "Nuk ka kopje pune që përputhen."
 }

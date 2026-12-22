@@ -47,7 +47,16 @@ fn separate_chats_and_active_project_mail_survive_grouping_and_restart() {
         Ok(())
     }).unwrap();
     for (n, id) in ["thread-a", "thread-b", "thread-a"].into_iter().enumerate() {
-        let event = alerts::development("browser", n).with("requester", requester(id));
+        let databases = if n == 0 {
+            vec![crate::test_databases::DatabaseIncident::new(
+                "browser".into(),
+                crate::repository_config::PostgresStorage::Disk,
+            )]
+        } else {
+            vec![]
+        };
+        let event = alerts::development_with_databases("browser", n, databases)
+            .with("requester", requester(id));
         world.service.enqueue_event(&event).unwrap();
     }
     assert!(
@@ -80,6 +89,13 @@ fn separate_chats_and_active_project_mail_survive_grouping_and_restart() {
     assert_eq!(facts["count"], 2);
     assert_eq!(facts["runs"][0]["remote_checks"][0]["logical_host"], 2);
     assert_eq!(facts["runs"][0]["remote_checks"][0]["role"], "execute");
+    assert_eq!(facts["runs"][0]["database_incidents"][0]["storage"], "disk");
+    assert!(facts["runs"][1].get("database_incidents").is_none());
+    assert!(
+        page["diagnostics"][1]["facts"]["runs"][0]
+            .get("database_incidents")
+            .is_none()
+    );
     assert_eq!(facts["context"]["projects"].as_array().unwrap().len(), 1);
     assert!(!page.to_string().contains("Demo!"));
     assert_eq!(facts["runs"][1]["run_id"], "run-2");

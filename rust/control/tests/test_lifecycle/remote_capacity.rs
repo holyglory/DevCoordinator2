@@ -72,6 +72,22 @@ command=["true"]
     }).unwrap();
     let binding = preview().unwrap();
     let info = binding.transport.as_ref().unwrap();
+    assert!(!info.verified_return);
+    let protected = config.replace("\"role\":", "\"verified_return\":true,\"role\":");
+    std::fs::write(&declaration, &protected).unwrap();
+    assert!(
+        preview().is_err(),
+        "transport claims alone cannot prove verified return"
+    );
+    world.database.call(|c| {
+        c.execute("UPDATE execution_hosts SET health=jsonb_build_object('transport_claims',true,'verified_transport_return',true) WHERE name='runner'", [])?;
+        Ok(())
+    }).unwrap();
+    let protected_binding = preview().unwrap();
+    assert!(protected_binding.transport.unwrap().verified_return);
+    assert_ne!(protected_binding.binding_digest, binding.binding_digest);
+    std::fs::write(&declaration, &config).unwrap();
+    assert_eq!(preview().unwrap(), binding);
     assert_eq!(binding.test, name);
     assert_eq!(
         (
@@ -150,15 +166,18 @@ name="compile"
 tier="development"
 phase="build"
 command=["true"]
+produces=["build/result"]
 [[test.all.check]]
 name="collect"
 tier="development"
 env={ROLE="read-only"}
 command=["/bin/sh","entry.sh"]
+retained_artifacts=[{name="images",max_bytes=1024}]
 [[test.all.check]]
 name="other"
 tier="development"
 command=["/bin/sh","entry.sh"]
+retained_artifacts=[{name="screens",max_bytes=1024},{name="fixed",path="results",max_bytes=1024}]
 [[test.all.check]]
 name="subset"
 tier="development"
@@ -183,6 +202,14 @@ cases=[{id="first",args=[]}]
     let binding = preview(request.clone(), &world.caller).unwrap();
     let again = preview(request.clone(), &world.caller).unwrap();
     assert_eq!(again, binding);
+    // Managed outputs do not hide an actual collision between fixed paths.
+    std::fs::write(
+        &declaration,
+        config.replace("path=\"results\"", "path=\"build\""),
+    )
+    .unwrap();
+    assert!(preview(request.clone(), &world.caller).is_err());
+    std::fs::write(&declaration, config).unwrap();
     assert!(!world.worktree.join(".devcoordinator/test/current").exists());
     assert!(!world.worktree.join("should-not-exist").exists());
     assert_eq!(world.systemd.starts.load(Ordering::SeqCst), 0);

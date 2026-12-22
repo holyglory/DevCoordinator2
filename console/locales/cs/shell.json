@@ -111,5 +111,8 @@
   "moreProjects": "Další projekty",
   "noProjects": "Žádné projekty nejsou dostupné.",
   "loadingProjects": "Načítání projektů…",
-  "destination_storage": "Úložiště"
+  "destination_storage": "Úložiště",
+  "allTrees": "Všechny pracovní kopie",
+  "findTree": "Najít pracovní kopii",
+  "noMatchingTrees": "Žádné odpovídající pracovní kopie."
 }

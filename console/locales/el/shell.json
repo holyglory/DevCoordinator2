@@ -111,5 +111,8 @@
   "moreProjects": "Περισσότερα έργα",
   "noProjects": "Δεν υπάρχουν διαθέσιμα έργα.",
   "loadingProjects": "Φόρτωση έργων…",
-  "destination_storage": "Αποθήκευση"
+  "destination_storage": "Αποθήκευση",
+  "allTrees": "Όλα τα αντίγραφα εργασίας",
+  "findTree": "Αναζήτηση αντιγράφου εργασίας",
+  "noMatchingTrees": "Δεν βρέθηκαν αντίγραφα εργασίας που να ταιριάζουν."
 }

@@ -18,6 +18,10 @@ use crate::platform::RandomSource;
 use crate::repository_config::{PostgresSpec, PostgresStorage, PostgresTemplateSpec};
 use crate::test_state::TestRunStore;
 
+mod observations;
+pub(crate) use observations::DatabaseIncident;
+use observations::Monitor;
+
 #[derive(Clone)]
 pub(crate) struct SharedNode {
     pub scope: String,
@@ -28,15 +32,35 @@ pub(crate) struct SharedNode {
 pub(crate) struct SharedFixtures {
     pub specifications: BTreeMap<String, PostgresSpec>,
     pub nodes: BTreeMap<String, SharedNode>,
+    observations: BTreeMap<String, SharedObservation>,
+}
+
+struct SharedObservation {
+    owners: Vec<String>,
+    cleanup: String,
+    incident: Arc<Mutex<DatabaseIncident>>,
+}
+
+impl SharedObservation {
+    fn write_log(&self, mut log: impl Write) {
+        let usage = self
+            .incident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(log, "postgres_observation {}", serde_json::json!(&*usage));
+    }
 }
 
 struct SharedDatabase {
+    // Drop the monitor before its exact container, including setup failures.
+    monitor: Option<Monitor>,
     container: Option<crate::test_containers::OwnedTestContainer>,
     environment: BTreeMap<String, String>,
 }
 
 impl SharedDatabase {
     fn remove(&mut self) -> Result<(), String> {
+        self.monitor.take();
         if let Some(container) = &mut self.container {
             container.remove()?;
             self.container = None;
@@ -228,6 +252,19 @@ pub(crate) fn add_shared_phases(
                 plan.reused.remove(&check.name);
             }
         }
+        let target = if spec.targets.is_empty() {
+            spec.name.clone()
+        } else {
+            scope
+        };
+        result.observations.insert(
+            key.clone(),
+            SharedObservation {
+                owners,
+                cleanup,
+                incident: Arc::new(Mutex::new(DatabaseIncident::new(target, postgres.storage))),
+            },
+        );
         result.specifications.insert(key, postgres);
     }
     Ok(result)
@@ -276,11 +313,18 @@ impl FixtureRun {
         let mut instance = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observation = &self.shared.observations[&shared.scope];
         let result = (|| {
             if shared.cleanup {
-                if let Some(database) = instance.as_mut() {
-                    database.remove()?;
-                }
+                // Removal stops the monitor even when Docker cannot delete
+                // the container. Keep its final sample alongside that failure.
+                let result = instance.as_mut().map_or(Ok(()), SharedDatabase::remove);
+                observation.write_log(
+                    &mut *log
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                result?;
                 *instance = None;
                 return Ok(());
             }
@@ -300,6 +344,7 @@ impl FixtureRun {
                     self.gid,
                     &shared.scope,
                     cancelled.clone(),
+                    observation.incident.clone(),
                     Some(log.clone()),
                 )?);
             }
@@ -369,6 +414,24 @@ impl FixtureRun {
         }
     }
 
+    pub(crate) fn database_incidents(
+        &self,
+        report: Option<&devcoordinator2_executor_protocol::ExecutionReport>,
+    ) -> Vec<DatabaseIncident> {
+        self.shared
+            .observations
+            .values()
+            .map(|observation| {
+                observation
+                    .incident
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .with_failures(&observation.owners, report)
+            })
+            .collect()
+    }
+
     pub fn containers(&self) -> Vec<ExactContainerId> {
         let mut containers = self
             .leases
@@ -415,13 +478,27 @@ impl FixtureRun {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for slot in shared.values() {
+        for (scope, slot) in shared {
             if let Some(mut database) = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
             {
+                let skipped_cleanup = database.monitor.is_some();
                 complete &= database.remove().is_ok();
+                // On an interrupted executor the cleanup node may never have
+                // opened its private log. Never replace an existing one.
+                let observation = &self.shared.observations[&scope];
+                if skipped_cleanup
+                    && let Ok(log) = TestRunStore.fixture_log(
+                        &self.current,
+                        &["scratch", &observation.cleanup],
+                        self.context.caller_uid,
+                        self.gid,
+                    )
+                {
+                    observation.write_log(log);
+                }
             }
         }
         for (_, slot) in slots {
@@ -700,6 +777,7 @@ impl DatabasePool {
         gid: u32,
         scope: &str,
         cancelled: Arc<AtomicBool>,
+        observation: Arc<Mutex<DatabaseIncident>>,
         log: Log,
     ) -> Result<SharedDatabase, String> {
         if cancelled.load(Ordering::Acquire) {
@@ -752,6 +830,10 @@ impl DatabasePool {
                     }
                     PostgresStorage::Disk => Vec::new(),
                 },
+                // Concurrent maintenance can require several 32 MiB dynamic
+                // segments even when the data volume has ample free space.
+                parallel_postgres: spec.storage == PostgresStorage::Disk
+                    && spec.max_connections.is_some_and(|limit| limit > 100),
                 command: match spec.max_connections {
                     Some(limit) => vec![
                         "postgres".into(),
@@ -765,6 +847,11 @@ impl DatabasePool {
         )?;
         let container = ownership.id().clone();
         let mut database = SharedDatabase {
+            monitor: Some(Monitor::start(
+                self.docker.clone(),
+                container.clone(),
+                observation,
+            )),
             container: Some(ownership),
             environment: BTreeMap::new(),
         };
@@ -783,16 +870,23 @@ impl DatabasePool {
             )
             .is_err()
         {
+            // A server can time out while still running, without an exit
+            // diagnostic. Preserve the existing private setup log as well.
             if let Ok(invocation) = DockerInvocation::new(
                 vec!["logs".into(), container.as_str().into()],
                 Duration::from_secs(30),
             ) {
                 let _ = self.docker.invoke(invocation.with_output_log(log));
             }
-            return Err("shared database did not become ready; inspect setup diagnostics".into());
+            return Err(
+                "shared database did not become ready; inspect setup diagnostics and the cleanup observation".into(),
+            );
         }
         if cancelled.load(Ordering::Acquire) {
             return Err("shared database setup cancelled".into());
+        }
+        if let Some(monitor) = &database.monitor {
+            monitor.ready();
         }
         database.environment = BTreeMap::from([
             ("PGHOST".into(), "127.0.0.1".into()),
@@ -1086,6 +1180,7 @@ impl DatabasePool {
                 ]),
                 publish: vec!["127.0.0.1::5432".into()],
                 tmpfs: vec!["/var/lib/postgresql/data:rw,size=1g,mode=0700".into()],
+                parallel_postgres: false,
                 command: Vec::new(),
                 retain_on_failure: true,
             },

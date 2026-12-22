@@ -111,5 +111,8 @@
   "moreProjects": "Več projektov",
   "noProjects": "Ni razpoložljivih projektov.",
   "loadingProjects": "Nalaganje projektov…",
-  "destination_storage": "Shramba"
+  "destination_storage": "Shramba",
+  "allTrees": "Vse delovne kopije",
+  "findTree": "Poišči delovno kopijo",
+  "noMatchingTrees": "Ni ujemajočih se delovnih kopij."
 }

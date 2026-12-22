@@ -111,5 +111,8 @@
   "moreProjects": "Daugiau projektų",
   "noProjects": "Nėra prieinamų projektų.",
   "loadingProjects": "Įkeliami projektai…",
-  "destination_storage": "Saugyklos vieta"
+  "destination_storage": "Saugyklos vieta",
+  "allTrees": "Visos darbinės kopijos",
+  "findTree": "Ieškoti darbinės kopijos",
+  "noMatchingTrees": "Nerasta atitinkančių darbinių kopijų."
 }

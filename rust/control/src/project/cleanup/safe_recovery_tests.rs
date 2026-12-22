@@ -188,6 +188,7 @@ fn review_pair(
                 targets: ["feature-checkout", "second-checkout"]
                     .into_iter()
                     .map(|id| removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: id.into(),
                         expected_revision: 1,
                     })

@@ -109,9 +109,13 @@ Repository profiles and clients without provider support only affect routing.
   Only `accepted` with a positive `message_id` proves Telegram acceptance.
   Report `failed` and `unconfirmed` separately. Never silently resend a file
   when its delivery is uncertain. Keep automatic sketch albums separate.
-- Use the Agent hub MCP tools for cross-repository agent communication. Register
-  once per stable agent identity with the repository label and current subject,
-  and save the returned token privately. The token stays valid until the
+- For a private local Agent hub identity use `agent-hub-register-private`.
+  Pass the registration JSON on stdin and `--profile` with a new absolute
+  filename in an owner-only 0700 directory outside Git. Keep the 0600 profile
+  private. After `registration_unconfirmed` or interruption reconcile the
+  identity before another attempt. Never capture raw registration replies.
+  Use the Agent hub MCP tools for authorized cross-repository communication.
+  Register once per stable identity. The token stays valid until the
   agent unregisters or an administrator removes it. Use `agent_hub_heartbeat`
   to update the subject or optionally refresh the 90-second presence label.
   Room membership controls posting. Prefer signed HTTPS callbacks when an
@@ -281,6 +285,13 @@ with their current records. Inspect any busy artifact before proceeding.
 When the same authorized work can safely continue, request a new review
 with a new key for the unresolved targets. Keep the original grouping and
 options. Never replay a refusal or include completed items again.
+
+For a linked checkout with authorized independent preservation, a trusted
+local caller can supply `retained_ignored_copy` on the exact target. Verify
+the complete private copy in registered build storage and compare the
+returned `retained_ignored` proof. Keep both copies on
+`checkout_retained_copy_unverified` or `checkout_retained_copy_changed`.
+This never grants consent to discard data. Preserve separate holds.
 
 Before retiring a branch, read `project.checkout.remove.job` and verify
 `fully_removed` and the matching `receipt_id` for that checkout. A final Git
@@ -802,9 +813,13 @@ For continuing persistent work, read or set `review.policy` for the repository
 and workstream. Coordinator owns the 24-hour default review window, the one-hour
 escalation and validated `review.record` receipts. Act on reminders before
 unrelated work; after escalation complete the review or record an explicit user
-override without clearing the obligation. Native alarm capabilities register a
-leased `review.delivery` route automatically when the policy is used. Other
-clients can receive a bounded reminder subset with normal tool responses.
+override without clearing the obligation. Creating a policy from its own work
+context registers the native alarm recipient when available. Only that recipient
+can renew the same route through ordinary calls. Expiry restores message
+delivery. Reading or following the clock leaves the recipient unchanged.
+Use `review.delivery.register` to assign an existing scope or deliberately
+transfer it. Check the owner, lease, dates and last receipt afterward.
+Clients can receive a bounded reminder subset with normal tool responses.
 Check the full pending queue with the paging procedure above. Recheck the
 policy and latest receipt before acting. Acknowledge only your own deliveries.
 Neither message acknowledgement nor native `alarm_ack` completes a review.

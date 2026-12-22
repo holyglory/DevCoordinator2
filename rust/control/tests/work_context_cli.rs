@@ -136,3 +136,6 @@ async fn native_alarm_activation_is_acknowledged_before_registration_or_falls_ba
         assert_eq!(marker.exists(), !acknowledge);
     }
 }
+
+#[path = "work_context_cli/private_registration.rs"]
+mod private_registration;

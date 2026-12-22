@@ -65,6 +65,7 @@ pub mod sketch_wake;
 pub mod sketches;
 mod socket_endpoint;
 pub mod storage;
+mod supervised;
 pub mod systemd;
 pub mod telegram;
 pub mod test_admission;

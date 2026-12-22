@@ -28,9 +28,17 @@ pub(super) fn groups(
     records: &[Record],
     atomic: bool,
     reviewed_membership: bool,
+    targets: &[super::lifecycle::BoundCheckout],
 ) -> Vec<Vec<usize>> {
     if atomic {
         return vec![(0..records.len()).collect()];
+    }
+    let mut owners = BTreeMap::new();
+    for target in targets {
+        owners.insert(&target.artifact_id, &target.artifact_id);
+        for output in target.selected_outputs() {
+            owners.insert(&output.id, &target.artifact_id);
+        }
     }
     let mut groups = Vec::new();
     let mut visited = vec![false; records.len()];
@@ -44,7 +52,10 @@ pub(super) fn groups(
         while cursor < group.len() {
             let item = &records[group[cursor]];
             for (index, other) in records.iter().enumerate() {
-                if !visited[index] && coupled(item, other, reviewed_membership) {
+                let same_checkout = owners
+                    .get(&item.artifact.artifact_id)
+                    .is_some_and(|id| owners.get(&other.artifact.artifact_id) == Some(id));
+                if !visited[index] && (same_checkout || coupled(item, other, reviewed_membership)) {
                     visited[index] = true;
                     group.push(index);
                 }
@@ -66,7 +77,7 @@ pub(super) fn held_code(atomic: bool) -> &'static str {
 }
 
 pub(super) fn mark_held_groups(records: &[Record], items: &mut [api::PlanItem], atomic: bool) {
-    for group in groups(records, atomic, false) {
+    for group in groups(records, atomic, false, &[]) {
         if group.iter().any(|i| items[*i].requires_revalidation)
             && group.iter().any(|i| !disposable_storage(&records[*i]))
         {
@@ -162,6 +173,11 @@ impl StoredPlan {
         let ids = self
             .records
             .iter()
+            .filter(|record| {
+                self.checkout_removal
+                    .as_ref()
+                    .is_none_or(|data| data.output(&record.artifact.artifact_id).is_some())
+            })
             .map(|record| &record.artifact.artifact_id)
             .collect::<Vec<_>>();
         let mut query=c.prepare(
@@ -185,9 +201,14 @@ impl StoredPlan {
     }
 
     pub(super) fn require_owners(&self, c: &Connection) -> Result<(), DatabaseError> {
-        if self.local_uid.is_some()
-            && self.checkout_removal.is_none()
-            && (self.storage_witnesses.len() != self.records.len()
+        let expected = self.records.len().saturating_sub(
+            self.checkout_removal
+                .as_ref()
+                .map_or(0, |d| d.targets.len()),
+        );
+        if expected > 0
+            && (self.local_uid.is_some() || self.checkout_removal.is_some())
+            && (self.storage_witnesses.len() != expected
                 || self.ownership_witnesses(c)? != self.storage_witnesses)
         {
             return Err(DatabaseError::Domain(conflict("artifact_changed")));
@@ -201,7 +222,11 @@ impl StoredPlan {
                 .iter()
                 .all(|target| target.independent || target.member.is_some())
         });
-        groups(&self.records, atomic, reviewed)
+        let targets = self
+            .checkout_removal
+            .as_ref()
+            .map_or(&[][..], |d| d.targets.as_slice());
+        groups(&self.records, atomic, reviewed, targets)
     }
 
     pub(super) fn independent_groups(&self) -> bool {
@@ -224,8 +249,12 @@ impl StoredPlan {
             if !self.public.items[*i].blockers.is_empty() {
                 return false;
             }
-            if let Some(data) = &self.checkout_removal {
-                let target = &data.targets[*i];
+            if let Some(target) = self
+                .checkout_removal
+                .as_ref()
+                .and_then(|d| d.targets.get(*i))
+            {
+                let data = self.checkout_removal.as_ref().expect("checked target");
                 let effect = &target.observed;
                 !target.data_loss_approved
                     && !self.records[*i].artifact.protected
@@ -267,7 +296,10 @@ impl StoredPlan {
         });
         let checkout_removal = self.checkout_removal.as_ref().map(|data| {
             let mut selected = data.clone();
-            selected.targets = indices.iter().map(|i| data.targets[*i].clone()).collect();
+            selected.targets = indices
+                .iter()
+                .filter_map(|i| data.targets.get(*i).cloned())
+                .collect();
             selected
         });
         let storage_witnesses = records
