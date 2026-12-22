@@ -719,6 +719,12 @@ already establishes an unfinished outcome. Record it when decided:
   Use `test.scratch.hold` with checkout path, failed run ID and `until_ms`
   within 24 hours to keep diagnostics across cleanup. While held, do new
   work in another checkout. Release that exact run with `until_ms: 0`.
+  For `test.scratch.retention.retire_aged`, select only the exact old
+  outputs reviewed for that checkout and terminal run. A whole directory
+  requires its own independent data decision, original consent, complete
+  manifest and verified producer. Never infer ownership from a name or
+  run a fixture to inspect it. Preserve a hold or interrupted staging
+  record and inspect the same selection before any further action.
 
   `delivery.json` is a separate small file inside the retained artifact. It
   must match the `Verification` contract: source and observed file digests,

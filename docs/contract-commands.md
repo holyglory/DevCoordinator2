@@ -497,11 +497,32 @@ the result identifies its private recovery directory beneath `.devcoordinator/te
 A separately reviewed directory can be selected with `files: []` and
 `directory: {"name": "...", "decision_id": "..."}`. The current run must have
 one native Python pytest check. Its plan, report, history and producing
-`tests/conftest.py` must match the independent review. Supported directories
-are the pytest user temporary directory and the `airfoilfoam-tests-` directory
-created by that fixture. Each call stages one complete directory on the same
-filesystem. It checks the full content and link manifest before and after the
-rename. Changes, external links, active or protected runs preserve the data.
+fixture must match the independent review. For a check invoking
+`.venv/bin/python -m pytest <suite>/<test>` at the checkout root, the first
+component of the selected test path identifies the suite. The verifier
+inspects the recorded `<suite>/conftest.py` without executing it.
+Use one relative path. The only supported arguments after it are `-q`,
+`-v`, `-vv`, `-s`, `-x`, `--quiet`, `--verbose`, `--disable-warnings`,
+`--tb=short`, `--tb=long` and `--tb=no`. A check that sets `PYTEST_ADDOPTS`,
+`PYTEST_PLUGINS`, `PYTHONPATH`, `TMPDIR`, `TEMP` or `TMP` leaves the
+selection on hold.
+
+For either kind of directory, the reviewed fixture must have an explicit
+`import tempfile` and an unambiguous module-level
+assignment such as `work = tempfile.mkdtemp(prefix="sample-")`. Use a literal
+prefix of ASCII letters, digits, underscores or hyphens with at least one
+letter or digit. Comments, quoted code and computed prefixes supply no proof.
+
+The prefix `pytest-of-` is reserved for pytest. Its user directory must
+belong to the running account and match the pytest directory structure.
+A fixture-created directory must match the declared prefix followed by
+eight lowercase ASCII letters, digits or underscores. Only directories
+may appear at the top level of that tree. Hidden and protected paths stay
+in place.
+
+Each call stages one complete directory on the same filesystem and rechecks
+the producer and full content and link manifest after the rename. Changes,
+external links and active or protected runs preserve the data.
 An interrupted staging directory is reported again when the same selection
 is retried.
 

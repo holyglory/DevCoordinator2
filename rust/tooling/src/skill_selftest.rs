@@ -102,6 +102,7 @@ pub fn validate_dev_coordinator_contract(
             "test.retry",
             "test.wait",
             "test.admission.wait",
+            "test.scratch.retention.retire_aged",
             "replace_run_id",
             "fresh_from_run_id",
             "config_diagnostics",
@@ -516,6 +517,25 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             (&["repository_id", "message_id"], &["message"])
         }
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
+        "test.scratch.retention.retire_aged" => (
+            &[
+                "path",
+                "run_id",
+                "worktree",
+                "scratch",
+                "summary_sha256",
+                "finished_before_ms",
+                "files",
+                "directory",
+            ],
+            &[
+                "worktree_id",
+                "run_id",
+                "files",
+                "directory",
+                "recovery_directory",
+            ],
+        ),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.checkout.remove.job" => {
             (&["project_id", "job_id"], &["job", "targets", "plan_id"])
@@ -534,6 +554,18 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if name == "test.scratch.retention.retire_aged" {
+        let selection = &observed["inputSchema"]["$defs"]["ReviewedScratchDirectory"];
+        for field in ["name", "decision_id"] {
+            if selection["properties"].get(field).is_none()
+                || !selection["required"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|key| key == field))
+            {
+                return Err(format!("{name} needs a required directory {field}"));
             }
         }
     }
@@ -776,6 +808,7 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "deployment.start",
     "test.start",
     "test.retry",
+    "test.scratch.retention.retire_aged",
     "test.capacity.preview",
     "test.capacity.get",
     "test.status",
@@ -918,7 +951,8 @@ mod tests {
         let help = vec![
             (
                 vec![],
-                "call operations schema mcp materialize emit-event".to_owned(),
+                "call operations schema mcp agent-hub-register-private materialize emit-event"
+                    .to_owned(),
             ),
             (
                 vec!["call"],
@@ -941,6 +975,13 @@ mod tests {
         assert_eq!(
             validate_dev_coordinator_contract(root, &help).unwrap()["ok"],
             true
+        );
+        let mut missing = help.clone();
+        missing[0].1 = missing[0].1.replace("agent-hub-register-private", "");
+        assert!(
+            validate_dev_coordinator_contract(root, &missing)
+                .unwrap_err()
+                .contains("agent-hub-register-private")
         );
         let mut missing = help.clone();
         missing
@@ -981,6 +1022,7 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "test.scratch.retention.retire_aged" => ("outputSchema", "recovery_directory"),
                 "test.artifact.catalog" => ("outputSchema", "run_status"),
                 "deployment.start" => ("inputSchema", "component"),
                 "deployment.status" => ("outputSchema", "route_component"),
@@ -1039,6 +1081,7 @@ mod tests {
         }
         for required in [
             "execution.release",
+            "test.scratch.retention.retire_aged",
             "exact_output_files",
             "output_files",
             "hold_for_review",
@@ -1112,6 +1155,19 @@ mod tests {
                 validate_dev_coordinator_contract(temporary.path(), &help)
                     .unwrap_err()
                     .contains(required)
+            );
+        }
+        for field in ["name", "decision_id"] {
+            let operation = "test.scratch.retention.retire_aged";
+            let mut schema = devcoordinator2_api::operation_schema(operation).unwrap();
+            schema["inputSchema"]["$defs"]["ReviewedScratchDirectory"]["required"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|key| key != field);
+            assert!(
+                check_recovery_schema(operation, &schema)
+                    .unwrap_err()
+                    .contains(field)
             );
         }
         for (name, definition, field) in [

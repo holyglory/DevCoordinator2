@@ -231,13 +231,16 @@ its recovery history. Those commits require the same explicit loss approval.
 For linked worktrees, the review distinguishes their private history from the
 shared Git history that remains available in other copies.
 
-Checkout review recognizes the original public Console authentication
-translations from commit `8a2927a`. The complete version-1 manifest and all
-47 `console/locales/<locale>/auth.json` files must match the reviewed paths
-and bytes in the published commit, Git index and working copy. A missing,
-modified, linked or unverified file invalidates the proof. Other `auth.json`
-files remain protected even when committed. This exception only applies to
-reviewed checkout removal. It grants no automatic cleanup permission.
+Checkout review can recognize a complete, independently reviewed public
+bundle in any safe directory. For example, the original public sign-in
+translations from commit `8a2927a` include one manifest and 47
+`<locale>/auth.json` files. Moving the entire bundle keeps its relative
+names and bytes intact. The verifier compares the published Git objects
+and index with a trusted inventory before reading the matching blobs. It
+then checks their content and every working file. A missing, extra,
+changed, linked or unverified member invalidates the proof. Private paths
+and unrelated `auth.json` files remain protected even when committed.
+These checks apply only to reviewed checkout removal.
 
 When an unrelated branch advances during review, you can still remove a
 single linked checkout. Submit just its registered worktree ID and revision
@@ -535,14 +538,27 @@ checkout does not complete its unfinished development outcome. Lifecycle history
 remains in Coordinator; cleanup does not create whole-checkout archives or
 remote archive tags.
 
-Checkout removal distinguishes committed public frontend source from private
-message history. Exact App Router source files and locale catalogs in the
-frontend layout, including its retired source layout, must match both HEAD and
-the stage-zero index. The opened working files are independently hashed, so a
-clean status or an index masking flag cannot hide private changes. Directory
-permissions to traverse this source never exempt untracked files or private
-inboxes. The same proof is freshly checked before removal and its exact files
-are checked again by the native deletion engine.
+Checkout removal distinguishes published application source from private
+message history. App Router files, accompanying stylesheets and locale
+catalogs must match both HEAD and the stage-zero index. A stylesheet needs
+a verified route in its own directory. Catalogs must be bounded,
+non-executable JSON objects with unique message identifiers and string
+values. Private message records and credential fields stay protected.
+
+Standalone `locales/messages/<locale>.json` catalogs require namespaced
+identifiers. In `messages/<locale>/<module>.json` the module supplies the
+namespace. A package with these modules needs a verified App Router source
+or independent evidence of localization. For the latter, compare the same
+module in the same package across at least two different languages. The
+complete key sets must match and the decoded translations must differ.
+Regional variants of a single language, reformatted copies and unrelated
+packages cannot establish that proof. A lone module without a verified
+route stays protected, regardless of the package name.
+
+The verifier independently hashes the opened working files. An index
+masking flag cannot hide changed bytes. Permission to traverse a source
+directory never exempts untracked files or private inboxes. The native
+removal operation checks the proof again before deleting the files.
 
 The repository-root `.npmrc` has one separate narrow source classification: a
 fully parsed file containing only unique `auto-install-peers` and
@@ -618,7 +634,14 @@ Rejected prepares remove only their own unused, identity-bound evidence. An
 uncertain database response retains evidence for the exact request's idempotent
 retry, so a successfully committed plan cannot lose its recovery proof.
 
-The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
+The copy operation uses generation-bearing file handles, full process and
+mount inspection, and readable ACLs and extended attributes. Run it from the
+trusted local host. A process can exit after the first check while the
+kernel still lists it. If its mount namespace disappears, the Coordinator
+rechecks the process. A confirmed exit lets inspection continue. A live
+process with an unreadable namespace, a permission failure or ambiguous
+evidence still blocks retirement. A missing prerequisite keeps the original
+or the verified copy available for recovery.
 
 Relocation waits up to two minutes for Git's complete native worktree inventory.
 This observation can take tens of seconds in a repository with hundreds of
