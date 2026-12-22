@@ -13259,6 +13259,11 @@
           "ProjectSummary": {
             "additionalProperties": false,
             "properties": {
+              "bare_worktree_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "branch_count": {
                 "format": "uint32",
                 "minimum": 0,
@@ -13398,6 +13403,65 @@
       "name": "project.status",
       "outputSchema": {
         "$defs": {
+          "BareWorktree": {
+            "additionalProperties": false,
+            "description": "A project accounting observation. This type carries no execution identity,\ncleanup permission, branch-retirement reference or synthetic main checkout.",
+            "properties": {
+              "allocated_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "git_common_dir": {
+                "type": "string"
+              },
+              "git_store_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "head": {
+                "type": "string"
+              },
+              "observed_at": {
+                "type": "string"
+              },
+              "original_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "git_common_dir",
+              "head",
+              "observed_at"
+            ],
+            "type": "object"
+          },
           "Branch": {
             "additionalProperties": false,
             "properties": {
@@ -13913,6 +13977,11 @@
           "ProjectSummary": {
             "additionalProperties": false,
             "properties": {
+              "bare_worktree_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "branch_count": {
                 "format": "uint32",
                 "minimum": 0,
@@ -14158,6 +14227,12 @@
           "activity": {
             "items": {
               "$ref": "#/$defs/Event"
+            },
+            "type": "array"
+          },
+          "bare_worktrees": {
+            "items": {
+              "$ref": "#/$defs/BareWorktree"
             },
             "type": "array"
           },
@@ -14268,6 +14343,17 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "after_worktree_id": {
+            "description": "Continue a single requested repository using its last worktree ID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_worktrees": {
+            "description": "Also return the authorized physical repositories and their registered worktrees.",
+            "type": "boolean"
+          },
           "repository_ids": {
             "items": {
               "type": "string"
@@ -14288,6 +14374,17 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "after_worktree_id": {
+                "description": "Continue a single requested repository using its last worktree ID.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "include_worktrees": {
+                "description": "Also return the authorized physical repositories and their registered worktrees.",
+                "type": "boolean"
+              },
               "repository_ids": {
                 "items": {
                   "type": "string"
@@ -14308,6 +14405,15 @@
       "name": "project.context",
       "outputSchema": {
         "$defs": {
+          "AccessRole": {
+            "enum": [
+              "access",
+              "viewer",
+              "operator",
+              "administrator"
+            ],
+            "type": "string"
+          },
           "Membership": {
             "additionalProperties": false,
             "properties": {
@@ -14335,6 +14441,43 @@
               "source_repository_id"
             ],
             "type": "object"
+          },
+          "RepositoryContext": {
+            "additionalProperties": false,
+            "description": "Path-free registry facts. Grouping never transfers a grant or usage.",
+            "properties": {
+              "access_role": {
+                "$ref": "#/$defs/AccessRole",
+                "description": "Effective repository scope. Each operation still enforces its own grants."
+              },
+              "next_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parent_repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "worktree_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "repository_id",
+              "access_role",
+              "worktree_ids"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -14343,6 +14486,12 @@
           "memberships": {
             "items": {
               "$ref": "#/$defs/Membership"
+            },
+            "type": "array"
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/$defs/RepositoryContext"
             },
             "type": "array"
           }
@@ -14378,6 +14527,26 @@
       "description": "Create or configure explicit project sources, clones and roots.",
       "inputSchema": {
         "$defs": {
+          "BareWorktreeInput": {
+            "additionalProperties": false,
+            "properties": {
+              "original_path": {
+                "description": "Earlier lookup path retained for existing consumers.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "Physical working copy under a configured project root.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
           "RepositoryInput": {
             "additionalProperties": false,
             "properties": {
@@ -14441,6 +14610,13 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "bare_worktrees": {
+            "description": "Explicit non-executing observations. Omission retains earlier entries.",
+            "items": {
+              "$ref": "#/$defs/BareWorktreeInput"
+            },
+            "type": "array"
+          },
           "expected_revision": {
             "format": "uint32",
             "minimum": 0,
@@ -14487,6 +14663,26 @@
         {
           "inputSchema": {
             "$defs": {
+              "BareWorktreeInput": {
+                "additionalProperties": false,
+                "properties": {
+                  "original_path": {
+                    "description": "Earlier lookup path retained for existing consumers.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "path": {
+                    "description": "Physical working copy under a configured project root.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              },
               "RepositoryInput": {
                 "additionalProperties": false,
                 "properties": {
@@ -14550,6 +14746,13 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "bare_worktrees": {
+                "description": "Explicit non-executing observations. Omission retains earlier entries.",
+                "items": {
+                  "$ref": "#/$defs/BareWorktreeInput"
+                },
+                "type": "array"
+              },
               "expected_revision": {
                 "format": "uint32",
                 "minimum": 0,
@@ -14598,6 +14801,65 @@
       "name": "project.configure",
       "outputSchema": {
         "$defs": {
+          "BareWorktree": {
+            "additionalProperties": false,
+            "description": "A project accounting observation. This type carries no execution identity,\ncleanup permission, branch-retirement reference or synthetic main checkout.",
+            "properties": {
+              "allocated_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "git_common_dir": {
+                "type": "string"
+              },
+              "git_store_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "head": {
+                "type": "string"
+              },
+              "observed_at": {
+                "type": "string"
+              },
+              "original_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "git_common_dir",
+              "head",
+              "observed_at"
+            ],
+            "type": "object"
+          },
           "Branch": {
             "additionalProperties": false,
             "properties": {
@@ -15113,6 +15375,11 @@
           "ProjectSummary": {
             "additionalProperties": false,
             "properties": {
+              "bare_worktree_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "branch_count": {
                 "format": "uint32",
                 "minimum": 0,
@@ -15358,6 +15625,12 @@
           "activity": {
             "items": {
               "$ref": "#/$defs/Event"
+            },
+            "type": "array"
+          },
+          "bare_worktrees": {
+            "items": {
+              "$ref": "#/$defs/BareWorktree"
             },
             "type": "array"
           },
@@ -19397,6 +19670,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "retained_ignored_copy": {
+                "description": "Trusted local review of an existing private copy under the registered\nbuild root. This is an opaque 32-character lowercase hex ID, never a path.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "worktree_id": {
                 "type": "string"
               }
@@ -19461,6 +19741,13 @@
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "retained_ignored_copy": {
+                    "description": "Trusted local review of an existing private copy under the registered\nbuild root. This is an opaque 32-character lowercase hex ID, never a path.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "worktree_id": {
                     "type": "string"
@@ -19534,12 +19821,79 @@
             ],
             "type": "string"
           },
+          "ArtifactDisposition": {
+            "oneOf": [
+              {
+                "const": "remove",
+                "description": "An explicitly and exclusively owned build in a project build root.",
+                "type": "string"
+              },
+              {
+                "const": "remove_with_checkout",
+                "description": "The checkout directory already contains this allocation.",
+                "type": "string"
+              },
+              {
+                "const": "retain",
+                "description": "Separate data whose deletion this review does not authorize.",
+                "type": "string"
+              }
+            ]
+          },
+          "CheckoutArtifact": {
+            "additionalProperties": false,
+            "properties": {
+              "allocated_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "artifact_id": {
+                "type": "string"
+              },
+              "blockers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "disposition": {
+                "$ref": "#/$defs/ArtifactDisposition"
+              },
+              "kind": {
+                "$ref": "#/$defs/Kind"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "artifact_id",
+              "revision",
+              "kind",
+              "disposition",
+              "blockers"
+            ],
+            "type": "object"
+          },
           "CheckoutEffect": {
             "additionalProperties": false,
             "properties": {
               "active_uses": {
                 "items": {
                   "type": "string"
+                },
+                "type": "array"
+              },
+              "artifacts": {
+                "description": "Empty for historical reviews. No missing item authorizes deletion.",
+                "items": {
+                  "$ref": "#/$defs/CheckoutArtifact"
                 },
                 "type": "array"
               },
@@ -19631,7 +19985,7 @@
               },
               "retained_external_artifacts": {
                 "default": 0,
-                "description": "External outputs survive this exact-checkout operation. Ownership of an\nassociation does not itself authorize deleting a different path.",
+                "description": "Count only external allocations left in place by this review.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -19643,6 +19997,16 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "retained_ignored": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RetainedIgnored"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "revision": {
@@ -19981,6 +20345,24 @@
             ],
             "type": "string"
           },
+          "Kind": {
+            "enum": [
+              "container",
+              "image",
+              "build_cache",
+              "network",
+              "volume",
+              "mount",
+              "backing_directory",
+              "build_output",
+              "dependency_cache",
+              "worktree",
+              "backup",
+              "evidence",
+              "unknown"
+            ],
+            "type": "string"
+          },
           "RecoveryOption": {
             "additionalProperties": false,
             "properties": {
@@ -20116,6 +20498,35 @@
               "requires_approval",
               "ready",
               "effect"
+            ],
+            "type": "object"
+          },
+          "RetainedIgnored": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "copy_id": {
+                "type": "string"
+              },
+              "files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fingerprint": {
+                "description": "Scope, identities, metadata and contents verified on both sides.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "copy_id",
+              "files",
+              "bytes",
+              "fingerprint"
             ],
             "type": "object"
           },
@@ -20391,12 +20802,79 @@
             ],
             "type": "string"
           },
+          "ArtifactDisposition": {
+            "oneOf": [
+              {
+                "const": "remove",
+                "description": "An explicitly and exclusively owned build in a project build root.",
+                "type": "string"
+              },
+              {
+                "const": "remove_with_checkout",
+                "description": "The checkout directory already contains this allocation.",
+                "type": "string"
+              },
+              {
+                "const": "retain",
+                "description": "Separate data whose deletion this review does not authorize.",
+                "type": "string"
+              }
+            ]
+          },
+          "CheckoutArtifact": {
+            "additionalProperties": false,
+            "properties": {
+              "allocated_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "artifact_id": {
+                "type": "string"
+              },
+              "blockers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "disposition": {
+                "$ref": "#/$defs/ArtifactDisposition"
+              },
+              "kind": {
+                "$ref": "#/$defs/Kind"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "artifact_id",
+              "revision",
+              "kind",
+              "disposition",
+              "blockers"
+            ],
+            "type": "object"
+          },
           "CheckoutEffect": {
             "additionalProperties": false,
             "properties": {
               "active_uses": {
                 "items": {
                   "type": "string"
+                },
+                "type": "array"
+              },
+              "artifacts": {
+                "description": "Empty for historical reviews. No missing item authorizes deletion.",
+                "items": {
+                  "$ref": "#/$defs/CheckoutArtifact"
                 },
                 "type": "array"
               },
@@ -20488,7 +20966,7 @@
               },
               "retained_external_artifacts": {
                 "default": 0,
-                "description": "External outputs survive this exact-checkout operation. Ownership of an\nassociation does not itself authorize deleting a different path.",
+                "description": "Count only external allocations left in place by this review.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -20500,6 +20978,16 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "retained_ignored": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RetainedIgnored"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "revision": {
@@ -20838,6 +21326,24 @@
             ],
             "type": "string"
           },
+          "Kind": {
+            "enum": [
+              "container",
+              "image",
+              "build_cache",
+              "network",
+              "volume",
+              "mount",
+              "backing_directory",
+              "build_output",
+              "dependency_cache",
+              "worktree",
+              "backup",
+              "evidence",
+              "unknown"
+            ],
+            "type": "string"
+          },
           "RecoveryOption": {
             "additionalProperties": false,
             "properties": {
@@ -20973,6 +21479,35 @@
               "requires_approval",
               "ready",
               "effect"
+            ],
+            "type": "object"
+          },
+          "RetainedIgnored": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "copy_id": {
+                "type": "string"
+              },
+              "files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fingerprint": {
+                "description": "Scope, identities, metadata and contents verified on both sides.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "copy_id",
+              "files",
+              "bytes",
+              "fingerprint"
             ],
             "type": "object"
           },
@@ -21248,12 +21783,79 @@
             ],
             "type": "string"
           },
+          "ArtifactDisposition": {
+            "oneOf": [
+              {
+                "const": "remove",
+                "description": "An explicitly and exclusively owned build in a project build root.",
+                "type": "string"
+              },
+              {
+                "const": "remove_with_checkout",
+                "description": "The checkout directory already contains this allocation.",
+                "type": "string"
+              },
+              {
+                "const": "retain",
+                "description": "Separate data whose deletion this review does not authorize.",
+                "type": "string"
+              }
+            ]
+          },
+          "CheckoutArtifact": {
+            "additionalProperties": false,
+            "properties": {
+              "allocated_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "artifact_id": {
+                "type": "string"
+              },
+              "blockers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "disposition": {
+                "$ref": "#/$defs/ArtifactDisposition"
+              },
+              "kind": {
+                "$ref": "#/$defs/Kind"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "artifact_id",
+              "revision",
+              "kind",
+              "disposition",
+              "blockers"
+            ],
+            "type": "object"
+          },
           "CheckoutEffect": {
             "additionalProperties": false,
             "properties": {
               "active_uses": {
                 "items": {
                   "type": "string"
+                },
+                "type": "array"
+              },
+              "artifacts": {
+                "description": "Empty for historical reviews. No missing item authorizes deletion.",
+                "items": {
+                  "$ref": "#/$defs/CheckoutArtifact"
                 },
                 "type": "array"
               },
@@ -21345,7 +21947,7 @@
               },
               "retained_external_artifacts": {
                 "default": 0,
-                "description": "External outputs survive this exact-checkout operation. Ownership of an\nassociation does not itself authorize deleting a different path.",
+                "description": "Count only external allocations left in place by this review.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -21357,6 +21959,16 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "retained_ignored": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RetainedIgnored"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "revision": {
@@ -21695,6 +22307,24 @@
             ],
             "type": "string"
           },
+          "Kind": {
+            "enum": [
+              "container",
+              "image",
+              "build_cache",
+              "network",
+              "volume",
+              "mount",
+              "backing_directory",
+              "build_output",
+              "dependency_cache",
+              "worktree",
+              "backup",
+              "evidence",
+              "unknown"
+            ],
+            "type": "string"
+          },
           "RecoveryOption": {
             "additionalProperties": false,
             "properties": {
@@ -21830,6 +22460,35 @@
               "requires_approval",
               "ready",
               "effect"
+            ],
+            "type": "object"
+          },
+          "RetainedIgnored": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "copy_id": {
+                "type": "string"
+              },
+              "files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fingerprint": {
+                "description": "Scope, identities, metadata and contents verified on both sides.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "copy_id",
+              "files",
+              "bytes",
+              "fingerprint"
             ],
             "type": "object"
           },
@@ -26536,6 +27195,11 @@
                 "default": false,
                 "type": "boolean"
               },
+              "verified_transport_return": {
+                "default": false,
+                "description": "False for older workers and peers without the verified ticket protocol.",
+                "type": "boolean"
+              },
               "version": {
                 "format": "uint32",
                 "minimum": 0,
@@ -27332,6 +27996,11 @@
               },
               "transport_claims": {
                 "default": false,
+                "type": "boolean"
+              },
+              "verified_transport_return": {
+                "default": false,
+                "description": "False for older workers and peers without the verified ticket protocol.",
                 "type": "boolean"
               },
               "version": {
@@ -28798,6 +29467,11 @@
                 "default": false,
                 "type": "boolean"
               },
+              "verified_transport_return": {
+                "default": false,
+                "description": "False for older workers and peers without the verified ticket protocol.",
+                "type": "boolean"
+              },
               "version": {
                 "format": "uint32",
                 "minimum": 0,
@@ -30200,6 +30874,10 @@
               },
               "role": {
                 "$ref": "#/$defs/RemoteRole"
+              },
+              "verified_return": {
+                "description": "Require authenticated handoff, receipt and independent workspace checks.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -49685,6 +50363,13 @@
                   "null"
                 ]
               },
+              "generation_source_worktree_id": {
+                "description": "Explicit registered candidate for the current generation, when proven.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "health": {
                 "type": [
                   "string",
@@ -49736,6 +50421,13 @@
               },
               "updated_at": {
                 "type": "string"
+              },
+              "worktree_id": {
+                "description": "Registered worktree that owns this managed deployment.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -50355,6 +51047,13 @@
               "null"
             ]
           },
+          "generation_source_worktree_id": {
+            "description": "Explicit registered candidate for the current generation, when proven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "health": {
             "type": [
               "string",
@@ -50477,6 +51176,13 @@
             ]
           },
           "verification_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Registered worktree that owns this managed deployment.",
             "type": [
               "string",
               "null"
@@ -50960,6 +51666,13 @@
                   "null"
                 ]
               },
+              "generation_source_worktree_id": {
+                "description": "Explicit registered candidate for the current generation, when proven.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "health": {
                 "type": [
                   "string",
@@ -51082,6 +51795,13 @@
                 ]
               },
               "verification_state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree_id": {
+                "description": "Registered worktree that owns this managed deployment.",
                 "type": [
                   "string",
                   "null"
@@ -52159,6 +52879,13 @@
               "null"
             ]
           },
+          "generation_source_worktree_id": {
+            "description": "Explicit registered candidate for the current generation, when proven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "health": {
             "type": [
               "string",
@@ -52281,6 +53008,13 @@
             ]
           },
           "verification_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Registered worktree that owns this managed deployment.",
             "type": [
               "string",
               "null"
@@ -52859,6 +53593,13 @@
               "null"
             ]
           },
+          "generation_source_worktree_id": {
+            "description": "Explicit registered candidate for the current generation, when proven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "health": {
             "type": [
               "string",
@@ -52981,6 +53722,13 @@
             ]
           },
           "verification_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Registered worktree that owns this managed deployment.",
             "type": [
               "string",
               "null"
@@ -53573,6 +54321,13 @@
               "null"
             ]
           },
+          "generation_source_worktree_id": {
+            "description": "Explicit registered candidate for the current generation, when proven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "health": {
             "type": [
               "string",
@@ -53695,6 +54450,13 @@
             ]
           },
           "verification_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Registered worktree that owns this managed deployment.",
             "type": [
               "string",
               "null"
@@ -54287,6 +55049,13 @@
               "null"
             ]
           },
+          "generation_source_worktree_id": {
+            "description": "Explicit registered candidate for the current generation, when proven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "health": {
             "type": [
               "string",
@@ -54409,6 +55178,13 @@
             ]
           },
           "verification_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Registered worktree that owns this managed deployment.",
             "type": [
               "string",
               "null"
@@ -55001,6 +55777,13 @@
               "null"
             ]
           },
+          "generation_source_worktree_id": {
+            "description": "Explicit registered candidate for the current generation, when proven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "health": {
             "type": [
               "string",
@@ -55123,6 +55906,13 @@
             ]
           },
           "verification_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Registered worktree that owns this managed deployment.",
             "type": [
               "string",
               "null"
@@ -55786,6 +56576,13 @@
                   "null"
                 ]
               },
+              "generation_source_worktree_id": {
+                "description": "Explicit registered candidate for the current generation, when proven.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "health": {
                 "type": [
                   "string",
@@ -55843,6 +56640,13 @@
               },
               "updated_at": {
                 "type": "string"
+              },
+              "worktree_id": {
+                "description": "Registered worktree that owns this managed deployment.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -56622,6 +57426,13 @@
                   "null"
                 ]
               },
+              "generation_source_worktree_id": {
+                "description": "Explicit registered candidate for the current generation, when proven.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "health": {
                 "type": [
                   "string",
@@ -56673,6 +57484,13 @@
               },
               "updated_at": {
                 "type": "string"
+              },
+              "worktree_id": {
+                "description": "Registered worktree that owns this managed deployment.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
