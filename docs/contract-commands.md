@@ -1234,6 +1234,60 @@ act on and which results to report. After an interrupted turn, verify the
 effects before resending. The daemon never automatically repeats an
 instruction that could already have changed the host.
 
+### Sending private Telegram files
+
+Use the local client for an authorized communication to a linked private
+administrator. Confirm the destination with `telegram.list` and the current
+chat settings. Read one JSON object per item from private stdin with
+`devcoordinator2 telegram-send-file --params-file -`. Supply the positive
+`chat_id`, a new opaque `request_key` and a local regular file `path` without
+symlinks. Use 1–96 ASCII letters, digits, dots, underscores or hyphens in
+the key. Choose it before uploading so the result remains recoverable if
+the client disconnects. The client sends verified chunks. Only the local
+process reads the path. Never post passwords, tokens or private URLs.
+
+The optional outgoing `filename` must be a basename up to 160 UTF-8 bytes.
+The client infers `kind` from that name or the file basename. It sends
+JPEG and PNG as photos, MP3 and M4A as audio, MP4 as video, OGG, OGA and
+Opus as voice, GIF as animation and other files as documents. Use explicit
+`document` for any file when exact bytes matter, including unusual formats.
+Telegram can recompress images and enforces its own media rules.
+The optional `caption` is plain text up to 1024 UTF-16 units. Explicit
+`video_note` and `sticker` have no caption. This client accepts 1 byte
+through 50 MiB per file. Photos above 10 MiB default to documents.
+See the [Telegram Bot API](https://core.telegram.org/bots/api#sending-files)
+for supported formats and service limits.
+
+Direct agents on the trusted local transport can use the same operations.
+Keep the original caller identity and thread for every step.
+
+1. Call `agent.runtime.telegram.upload` with `chat_id`, `request_key`,
+   `filename`, `kind`, `bytes`, lowercase `sha256` and optional `caption`.
+   The same request recovers the current receipt. Changing the content,
+   destination or metadata under the same key is refused.
+2. Call `agent.runtime.telegram.chunk` with the key, `offset` equal to
+   `received`, and `base64` of the next 32768 bytes. Only the last part may
+   be shorter. Repeating an identical chunk during upload is safe.
+3. Call `agent.runtime.telegram.send` with `chat_id` and `request_key`.
+   This verifies the completed file and queues one send. Text callers
+   continue to supply `chat_id` and `text` and receive the existing empty
+   result. Ordinary uploads do not create design decisions or albums.
+4. Read `agent.runtime.telegram.status` with `request_key` for each item.
+   The receipt gives the key, `received` byte count, `state`, `message_id`
+   and `reason`. Resume `uploading` with the same input. Wait on `queued`
+   or `sending`. Only `accepted` and a positive message ID confirm that
+   Telegram accepted the file for the intended private chat. A read receipt
+   is unavailable. Investigate `failed` before an intentional new send.
+   Reconcile `unconfirmed` with the recipient before any new send. Retrying
+   the original key returns the existing outcome.
+
+The installation allows up to 100 active files and 512 MiB of reservations,
+subject to the shared outbox limit. Unfinished uploads and queued files
+expire after 24 hours. Terminal records are eligible for removal after 90
+days. Admission stops at 50,000 retained records. Never reuse an old key.
+The installation drops staged file bytes when the attempt ends. Private
+conversation history retains only the media kind and redacted caption.
+
 ### Reading the Telegram agent inbox during a turn
 
 The provider gets the incoming item automatically when idle. One provider

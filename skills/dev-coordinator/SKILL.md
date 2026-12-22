@@ -95,6 +95,20 @@ Repository profiles and clients without provider support only affect routing.
   once without it and deduplicate by ID. Leave other agents' messages alone.
   Claim an assigned pending message by ID and acknowledge it under your live
   claim after handling delivery. Keep the linked Plan task as a durable fallback.
+- For an authorized private Telegram file, confirm the linked administrator
+  and destination. Use `devcoordinator2 telegram-send-file --params-file -`
+  with private JSON containing `chat_id`, a unique opaque `request_key`
+  and local `path`. Include `caption`, `filename` or `kind` if needed.
+  Common images, audio and video use native media. Use `document` for
+  arbitrary files or to preserve exact bytes. Send each item separately.
+  Keep paths, bytes, captions and credentials out of ordinary logs.
+  The local client handles `agent.runtime.telegram.upload`, bounded
+  `agent.runtime.telegram.chunk` calls and `agent.runtime.telegram.send`.
+  Resume an interrupted upload with identical input. Check each
+  `agent.runtime.telegram.status` by its original key from the same sender.
+  Only `accepted` with a positive `message_id` proves Telegram acceptance.
+  Report `failed` and `unconfirmed` separately. Never silently resend a file
+  when its delivery is uncertain. Keep automatic sketch albums separate.
 - Use the Agent hub MCP tools for cross-repository agent communication. Register
   once per stable agent identity with the repository label and current subject,
   and save the returned token privately. The token stays valid until the
