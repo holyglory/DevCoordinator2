@@ -358,6 +358,44 @@ zero while the remaining build size is unknown. A failed, cancelled or
 partial removal cannot authorize retirement of an unfinished branch.
 A recreated output prevents confirmation even when its old receipt remains.
 
+## Preserving ignored files
+
+A trusted local caller on Linux can keep the ignored files from a linked
+checkout before requesting its removal. The copy must already exist and
+be independently readable. The review does not create, repair or delete it.
+This option covers at most 512 entries and 32 MiB per checkout.
+
+1. Resolve the physical repository, its execution owner, the exact checkout
+   and revision, and the project's single registered build root. Check the
+   Git head and all active uses. Keep primary, canonical and protected copies.
+2. From the checkout root, save the complete NUL-separated output of
+   `git ls-files --others --ignored --exclude-standard -z` in a private file
+   outside the checkout. Review each entry before copying. Stop for credentials,
+   live data, mounts, nested repositories or uncertain ownership. The only
+   supported Coordinator metadata here is non-executable validation evidence
+   under `.devcoordinator/agent-validation/<run>/`. Existing protections for
+   test logs, private messages and retained evidence still apply.
+3. As the registered owner, create a new mode-0700 directory under
+   `<build-root>/artifacts/checkout-recovery-<id>`. Generate the ID with
+   `openssl rand -hex 16`. Keep the list and any verification reports outside
+   this directory. Copy only the reviewed entries, retaining relative paths,
+   ownership, permissions, extended attributes and access control lists.
+   For example, with absolute paths in `list` and `copy`, use
+   `rsync -aAX --no-implied-dirs --from0 --files-from="$list" -- ./ "$copy/"`.
+   Compare both sets and their contents. Hard links cannot serve as independent
+   copies. A supported relative symbolic link must refer to a verified regular
+   file in the set and retain its exact target. Evidence cannot contain links.
+4. Set `retained_ignored_copy` on that target in
+   `project.checkout.remove.plan` to the 32 lowercase hexadecimal digits.
+   Compare `retained_ignored.copy_id`, `files`, `bytes` and `fingerprint` with
+   the review. The operation rechecks both trees and the other removal
+   conditions before deleting anything. No proof grants authority to discard
+   unrelated files or to renew an expired approval.
+5. On a missing or changed proof keep both copies. Inspect the difference
+   and request a new review after resolving it. After removal verify
+   `fully_removed`, the item receipt, Git registration and continued
+   readability of the independent copy. Its retention is a separate decision.
+
 ## Folder roles
 
 Each project has configurable source and build roots. The agreed organization,
