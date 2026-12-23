@@ -1100,21 +1100,52 @@ mod tests {
         }
     }
 
+    async fn start_fixture(
+        ready: &Path,
+        task: impl Future<Output = std::io::Result<()>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        let mut server = tokio::spawn(task);
+        tokio::select! {
+            result = &mut server => panic!("server exited before {} was ready: {result:?}", ready.display()),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                server.abort();
+                panic!("server did not create {} within two seconds", ready.display());
+            }
+            _ = async {
+                while !ready.try_exists().expect("check fixture readiness") {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } => server,
+        }
+    }
+
+    async fn start_app(
+        socket: &Path,
+        app: Arc<App>,
+    ) -> (
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let path = socket.to_owned();
+        let server = start_fixture(socket, async move {
+            serve_with_app(&path, &mut shutdown_rx, app).await
+        })
+        .await;
+        (shutdown_tx, server)
+    }
+
     #[tokio::test]
     async fn duplicate_daemon_start_preserves_the_active_endpoint() {
         let temporary = tempdir().expect("tempdir");
         let socket = temporary.path().join("daemon.sock");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_socket = socket.clone();
-        let server = tokio::spawn(async move { serve(&server_socket, shutdown_rx).await });
-        timeout(Duration::from_secs(2), async {
-            while !socket.exists() {
-                assert!(!server.is_finished());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("first endpoint readiness");
+        let server = start_fixture(
+            &socket,
+            async move { serve(&server_socket, shutdown_rx).await },
+        )
+        .await;
         let (_duplicate_tx, duplicate_rx) = watch::channel(false);
         let duplicate = timeout(Duration::from_secs(1), serve(&socket, duplicate_rx)).await;
         let response = crate::client::call(
@@ -1139,14 +1170,11 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_socket = socket.clone();
-        let server = tokio::spawn(async move { serve(&server_socket, shutdown_rx).await });
-        while !socket.exists() {
-            assert!(
-                !server.is_finished(),
-                "server failed before binding its socket"
-            );
-            tokio::task::yield_now().await;
-        }
+        let server = start_fixture(
+            &socket,
+            async move { serve(&server_socket, shutdown_rx).await },
+        )
+        .await;
         let response = crate::client::call(
             &socket,
             "ping",
@@ -1190,20 +1218,7 @@ mod tests {
                 dropped: Arc::new(Mutex::new(Some(dropped_tx))),
             }),
         ));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let server_socket = socket.clone();
-        let server =
-            tokio::spawn(
-                async move { serve_with_app(&server_socket, &mut shutdown_rx, app).await },
-            );
-        timeout(Duration::from_secs(2), async {
-            while !socket.exists() {
-                assert!(!server.is_finished());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("socket readiness");
+        let (shutdown_tx, server) = start_app(&socket, app).await;
         let mut stream = UnixStream::connect(&socket).await.unwrap();
         stream.write_all(b"{\"protocol\":3,\"id\":\"wait\",\"operation\":\"event.wait\",\"params\":{\"filters\":[{\"filter_id\":\"retained\",\"categories\":[\"health\"]}]},\"client\":{}}\n").await.unwrap();
         timeout(Duration::from_secs(2), started_rx)
@@ -1440,15 +1455,7 @@ mod tests {
                 dropped: Arc::new(Mutex::new(Some(dropped_tx))),
             }),
         ));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let server_socket = socket.clone();
-        let server =
-            tokio::spawn(
-                async move { serve_with_app(&server_socket, &mut shutdown_rx, app).await },
-            );
-        while !socket.exists() {
-            tokio::task::yield_now().await;
-        }
+        let (shutdown_tx, server) = start_app(&socket, app).await;
         let mut stream = UnixStream::connect(&socket).await.unwrap();
         stream
             .write_all(
@@ -1483,16 +1490,7 @@ mod tests {
                 release: Arc::new(Mutex::new(Some(release_rx))),
             }),
         ));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let server_socket = socket.clone();
-        let server =
-            tokio::spawn(
-                async move { serve_with_app(&server_socket, &mut shutdown_rx, app).await },
-            );
-        while !socket.exists() {
-            assert!(!server.is_finished());
-            tokio::task::yield_now().await;
-        }
+        let (shutdown_tx, server) = start_app(&socket, app).await;
         let waiting_socket = socket.clone();
         let waiting = tokio::spawn(async move {
             crate::client::call(
@@ -1674,14 +1672,11 @@ mod tests {
                     let bridge_directory = directory.clone();
                     let bridge_shutdown = shutdown_tx.subscribe();
                     let bridge_app = app.clone();
-                    let bridge_server = tokio::spawn(async move {
+                    let bridge_server = start_fixture(&directory.join("daemon.lock"), async move {
                         crate::sandbox_bridge::serve(bridge_app, &bridge_directory, bridge_shutdown)
                             .await
-                    });
-                    while !directory.join("daemon.lock").exists() {
-                        assert!(!bridge_server.is_finished());
-                        tokio::task::yield_now().await;
-                    }
+                    })
+                    .await;
 
                     let request_socket = socket.clone();
                     let request_directory = directory.clone();
@@ -2264,15 +2259,7 @@ mod tests {
                 events: events.clone(),
             }),
         ));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let server_socket = socket.clone();
-        let server =
-            tokio::spawn(
-                async move { serve_with_app(&server_socket, &mut shutdown_rx, app).await },
-            );
-        while !socket.exists() {
-            tokio::task::yield_now().await;
-        }
+        let (shutdown_tx, server) = start_app(&socket, app).await;
         let wait_socket = socket.clone();
         let waiting = tokio::spawn(async move {
             crate::client::call(
