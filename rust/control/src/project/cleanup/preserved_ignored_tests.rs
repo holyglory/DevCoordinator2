@@ -368,3 +368,338 @@ fn preserved_ignored_proof_does_not_override_active_use_or_nested_git() {
     assert_unverified(&nested);
     assert!(path.join(".git").is_dir());
 }
+
+// Interrupt the real maintenance transaction after Git has finished. The
+// previous progress must remain visible until the same job saves the step.
+fn interrupt_review(f: &CheckoutFixture, phase: &str) {
+    f.fixture
+        .database
+        .call(|c| {
+            c.execute_batch(
+                "CREATE TABLE unavailable_progress (previous TEXT, phase TEXT);
+             CREATE FUNCTION fail_progress() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                 IF EXISTS (SELECT 1 FROM unavailable_progress
+                            WHERE previous=OLD.request_json #>> '{progress,phase}'
+                              AND phase=NEW.request_json #>> '{progress,phase}') THEN
+                   RAISE EXCEPTION 'fixture contention' USING ERRCODE='55P03';
+                 END IF;
+                 RETURN NEW;
+               END $$;
+             CREATE TRIGGER unavailable_progress BEFORE UPDATE OF request_json ON storage_jobs
+               FOR EACH ROW EXECUTE FUNCTION fail_progress();",
+            )?;
+            c.execute(
+                "INSERT INTO unavailable_progress VALUES ('git_recheck', $1)",
+                [phase],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn release_write(f: &CheckoutFixture, next: Option<(&str, &str)>) {
+    f.fixture
+        .database
+        .call(|c| {
+            c.execute("DELETE FROM unavailable_progress", [])?;
+            if let Some((previous, phase)) = next {
+                c.execute(
+                    "INSERT INTO unavailable_progress VALUES ($1, $2)",
+                    [previous, phase],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+async fn late_review_retry_advances_each_checkout_and_owned_output_once() {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let (f, copy) = prepare();
+    let second = add_second_checkout(&f);
+    let initial = preserved(&f);
+    let template = f.storage.stored_plan(&initial.plan_id).unwrap().records[0].clone();
+    let output = copy.parent().unwrap().join("owned");
+    let owned = checkout_build_record(&f, &template, &output, "owned-build");
+    bind_checkout_build(&f, &owned, "feature-checkout", "exclusive");
+    let mut plan = request();
+    plan.targets.push(removal::Target {
+        worktree_id: "second-checkout".into(),
+        retained_ignored_copy: None,
+        expected_revision: 1,
+    });
+    let accepted = f
+        .service
+        .checkout_remove_plan(plan.clone(), &caller())
+        .unwrap();
+    let reference = removal::JobReference {
+        project_id: accepted.project_id,
+        job_id: accepted.job.job_id,
+    };
+    interrupt_review(&f, "preparing");
+    let scheduler =
+        Arc::new(crate::maintenance::Scheduler::new(f.fixture.database.clone(), 1, 4).unwrap());
+    f.storage
+        .set_maintenance_scheduler(Arc::downgrade(&scheduler));
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn({
+        let service = f.storage.clone();
+        async move { service.serve(shutdown).await }
+    });
+    let mut interrupted = None;
+    let result = timeout(Duration::from_secs(60), async {
+        loop {
+            let status = f
+                .service
+                .checkout_remove_plan_status(reference.clone(), &caller())
+                .unwrap();
+            if status.job.completed_at_ms.is_some() {
+                break status;
+            }
+            if interrupted.is_none()
+                && status
+                    .progress
+                    .wait
+                    .as_ref()
+                    .is_some_and(|w| w.reason == "maintenance_retry")
+            {
+                assert!(status.plan.is_none());
+                assert_eq!(status.progress.phase.as_deref(), Some("git_recheck"));
+                assert_eq!(status.progress.targets_done, 0);
+                assert!(status.progress.bytes_hashed > 0);
+                interrupted = Some(status.progress);
+                release_write(&f, None);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+    scheduler.shutdown_and_join();
+    let status = result.unwrap();
+    let prior = interrupted.expect("worker retried the late write");
+    assert!(
+        matches!(status.job.state, storage_api::JobState::Completed),
+        "{:?}",
+        status.job.error_code
+    );
+    assert_eq!(status.progress.targets_done, 2);
+    assert!(status.progress.entries_hashed > prior.entries_hashed);
+    assert!(status.progress.bytes_hashed > prior.bytes_hashed);
+    let issued = status.plan.unwrap();
+    assert!(issued.ready && !issued.requires_approval);
+    assert_eq!(issued.targets.len(), 2);
+    let first = &issued.targets[0];
+    assert_eq!(first.worktree_id, "feature-checkout");
+    assert_eq!(first.retained_ignored, initial.targets[0].retained_ignored);
+    assert_eq!(first.artifacts.len(), 1);
+    assert_eq!(first.artifacts[0].artifact_id, "owned-build");
+    assert_eq!(issued.targets[1].worktree_id, "second-checkout");
+    assert!(issued.targets[1].retained_ignored.is_none());
+    assert_eq!(
+        f.storage
+            .stored_plan(&issued.plan_id)
+            .unwrap()
+            .records
+            .len(),
+        3
+    );
+    let replay = f.service.checkout_remove_plan(plan, &caller()).unwrap();
+    assert_eq!(replay.job.job_id, reference.job_id);
+    assert_eq!(replay.plan.as_ref(), Some(&issued));
+    assert!(copy.join(EVIDENCE).is_file() && output.is_dir() && second.is_dir());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn late_review_retry_rechecks_evidence_on_the_original_job() {
+    for case in [
+        "unchanged",
+        "copy",
+        "source",
+        "index",
+        "masked",
+        "lease",
+        "output",
+        "cancel",
+    ] {
+        let (f, copy) = prepare();
+        let initial = preserved(&f);
+        let template = f.storage.stored_plan(&initial.plan_id).unwrap().records[0].clone();
+        let path = f.checkout.join("source.txt");
+        if case == "masked" {
+            git(
+                &f.checkout,
+                &["update-index", "--skip-worktree", "--", "source.txt"],
+            );
+            fs::write(&path, "invisible source\n").unwrap();
+        }
+        if case == "output" {
+            let owned = checkout_build_record(
+                &f,
+                &template,
+                &copy.parent().unwrap().join("owned"),
+                "owned-build",
+            );
+            bind_checkout_build(&f, &owned, "feature-checkout", "exclusive");
+        }
+        let accepted = f
+            .service
+            .checkout_remove_plan(request(), &caller())
+            .unwrap();
+        let reference = removal::JobReference {
+            project_id: accepted.project_id,
+            job_id: accepted.job.job_id,
+        };
+        let id = &reference.job_id;
+        f.storage.begin_checkout_review_for_fixture(id).unwrap();
+        let last_write = matches!(case, "lease" | "output");
+        interrupt_review(
+            &f,
+            if last_write {
+                "finalizing"
+            } else {
+                "git_recheck"
+            },
+        );
+        // Finish Git in one turn, so the first failed write follows the
+        // complete native observation. The worker test uses the real budget.
+        let budget = crate::storage::native::CheckoutReviewBudget {
+            git_operations: 1024,
+            elapsed: std::time::Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut run = || -> Result<(), ProtocolError> {
+            for _ in 0..32 {
+                if f.storage
+                    .execute_checkout_review_step(id, &mut cursor, budget)?
+                {
+                    return Ok(());
+                }
+            }
+            panic!("review did not settle: {case}");
+        };
+        assert_eq!(run().unwrap_err().message, "storage_database_unavailable");
+        let (job, saved) = f.storage.checkout_review(id).unwrap();
+        assert!(job.plan_id.is_none());
+        assert_eq!(saved.progress.phase.as_deref(), Some("git_recheck"));
+        assert_eq!(saved.progress.targets_done, 0);
+        let next = match case {
+            "unchanged" => Some(("rechecking_owners", "git_recheck")),
+            // The progress write fails at the same time as the safety check.
+            "source" => Some(("contents", "contents")),
+            _ => None,
+        };
+        release_write(&f, next);
+        match case {
+            "unchanged" => {
+                assert_eq!(run().unwrap_err().message, "storage_database_unavailable");
+                let (_, again) = f.storage.checkout_review(id).unwrap();
+                assert_eq!(again.progress.phase.as_deref(), Some("rechecking_owners"));
+                assert_eq!(again.progress.entries_hashed, saved.progress.entries_hashed);
+                assert!(again.progress.bytes_hashed >= saved.progress.bytes_hashed);
+                assert!(again.progress.git_commands >= saved.progress.git_commands);
+                release_write(&f, None);
+            }
+            "copy" => fs::write(copy.join(EVIDENCE), b"different saved proof").unwrap(),
+            "source" => fs::write(&path, "pending changes\n").unwrap(),
+            "index" => {
+                git(
+                    &f.checkout,
+                    &["update-index", "--skip-worktree", "--", "source.txt"],
+                );
+            }
+            "lease" | "output" => {
+                let artifact = if case == "lease" {
+                    template.artifact.artifact_id
+                } else {
+                    "owned-build".into()
+                };
+                f.storage
+                    .lease(
+                        storage_api::LeaseSet {
+                            lease_id: None,
+                            artifact_ids: vec![artifact],
+                            duration_seconds: 600,
+                        },
+                        &caller(),
+                    )
+                    .unwrap();
+            }
+            "cancel" => {
+                f.service
+                    .checkout_remove_plan_cancel(reference.clone(), &caller())
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let result = run();
+        let refusal = match case {
+            "copy" => Some("checkout_retained_copy_changed"),
+            "source" => Some("checkout_contents_changed"),
+            "index" => Some("checkout_git_index_changed"),
+            _ => None,
+        };
+        if let Some(expected) = refusal {
+            let error = result.unwrap_err();
+            assert_eq!(error.message, expected, "{case}");
+            f.storage
+                .fail_checkout_review_for_fixture(id, error)
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        let status = f
+            .service
+            .checkout_remove_plan_status(reference, &caller())
+            .unwrap();
+        assert!(status.job.receipts.is_empty() && status.job.refreshed_plan_ids.is_empty());
+        assert!(copy.join(EVIDENCE).is_file() && path.is_file());
+        assert_eq!(
+            status.progress.entries_hashed,
+            saved.progress.entries_hashed
+        );
+        assert!(status.progress.git_commands >= saved.progress.git_commands);
+        assert!(status.progress.bytes_hashed >= saved.progress.bytes_hashed);
+        if refusal.is_some() || case == "cancel" {
+            assert!(status.plan.is_none());
+            assert_eq!(status.progress.targets_done, 0);
+            assert!(
+                matches!(status.job.state, storage_api::JobState::Cancelled) == (case == "cancel")
+            );
+            assert_eq!(status.job.error_code.as_deref(), refusal);
+            continue;
+        }
+        let plan = status.plan.unwrap();
+        assert_eq!(status.progress.targets_done, 1);
+        assert_eq!(plan.ready, case == "unchanged");
+        assert_eq!(plan.requires_approval, case == "masked");
+        let target = &plan.targets[0];
+        assert_eq!(target.retained_ignored, initial.targets[0].retained_ignored);
+        match case {
+            "masked" => assert!(
+                target
+                    .possible_data_loss
+                    .iter()
+                    .any(|r| r == "masked_tracked_files")
+            ),
+            "lease" => assert!(target.active_uses.iter().any(|r| r == "active_lease")),
+            "output" => {
+                assert_eq!(target.artifacts.len(), 1);
+                assert!(
+                    target.artifacts[0]
+                        .blockers
+                        .iter()
+                        .any(|r| r == "active_lease")
+                );
+            }
+            _ => {}
+        }
+    }
+}

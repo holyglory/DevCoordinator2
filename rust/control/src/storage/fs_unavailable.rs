@@ -32,6 +32,9 @@ pub struct CheckoutSnapshot {
 }
 pub struct CheckoutSnapshotCursor;
 impl CheckoutSnapshotCursor {
+    pub(crate) fn recheck_metadata(&mut self) -> Result<(), ProtocolError> {
+        unsupported()
+    }
     pub fn new(_: &Path) -> Result<Self, ProtocolError> {
         unsupported()
     }

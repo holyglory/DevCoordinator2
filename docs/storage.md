@@ -365,6 +365,13 @@ count as progress. The wait disappears once the worker resumes or finishes.
 | `quiet_job`, `reserved_cores` | A quiet run finishes or a starting job releases its CPU reservation. |
 | `maintenance_retry`, `shutdown` | The worker retries the step or recovers the job after restart. |
 
+A temporary conflict can occur after the worker finishes reading a
+checkout, even while saving progress. Keep following the same review
+during `maintenance_retry`. The worker can repeat checks for the current
+target. A completed file count alone does not mean the review succeeded.
+Wait for the job to finish and inspect the plan for each target before
+requesting removal. A retry leaves approval deadlines unchanged.
+
 Reviews keep every ownership, deployment, protection and lease record.
 For a verified selection the worker probes Git in its repositories and
 those with enclosing or nested registered paths, including linked copies

@@ -248,9 +248,6 @@ pub(crate) struct CheckoutReviewCursor {
     output_plan: OutputPlan,
     targets: Vec<BoundCheckout>,
     current: super::native::CheckoutObservationCursor,
-    completed_entries: u64,
-    completed_bytes: u64,
-    completed_git_commands: u64,
     pub(crate) last_rows: u64,
     pub(crate) last_bytes: u64,
     refreshed_after_walk: bool,
@@ -569,6 +566,30 @@ impl StorageService {
         cursor: &mut Option<CheckoutReviewCursor>,
         budget: super::native::CheckoutReviewBudget,
     ) -> Result<bool, ProtocolError> {
+        if let Some(state) = cursor.as_mut() {
+            state.last_rows = 0;
+            state.last_bytes = 0;
+        }
+        let result = self.advance_checkout_review(id, cursor, budget);
+        if result.is_err()
+            && let Some(state) = cursor.as_mut()
+            && state.job_id == id
+            && state.current.content_ready()
+        {
+            // The worker can resume this cursor after contention, even when
+            // the failed call was a progress write or a job read.
+            state.current.retry_verification();
+            state.refreshed_after_walk = false;
+        }
+        result
+    }
+
+    fn advance_checkout_review(
+        &self,
+        id: &str,
+        cursor: &mut Option<CheckoutReviewCursor>,
+        budget: super::native::CheckoutReviewBudget,
+    ) -> Result<bool, ProtocolError> {
         let (job, request) = self.checkout_review(id)?;
         if matches!(
             job.state,
@@ -610,9 +631,6 @@ impl StorageService {
                 output_plan: OutputPlan::default(),
                 targets: Vec::new(),
                 current: super::native::CheckoutObservationCursor::default(),
-                completed_entries: 0,
-                completed_bytes: 0,
-                completed_git_commands: 0,
                 last_rows: 0,
                 last_bytes: 0,
                 refreshed_after_walk: false,
@@ -620,8 +638,6 @@ impl StorageService {
             return Ok(false);
         }
         let state = cursor.as_mut().expect("checkout review initialized");
-        state.last_rows = 0;
-        state.last_bytes = 0;
         let Some(binding) = state.request.bindings.get(state.targets.len()).cloned() else {
             let plan = self.checkout_store_review(
                 &state.request,
@@ -645,11 +661,16 @@ impl StorageService {
         // Save a phase change before an expensive native step. Its previous
         // phase can already be complete by the time the worker gets a turn.
         let old = state.request.progress.clone();
-        if old.phase.as_deref() != Some(phase) {
+        if old.phase.as_deref() != Some(phase) || request.progress.phase.as_deref() != Some(phase) {
             state.request.progress.current_worktree_id = Some(binding.worktree_id.clone());
             state.request.progress.phase = Some(phase.into());
             self.checkout_save_review_progress(id, &state.request.progress)?;
         }
+        // Count actual work once, even when final probes must be repeated
+        // or the last step's progress could not be persisted.
+        let prior_commands = state.current.git_commands();
+        let prior_entries = state.current.entries_hashed;
+        let prior_bytes = state.current.bytes_hashed;
         let observed = self.backend.observe_checkout_step(
             &binding,
             integration,
@@ -657,27 +678,17 @@ impl StorageService {
             &mut state.current,
             budget,
         );
-        state.request.progress.targets_done = state.targets.len() as u32;
-        state.request.progress.git_commands = state
-            .completed_git_commands
-            .saturating_add(state.current.git_commands());
-        state.request.progress.entries_hashed = state
-            .completed_entries
-            .saturating_add(state.current.entries_hashed);
-        state.request.progress.bytes_hashed = state
-            .completed_bytes
-            .saturating_add(state.current.bytes_hashed);
-        state.last_rows = state
-            .request
-            .progress
-            .entries_hashed
-            .saturating_sub(old.entries_hashed);
-        state.last_bytes = state
-            .request
-            .progress
-            .bytes_hashed
-            .saturating_sub(old.bytes_hashed);
-        self.checkout_save_review_progress(id, &state.request.progress)?;
+        state.last_rows = state.current.entries_hashed.saturating_sub(prior_entries);
+        state.last_bytes = state.current.bytes_hashed.saturating_sub(prior_bytes);
+        state.request.progress.git_commands = old
+            .git_commands
+            .saturating_add(state.current.git_commands().saturating_sub(prior_commands));
+        state.request.progress.entries_hashed = old.entries_hashed.saturating_add(state.last_rows);
+        state.request.progress.bytes_hashed = old.bytes_hashed.saturating_add(state.last_bytes);
+        let saved = self.checkout_save_review_progress(id, &state.request.progress);
+        // A failed progress write must not mask a terminal safety refusal.
+        let observed = observed?;
+        saved?;
         if state.request.progress.phase != old.phase
             || state.request.progress.git_commands / 128 != old.git_commands / 128
             || state.request.progress.bytes_hashed / (4 * 1024 * 1024)
@@ -685,7 +696,7 @@ impl StorageService {
         {
             self.publish(&job, "progress");
         }
-        let Some((mut record, mut target)) = observed? else {
+        let Some((mut record, mut target)) = observed else {
             return Ok(false);
         };
         let (display_path, absolute) = state
@@ -719,26 +730,30 @@ impl StorageService {
             .local_witness
             .as_ref()
             .and_then(|_| job.actor.strip_prefix("uid:")?.parse().ok());
-        self.review_outputs(&mut target, &mut record, local_uid, &mut state.output_plan)?;
-        state.records.push(record);
-        state.targets.push(target);
-        state.completed_entries = state.request.progress.entries_hashed;
-        state.completed_bytes = state.request.progress.bytes_hashed;
-        state.completed_git_commands = state.request.progress.git_commands;
-        state.request.progress.targets_done = state.targets.len() as u32;
-        state.request.progress.current_worktree_id = None;
-        state.request.progress.phase = Some(
-            if state.targets.len() == state.request.bindings.len() {
+        // Stage the entire target. A failed write must leave this binding
+        // selected, with no outputs or policy revisions from the attempt.
+        let outputs =
+            self.review_outputs(&mut target, &mut record, local_uid, &state.output_plan)?;
+        let mut progress = state.request.progress.clone();
+        progress.targets_done = state.targets.len() as u32 + 1;
+        progress.current_worktree_id = None;
+        progress.phase = Some(
+            if progress.targets_done == progress.targets_total {
                 "finalizing"
             } else {
                 "preparing"
             }
             .into(),
         );
-        self.checkout_save_review_progress(id, &state.request.progress)?;
-        self.publish(&job, "progress");
+        self.checkout_save_review_progress(id, &progress)?;
+        state.request.progress = progress;
+        state.output_plan.records.extend(outputs.records);
+        state.output_plan.policies.extend(outputs.policies);
+        state.records.push(record);
+        state.targets.push(target);
         state.current = super::native::CheckoutObservationCursor::default();
         state.refreshed_after_walk = false;
+        self.publish(&job, "progress");
         Ok(false)
     }
 

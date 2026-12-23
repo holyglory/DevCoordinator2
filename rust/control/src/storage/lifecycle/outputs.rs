@@ -310,8 +310,11 @@ impl StorageService {
         target: &mut BoundCheckout,
         source: &mut Record,
         local_uid: Option<u32>,
-        plan: &mut OutputPlan,
-    ) -> Result<(), ProtocolError> {
+        prior: &OutputPlan,
+    ) -> Result<OutputPlan, ProtocolError> {
+        // Keep only this target's outputs in the pending step. Earlier
+        // targets still participate in limits, policy and allocation checks.
+        let mut pending = OutputPlan::default();
         let observed = self
             .database
             .read(|c| inventory(c, target))
@@ -326,7 +329,7 @@ impl StorageService {
             .selected_outputs()
             .map(|o| o.id.clone())
             .collect::<Vec<_>>();
-        if ids.len().saturating_add(plan.records.len()) >= MAX_PLAN_ITEMS {
+        if ids.len().saturating_add(prior.records.len()) >= MAX_PLAN_ITEMS {
             return Err(blocked("cleanup_group_too_large"));
         }
         if !ids.is_empty() {
@@ -369,16 +372,17 @@ impl StorageService {
                 effect.blockers.sort();
                 effect.blockers.dedup();
                 blockers.extend(effect.blockers.iter().cloned());
-                plan.records.push(record);
+                pending.records.push(record);
             }
             for (scope, revision) in draft.policies {
-                if plan
+                if prior
                     .policies
-                    .insert(scope, revision)
-                    .is_some_and(|prior| prior != revision)
+                    .get(&scope)
+                    .is_some_and(|old| *old != revision)
                 {
                     return Err(conflict("policy_changed"));
                 }
+                pending.policies.insert(scope, revision);
             }
         }
         let mut retained = target
@@ -389,6 +393,7 @@ impl StorageService {
         target.observed.retained_external_artifacts = retained.clone().count() as u32;
         target.observed.retained_external_bytes =
             retained.try_fold(0u64, |size, a| size.checked_add(a.allocated_bytes?));
+        let records = || prior.records.iter().chain(&pending.records);
         target.observed.estimated_reclaimable_bytes = target
             .observed
             .estimated_reclaimable_bytes
@@ -399,11 +404,9 @@ impl StorageService {
                     .iter()
                     .filter(|a| a.disposition == Remove)
                     .filter(|a| {
-                        !plan.records.iter().any(|r| {
+                        !records().any(|r| {
                             r.artifact.artifact_id == a.artifact_id
-                                && plan
-                                    .records
-                                    .iter()
+                                && records()
                                     .any(|parent| r.ancestor_keys.contains(&parent.resource_key))
                         })
                     })
@@ -411,6 +414,6 @@ impl StorageService {
             });
         source.blockers.extend(blockers.iter().cloned());
         target.observed.blockers.extend(blockers);
-        Ok(())
+        Ok(pending)
     }
 }

@@ -303,6 +303,33 @@ impl CheckoutSnapshotCursor {
     pub fn progress(&self) -> (u64, u64, u64) {
         (self.entries, self.bytes, self.work)
     }
+
+    /// Reuse the original digest only after another bounded metadata pass.
+    /// Calling step directly on a completed walk remains an error.
+    pub(crate) fn recheck_metadata(&mut self) -> Result<(), ProtocolError> {
+        if self.completed {
+            self.begin_metadata_pass()?;
+        }
+        Ok(())
+    }
+
+    fn begin_metadata_pass(&mut self) -> Result<(), ProtocolError> {
+        let root = open_directory(&self.path)?;
+        let entries = sorted_names(&root)?;
+        self.metadata = Sha256::new();
+        self.metadata.update(self.root_identity.0.to_be_bytes());
+        self.metadata.update(self.root_identity.1.to_be_bytes());
+        self.phase_entries = 0;
+        self.frames.push(SnapshotFrame {
+            directory: root,
+            relative: PathBuf::new(),
+            entries,
+            next: 0,
+        });
+        self.completed = false;
+        Ok(())
+    }
+
     pub fn step(
         &mut self,
         max_entries: usize,
@@ -380,18 +407,7 @@ impl CheckoutSnapshotCursor {
                     }));
                 }
                 self.expected_metadata = Some(self.metadata.clone().finalize().to_vec());
-                self.metadata = Sha256::new();
-                self.metadata.update(self.root_identity.0.to_be_bytes());
-                self.metadata.update(self.root_identity.1.to_be_bytes());
-                self.phase_entries = 0;
-                let root = open_directory(&self.path)?;
-                let names = sorted_names(&root)?;
-                self.frames.push(SnapshotFrame {
-                    directory: root,
-                    relative: PathBuf::new(),
-                    entries: names,
-                    next: 0,
-                });
+                self.begin_metadata_pass()?;
                 continue;
             };
             if frame.next >= frame.entries.len() {
