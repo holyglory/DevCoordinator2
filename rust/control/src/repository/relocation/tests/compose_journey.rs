@@ -737,6 +737,19 @@ fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_
     journeys(false, false);
 }
 
+// An earlier safety hold is not evidence that the volume was checked.
+#[track_caller]
+fn expect_changed_payload(error: ProtocolError, phase: &str) {
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            devcoordinator2_api::ErrorCode::ConfigurationConflict,
+            "a bind or named-volume payload changed; preserve the data and prepare a fresh exact recovery plan"
+        ),
+        "named-volume check during {phase}"
+    );
+}
+
 pub(super) fn journeys(mounted: bool, missing: bool) {
     for &restore in if mounted {
         &[false][..]
@@ -1199,10 +1212,7 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 .relocate_verify(World::reference(&prepared), &world.caller)
                 .unwrap_err();
             std::fs::write(&named, &named_bytes).unwrap();
-            assert!(
-                changed.message.contains("payload changed"),
-                "verification must retain a fresh named-volume data proof"
-            );
+            expect_changed_payload(changed, "verification");
             world
                 .registry
                 .relocate_verify(World::reference(&prepared), &world.caller)
@@ -1213,10 +1223,7 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 .relocate_commit(World::reference(&prepared), &world.caller)
                 .unwrap_err();
             std::fs::write(&named, &named_bytes).unwrap();
-            assert!(
-                changed.message.contains("payload changed"),
-                "commit must not rely on an earlier payload verification"
-            );
+            expect_changed_payload(changed, "commit");
             let committed = world
                 .registry
                 .relocate_commit(World::reference(&prepared), &world.caller)
