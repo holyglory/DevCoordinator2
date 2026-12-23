@@ -436,8 +436,18 @@ This option covers at most 512 entries and 32 MiB per checkout.
    outside the checkout. Review each entry before copying. Stop for credentials,
    live data, mounts, nested repositories or uncertain ownership. The only
    supported Coordinator metadata here is non-executable validation evidence
-   under `.devcoordinator/agent-validation/<run>/`. Existing protections for
-   test logs, private messages and retained evidence still apply.
+   under `.devcoordinator/agent-validation/<run>/`. Reports, traces, identity
+   records and configuration or script files saved as evidence can have any
+   suffix or none. Each must be a regular file with no execute bits. Protected
+   names anywhere in the path still block removal, including credential, key,
+   private message and repository metadata names.
+
+   The executor manages [test logs](test-log-evidence.md) separately, both
+   under `.devcoordinator/test/logs/runs/` and in the `logs/runs/` directory
+   directly inside a validation run. This includes `active.lock`, output
+   streams, line indexes and any partial run. A copy cannot release that
+   hold. Elsewhere in a validation run the same filenames can qualify as
+   ordinary reports.
 3. As the registered owner, create a new mode-0700 directory under
    `<build-root>/artifacts/checkout-recovery-<id>`. Generate the ID with
    `openssl rand -hex 16`. Keep the list and any verification reports outside
@@ -454,10 +464,15 @@ This option covers at most 512 entries and 32 MiB per checkout.
    the review. The operation rechecks both trees and the other removal
    conditions before deleting anything. No proof grants authority to discard
    unrelated files or to renew an expired approval.
-5. On a missing or changed proof keep both copies. Inspect the difference
-   and request a new review after resolving it. After removal verify
-   `fully_removed`, the item receipt, Git registration and continued
-   readability of the independent copy. Its retention is a separate decision.
+5. If `checkout_retained_copy_unverified` appears in the target's blockers,
+   review could not establish a safe, complete copy. Check the other blockers,
+   the full ignored set, protected names, file types and ownership privately.
+   A `checkout_retained_copy_changed` receipt means the proof no longer
+   matches at removal time. Keep both trees in either case. Compare them
+   locally and request a new review after resolving the difference.
+   After removal verify `fully_removed`, the item receipt, Git registration
+   and continued readability of the independent copy. Its retention is a
+   separate decision.
 
 ## Folder roles
 
