@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,16 @@ pub trait DeploymentGit: Send + Sync + 'static {
         caller_uid: u32,
         caller_gid: u32,
     ) -> Result<GitSnapshot, DeploymentGitError>;
+
+    fn snapshot_while_requested(
+        &self,
+        worktree: &Path,
+        caller_uid: u32,
+        caller_gid: u32,
+        _cancelled: &AtomicBool,
+    ) -> Result<GitSnapshot, DeploymentGitError> {
+        self.snapshot(worktree, caller_uid, caller_gid)
+    }
 
     fn add_detached_worktree(
         &self,
@@ -81,13 +92,24 @@ impl DeploymentGit for GitCli {
         caller_uid: u32,
         caller_gid: u32,
     ) -> Result<GitSnapshot, DeploymentGitError> {
+        self.snapshot_while_requested(worktree, caller_uid, caller_gid, &AtomicBool::new(false))
+    }
+
+    fn snapshot_while_requested(
+        &self,
+        worktree: &Path,
+        caller_uid: u32,
+        caller_gid: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<GitSnapshot, DeploymentGitError> {
         validate_worktree(worktree)?;
-        let revision = run_git(
+        let revision = run_git_while_requested(
             worktree,
             caller_uid,
             caller_gid,
             &[OsString::from("rev-parse"), OsString::from("HEAD")],
             Duration::from_secs(30),
+            cancelled,
         )?;
         let commit = if revision.status.success() && !revision.stdout_truncated {
             let value = String::from_utf8_lossy(&revision.stdout).trim().to_owned();
@@ -95,7 +117,7 @@ impl DeploymentGit for GitCli {
         } else {
             None
         };
-        let status = run_git(
+        let status = run_git_while_requested(
             worktree,
             caller_uid,
             caller_gid,
@@ -105,16 +127,18 @@ impl DeploymentGit for GitCli {
                 OsString::from("--porcelain"),
             ],
             Duration::from_secs(30),
+            cancelled,
         )?;
         Ok(GitSnapshot {
             commit,
             dirty: !status.status.success() || status.stdout_truncated || !status.stdout.is_empty(),
-            source_digest: crate::test_command::TestCommand::source_digest(
+            source_digest: crate::test_command::TestCommand::source_digest_while_connected(
                 &crate::test_command::HostTestCommand,
                 &crate::test_lifecycle::default_executor_path(),
                 worktree,
                 caller_uid,
                 caller_gid,
+                cancelled,
             )
             .map_err(|_| {
                 DeploymentGitError::Command("cannot establish the deployment source digest".into())
@@ -260,6 +284,24 @@ fn run_git(
     arguments: &[OsString],
     timeout: Duration,
 ) -> Result<CommandOutput, DeploymentGitError> {
+    run_git_while_requested(
+        worktree,
+        caller_uid,
+        caller_gid,
+        arguments,
+        timeout,
+        &AtomicBool::new(false),
+    )
+}
+
+fn run_git_while_requested(
+    worktree: &Path,
+    caller_uid: u32,
+    caller_gid: u32,
+    arguments: &[OsString],
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<CommandOutput, DeploymentGitError> {
     let git = trusted_executable("git").map_err(invocation_error)?;
     let mut command = if effective_uid() == 0 && caller_uid != 0 {
         let home = passwd_home(caller_uid).map_err(invocation_error)?;
@@ -296,10 +338,17 @@ fn run_git(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    run_bounded(command, timeout).map_err(invocation_error)
+    run_bounded(command, timeout, cancelled).map_err(invocation_error)
 }
 
-fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<CommandOutput> {
+fn run_bounded(
+    mut command: Command,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> io::Result<CommandOutput> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::other("deployment source check cancelled"));
+    }
     let mut child = command.spawn()?;
     let stdout = child
         .stdout
@@ -317,7 +366,7 @@ fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<CommandOut
             break status;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline || cancelled.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stdout_reader.join();

@@ -821,7 +821,7 @@ Reference args on every command except `list`: `path` (required) plus
   recreated for a changed candidate, must exit 0, and produce bounded
   generation receipts; long-running services must be running/healthy. An
   instance-authorized ignored `env_file` is passed by validated path only.
-- `deployment.status` → `{deployment_id, name, source, repository_id, state
+- `deployment.status {runtime_only?: boolean}` → `{deployment_id, name, source, repository_id, state
   (running|stopped|degraded|applying|failed), current_generation,
   previous_generation, domain, route_component, route_port, ttl_expires_at, components:
   [{name, type, state, health, generation, binding{kind, identity}, port,
@@ -833,13 +833,28 @@ Reference args on every command except `list`: `path` (required) plus
   missing_components, pending_apply, source_state, next_actions, blockers}`.
   `source_state` is `current`, `changed_since_apply`, or `unknown`; `pending_apply`
   remains a compatibility alias. Missing declared components
-  make aggregate state `degraded`. Explicit status/apply compare current source
-  with the applied generation, including successive dirty edits; a running
-  component is not proof that current code or a new migration has run. A null
+  make aggregate state `degraded`. Status and apply compare current source
+  with the applied generation, including successive dirty edits. A running
+  component alone cannot prove that current code or a new migration has run. A null
   `pending_apply` means source freshness was not established (including control
   responses), never a readiness success. Lists report runtime state only;
   use explicit status for source freshness. Observed-only
   deployments have no managed-source readiness claim.
+  For startup or rollback, pass `runtime_only: true` and the exact
+  `deployment_id` to read the selected generation, component health and route
+  without reading the source checkout. A path and name still require resolving
+  the checkout and its declaration. Both forms use the saved deployment
+  specification for runtime-only observations.
+  By default a source check has two seconds. Each deployment can have one
+  status or wait comparison in progress. Up to four can run across deployments.
+  Readers release their slots when they finish, including after cancellation.
+  A later request always makes a fresh comparison. If it exceeds the budget,
+  another reader is busy, the deployment changes during the check, or the
+  caller requested runtime only, the live runtime response carries
+  `readiness.source_check_limit` of `timed_out`, `busy`, `deployment_changed`,
+  or `skipped`, respectively. In all four cases `source_state` is `unknown`,
+  `pending_apply` is null, and `ready` is false. Use
+  `deployment.wait` with `state: "source_checked"` for a full comparison.
   A missing route blocks readiness. A route withdrawal alone does not mean
   the last apply failed. A deployment event and the inactive route's
   readiness can include `route_withdrawal_reason`, the guard that failed at
@@ -865,8 +880,15 @@ Reference args on every command except `list`: `path` (required) plus
   not publish the route. Recheck current status and authorization before
   starting because intervening changes can cause a service to resume.
   Verify readiness, route acknowledgement and the original URL afterward.
-- `deployment.wait` waits for `applied`, `ready`, `source_current`, or
-  `route_acknowledged` until a caller-supplied RFC 3339 deadline. It subscribes
+- `deployment.wait` waits for `applied`, `ready`, `source_checked`, `source_current`, or
+  `route_acknowledged` until a caller-supplied RFC 3339 deadline.
+  `applied` and `route_acknowledged` inspect runtime only. The other states
+  use the full source comparison. `source_checked` accepts either `current`
+  or `changed_since_apply`. `source_current` requires `current`, and `ready`
+  also requires the runtime and all prerequisites to pass. A busy source
+  reader leaves these waits pending within their original deadline. Closing
+  the wait connection cancels the observation, including its initial Git and
+  digest checks. The wait subscribes
   before rechecking state and wakes on the target deployment's changes,
   including committed route recovery. The existing event scheduler provides
   bounded one-second rechecks for external source edits and unavailable

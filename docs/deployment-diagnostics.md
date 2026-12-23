@@ -10,6 +10,31 @@ at the ten-second ordinary-read deadline. Closing a client does not cancel an
 accepted deployment. Inspect `deployment status` before retrying; a retry is a new
 attempt, not a way to recover the first client's response.
 
+## Check the live generation during startup or rollback
+
+If the checkout is large or storage is busy, read the runtime directly by
+its exact deployment ID. The resulting generation, route and component
+state come from the selected deployment. This request skips source freshness.
+
+```sh
+devcoordinator2 call deployment.status --params '{"deployment_id":"<id>","runtime_only":true}'
+```
+
+Ordinary status still checks current source. If that check takes more than
+two seconds, status returns the runtime with `readiness.source_check_limit`
+set to `timed_out`. A skipped, busy, interrupted or unavailable check leaves
+source freshness unknown and readiness false. For a full comparison, use
+a future UTC deadline long enough for the checkout. Check whether
+`status.readiness.source_state` is `current` or `changed_since_apply`.
+
+```sh
+devcoordinator2 call deployment.wait --params '{"deployment_id":"<id>","state":"source_checked","deadline_at":"<RFC3339 deadline>"}'
+```
+
+Use the `ready` wait for proof that the current source is running and all
+readiness checks pass. An `applied` or `route_acknowledged` wait checks the
+runtime alone and can finish while the source check is still unavailable.
+
 Compose build/start output is retained in the existing private build log, with
 generation and component separators. Ordinary errors point to this surface rather
 than embedding build output. Read only the needed bounded portion:
