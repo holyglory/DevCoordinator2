@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,9 @@ use devcoordinator2_executor_protocol::{
     LeafStatus, ProofKind, RunStatus, Schema2, ValidationTier,
 };
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use tempfile::tempdir;
@@ -162,12 +165,15 @@ impl DockerControl for FixtureDocker {
 
 type RemovalGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
 
+// These contention tests wait for actual Linux inotify close events.
+#[cfg(target_os = "linux")]
 struct FixtureFileEvents {
     file: std::fs::File,
     close_mask: u32,
     directory: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl FixtureFileEvents {
     fn watch_closes(path: &Path, directory: bool) -> Self {
         // SAFETY: the returned descriptor is checked and transferred exactly
@@ -5246,6 +5252,7 @@ fn shared_postgres_inspection_stays_available_while_docker_cleanup_is_stalled() 
 
 // Other tests fork subprocesses. Wait for any descriptor inherited before
 // exec to close while establishing the fixture, before releasing the gate.
+#[cfg(target_os = "linux")]
 fn acquire_cleanup_fixture_lock(file: &std::fs::File) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -5259,6 +5266,7 @@ fn acquire_cleanup_fixture_lock(file: &std::fs::File) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shared_postgres_owned_cleanup_observes_complete_without_repeating_an_admitted_operation() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -5341,6 +5349,7 @@ fn shared_postgres_owned_cleanup_observes_complete_without_repeating_an_admitted
     drop(operation);
 }
 
+#[cfg(target_os = "linux")]
 fn exercise_owned_cleanup_metadata_contention(after_mutation: bool) {
     let docker = Arc::new(PostgresDocker::new());
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
@@ -5397,11 +5406,13 @@ fn exercise_owned_cleanup_metadata_contention(after_mutation: bool) {
     assert!(!docker.present.load(Ordering::SeqCst));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shared_postgres_owned_cleanup_waits_for_metadata_before_mutation() {
     exercise_owned_cleanup_metadata_contention(false);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shared_postgres_owned_cleanup_retains_the_observed_result_after_metadata_contention() {
     exercise_owned_cleanup_metadata_contention(true);

@@ -3754,17 +3754,20 @@ fn selected_rollback_origins_and_real_processes_must_be_released_before_removal(
     drop(process);
     assert!(fixture.plan().ready);
 
-    let source = fixture.checkout.join("source.txt");
-    let worker = crate::storage::native::process_tests::Worker::hold(&source);
-    let held = fixture.reviewed_checkout();
-    drop(worker);
-    assert_eq!(
-        held.job.error_code.as_deref(),
-        Some("process_inventory_incomplete")
-    );
-    assert!(held.plan.is_none());
-    assert_eq!(fs::read_to_string(&source).unwrap(), "preserved source\n");
-    assert!(fixture.plan().ready);
+    #[cfg(target_os = "linux")]
+    {
+        let source = fixture.checkout.join("source.txt");
+        let worker = crate::storage::native::process_tests::Worker::hold(&source);
+        let held = fixture.reviewed_checkout();
+        drop(worker);
+        assert_eq!(
+            held.job.error_code.as_deref(),
+            Some("process_inventory_incomplete")
+        );
+        assert!(held.plan.is_none());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "preserved source\n");
+        assert!(fixture.plan().ready);
+    }
 }
 
 #[test]

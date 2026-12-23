@@ -3,16 +3,19 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
 struct AliasChange {
     target: PathBuf,
     action: Box<dyn FnOnce()>,
 }
 
+#[cfg(target_os = "linux")]
 thread_local! {
     static ALIAS_CHANGE: std::cell::RefCell<Option<AliasChange>> = const { std::cell::RefCell::new(None) };
 }
 
 // Only the matching mount in this test thread's private namespace can trigger the change.
+#[cfg(target_os = "linux")]
 pub(crate) fn on_alias(target: &Path, action: impl FnOnce() + 'static) {
     ALIAS_CHANGE.with(|slot| {
         assert!(slot.borrow().is_none());
@@ -23,6 +26,7 @@ pub(crate) fn on_alias(target: &Path, action: impl FnOnce() + 'static) {
     });
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn alias_observed(target: &Path) {
     let change = ALIAS_CHANGE.with(|slot| slot.borrow_mut().take_if(|item| item.target == target));
     if let Some(change) = change {
@@ -126,6 +130,7 @@ pub(super) fn after_action(stored: &StoredRelocation, action: &str) -> Result<()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn after_unlink(path: &Path) -> Result<(), ProtocolError> {
     let mut faults = faults().lock().unwrap();
     if let Some(count) = faults.1.get_mut(path) {
@@ -161,6 +166,7 @@ pub(crate) fn paths(registry: &Registry, receipt: &api::Receipt) -> (PathBuf, Pa
     )
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn unlinks(registry: &Registry, receipt: &api::Receipt, count: usize) {
     assert!(count > 0);
     let (source, _) = paths(registry, receipt);

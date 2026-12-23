@@ -91,7 +91,7 @@ fn real_complete_relocation_inventory_can_wait_past_generic_git_timeout_without_
         complete.stdout.len() > PROCESS_OUTPUT_CAP
             && complete.stdout.len() < WORKTREE_LIST_OUTPUT_LIMIT
     );
-    let tail = expected.last().unwrap().as_os_str().as_bytes();
+    let tail = expected.last().unwrap().as_os_str().as_encoded_bytes();
     assert!(
         complete
             .stdout

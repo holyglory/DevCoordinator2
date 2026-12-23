@@ -36,19 +36,6 @@ pub(super) mod safety {
             "verified copy process and mount inspection requires Linux",
         ))
     }
-
-    #[cfg(test)]
-    pub(in super::super) fn ensure_terminal_ipc_mounts(_: &Path) -> Result<(), ProtocolError> {
-        Err(blocked("terminal IPC mount inspection requires Linux"))
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn ensure_terminal_ipc_mounts_until(
-        _: &Path,
-        _: Instant,
-    ) -> Result<(), ProtocolError> {
-        Err(blocked("terminal IPC mount inspection requires Linux"))
-    }
 }
 
 #[cfg(test)]

@@ -153,6 +153,10 @@ jobs:
       - name: Build release Rust validation binaries
         run: cargo build --locked --release --package devcoordinator2-control --package devcoordinator2-tooling --package devcoordinator2-executor --features devcoordinator2-tooling/selftest-fixtures
 
+      - name: Compile the macOS test targets
+        if: runner.os == 'macOS'
+        run: cargo check --locked --release --tests --package devcoordinator2-control --package devcoordinator2-tooling --package devcoordinator2-executor --features devcoordinator2-tooling/selftest-fixtures
+
       - name: Run complete repository validation
         run: target/release/devcoordinator2-tooling skills validate run --root "$GITHUB_WORKSPACE" --temp-root "$RUNNER_TEMP/devcoordinator2-skill-validation"
 

@@ -529,6 +529,7 @@ fn real_module_cohort_prepare_refuses_incomplete_foreign_locked_and_overlapping_
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "root native Git/PostgreSQL; post-verification content, identity and ownership fencing"]
 fn real_module_cohort_commit_rechecks_payload_index_mode_acl_native_and_project_metadata() {

@@ -5,11 +5,15 @@ use super::*;
 use crate::process_stat::ExitChecks;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 pub(crate) struct Worker(Child);
 
+#[cfg(target_os = "linux")]
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -17,6 +21,7 @@ impl Drop for Worker {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Worker {
     pub(crate) fn hold(file: &Path) -> Self {
         let original = fs::metadata(file).unwrap();
@@ -52,6 +57,7 @@ impl Worker {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn exited_leader_worker() {
     extern "C" fn leave_thread(_: libc::c_int) {
         // SAFETY: Linux SYS_exit terminates only this disposable leader.
@@ -98,28 +104,8 @@ pub(crate) fn leader_view(root: &Path, state: &str, threads: u32) -> PathBuf {
     task
 }
 
-#[test]
-fn managed_files_stay_protected_when_the_leader_exits() {
-    if std::env::var_os("DC2_EXIT_LEADER_FIXTURE").is_some() {
-        return exited_leader_worker();
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let paths = [temp.path().join("protected")];
-    let inspect = || {
-        processes_reference_in(
-            temp.path(),
-            &paths,
-            &BTreeSet::new(),
-            &Default::default(),
-            &mut ExitChecks::brief(),
-        )
-    };
-    leader_view(temp.path(), "Z", 2);
-    let held = inspect();
-    leader_view(temp.path(), "X", 0);
-    let unknown = inspect();
-    let task = leader_view(temp.path(), "Z", 1);
-    assert!(!inspect().unwrap());
+#[cfg(target_os = "linux")]
+fn check_live_exit_deadline() {
     // Keep an actual process alive past the old 500 ms cutoff. A short
     // caller deadline must fail without spending the other scan's budget.
     let mut child = Worker(
@@ -152,6 +138,33 @@ fn managed_files_stay_protected_when_the_leader_exits() {
         full.join().unwrap().unwrap();
     });
     assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
+fn managed_files_stay_protected_when_the_leader_exits() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DC2_EXIT_LEADER_FIXTURE").is_some() {
+        return exited_leader_worker();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let paths = [temp.path().join("protected")];
+    let inspect = || {
+        processes_reference_in(
+            temp.path(),
+            &paths,
+            &BTreeSet::new(),
+            &Default::default(),
+            &mut ExitChecks::brief(),
+        )
+    };
+    leader_view(temp.path(), "Z", 2);
+    let held = inspect();
+    leader_view(temp.path(), "X", 0);
+    let unknown = inspect();
+    let task = leader_view(temp.path(), "Z", 1);
+    assert!(!inspect().unwrap());
+    #[cfg(target_os = "linux")]
+    check_live_exit_deadline();
     assert_eq!(held.unwrap_err().message, "process_inventory_incomplete");
     assert_eq!(unknown.unwrap_err().message, "process_inventory_incomplete");
     fs::remove_file(task.join("stat")).unwrap();
@@ -206,6 +219,7 @@ fn managed_files_stay_protected_when_the_leader_exits() {
 
 // A live exited leader makes *all* concurrent host process inventories
 // inconclusive. Keep this companion check in the isolated checkout window.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an exclusive process-inventory test window"]
 fn isolated_worker_stays_protected_when_the_leader_exits() {
@@ -264,17 +278,21 @@ fn process_scan_preserves_only_the_exact_reader_and_checks_mapped_aliases() {
     let file = fs::metadata(&target).unwrap();
     let ids = BTreeSet::from([(file.dev(), file.ino())]);
     fs::remove_file(task.join("cwd")).unwrap();
-    fs::write(
-        task.join("maps"),
-        format!(
-            "100-200 r--s 00000000 {:x}:{:x} {} /outside/name (deleted)\n",
-            libc::major(file.dev()),
-            libc::minor(file.dev()),
-            file.ino(),
-        ),
-    )
-    .unwrap();
-    assert!(inspect(&ids, &reader).unwrap());
+    // The scanner decodes Linux major/minor numbers only on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        fs::write(
+            task.join("maps"),
+            format!(
+                "100-200 r--s 00000000 {:x}:{:x} {} /outside/name (deleted)\n",
+                libc::major(file.dev()),
+                libc::minor(file.dev()),
+                file.ino(),
+            ),
+        )
+        .unwrap();
+        assert!(inspect(&ids, &reader).unwrap());
+    }
     fs::write(task.join("maps"), "100-200 r--s 00000000 00:00 0 [vvar]\n").unwrap();
     assert!(!inspect(&ids, &reader).unwrap());
     fs::remove_file(task.join("maps")).unwrap();
