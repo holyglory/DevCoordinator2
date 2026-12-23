@@ -56,7 +56,7 @@ impl crate::automation_test_support::Fixture {
         path: &Path,
         scope: &devcoordinator2_api::review::Prepare,
         snapshot: &str,
-    ) -> Value {
+    ) -> (Value, bool) {
         let source = &self.config.codex_usage_sources[0];
         let deadline = Instant::now() + Duration::from_secs(15);
         let key = repository_identity(source, path, deadline).unwrap();
@@ -70,7 +70,7 @@ impl crate::automation_test_support::Fixture {
         .unwrap();
         assert!(!contexts.truncated && contexts.rejected == 0);
         assert_eq!(contexts.bindings.len(), 1);
-        let (mut socket, _) = connect(source, deadline).unwrap();
+        let (mut socket, capabilities) = connect(source, deadline).unwrap();
         let summary = exchange(
             &mut socket,
             2,
@@ -92,7 +92,8 @@ impl crate::automation_test_support::Fixture {
             scope.window_start_ms
         );
         assert_eq!(summary["report"]["timeRange"]["endMs"], scope.window_end_ms);
-        summary
+        // Use the producer's handshake, independent of the consumer's verdict.
+        (summary, capabilities.worktrees)
     }
 }
 

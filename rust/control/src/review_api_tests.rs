@@ -4052,6 +4052,8 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
     );
     fixture.database.transaction(|tx| {
         tx.execute("UPDATE repositories SET root_path=$1 WHERE repository_id='project-alpha'",[&repository])?;
+        // The registered checkout must resolve to the fixture's real Git identity.
+        assert_eq!(tx.execute("UPDATE worktrees SET worktree_path=$1 WHERE repository_id='project-alpha' AND worktree_id='w1111111111111111'", [&repository])?, 1);
         tx.execute_batch("INSERT INTO tasks(task_id,repository_id,seq,position,title,outcome,kind,status,created_at,created_by,updated_at) VALUES('fixture-outcome','project-alpha',2,2,'Review scoped usage','Prove explicit operation attribution','improvement','in_progress','1970-01-01T00:00:00Z','fixture','1970-01-01T00:00:00Z')")?;
         Ok(())
     }).unwrap();
@@ -4207,11 +4209,25 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
     assert!(!legacy.exists());
     assert_eq!(prepared.usage.totals.total_tokens, Some(fixture_tokens));
     assert_eq!(prepared.usage.coverage.sources[0].source, "usage-v2");
-    let direct = fixture.direct_usage_summary(
+    let (direct, supports_worktrees) = fixture.direct_usage_summary(
         Path::new(&repository),
         &scope,
         &prepared.usage.coverage.sources[0].source_watermark,
     );
+    if supports_worktrees {
+        let report = &direct["report"];
+        assert_eq!(report["worktreeAttributionVersion"], 1);
+        assert_eq!(report["worktreeCoverage"]["assignedOperationCount"], 0);
+        assert_eq!(
+            report["worktreeCoverage"]["unassignedOperationCount"],
+            report["counts"]["operations"]
+        );
+        assert_eq!(
+            report["worktreeCoverage"]["assignedTokenObservationCount"],
+            0
+        );
+        assert_eq!(report["worktrees"], json!([]));
+    }
     let counts = &direct["report"]["counts"];
     let totals = &prepared.usage.totals;
     assert_eq!(totals.operations, counts["operations"].as_u64());
@@ -4342,7 +4358,7 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
         saved
     );
     check_candidate_progress(&fixture, Path::new(&repository), end, fixture_tokens);
-    check_candidate_repository_ranges(&fixture, end, fixture_tokens);
+    check_candidate_repository_ranges(&fixture, end, fixture_tokens, supports_worktrees);
 }
 
 fn candidate_usage_plane(fixture: &Fixture, end: u64) -> ControlPlane {
@@ -4359,7 +4375,12 @@ fn candidate_usage_plane(fixture: &Fixture, end: u64) -> ControlPlane {
     .unwrap()
 }
 
-fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
+fn check_candidate_repository_ranges(
+    fixture: &Fixture,
+    end: u64,
+    tokens: u64,
+    supports_worktrees: bool,
+) {
     use std::time::{Duration, Instant};
     // The exported fixture supplies the sole measured checkout. Exercise
     // successful but unobserved identities, existing non-repositories and
@@ -4470,15 +4491,71 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
             started.elapsed()
         );
     }
-    check_unavailable_worktrees(&plane, &user);
+    if supports_worktrees {
+        check_candidate_worktrees(&plane, &user, tokens);
+    } else {
+        check_unavailable_worktrees(&plane, &user);
+    }
     let all = settled_repository_detail(
         &plane,
         &user,
         json!({"repository_id":"project-alpha"}),
-        |detail| assert_eq!(detail["worktree_scope"]["attribution_available"], false),
+        |detail| {
+            let scope = &detail["worktree_scope"];
+            assert!(scope["selected_worktree_ids"].is_null());
+            assert_eq!(scope["include_unassigned"], true);
+            if !supports_worktrees {
+                assert_eq!(scope["attribution_available"], false);
+            }
+        },
+    );
+    assert_eq!(
+        all["worktree_scope"]["attribution_available"],
+        supports_worktrees
     );
     assert_eq!(all["totals"]["total_tokens"], tokens);
     check_cleared_worktrees(&plane, &user, "24h", 24);
+}
+
+// The producer fixture predates checkout capture. Even with a valid current
+// checkout identity, history without a recorded checkout stays unassigned.
+fn check_candidate_worktrees(plane: &ControlPlane, user: &Caller, tokens: u64) {
+    const PRIMARY: &str = "w1111111111111111";
+    for (ids, include, expected) in [
+        (json!([]), true, Some(tokens)),
+        (Value::Null, false, None),
+        (json!([PRIMARY]), false, None),
+        (json!([PRIMARY]), true, Some(tokens)),
+    ] {
+        let detail = settled_repository_detail(
+            plane,
+            user,
+            json!({"repository_id":"project-alpha", "range":"24h",
+                "worktree_ids":ids, "include_unassigned":include}),
+            |reply| {
+                let scope = &reply["worktree_scope"];
+                assert_eq!(scope["selected_worktree_ids"], ids);
+                assert_eq!(scope["include_unassigned"], include);
+                // A cold read may be empty. It must never borrow another scope's total.
+                if !reply["totals"]["total_tokens"].is_null() {
+                    assert_eq!(reply["totals"]["total_tokens"], json!(expected));
+                }
+            },
+        );
+        let scope = &detail["worktree_scope"];
+        let coverage = &detail["coverage"];
+        assert_eq!(
+            scope["attribution_available"], true,
+            "{ids} include={include} {coverage}"
+        );
+        assert_eq!(scope["worktrees"][0]["available"], ids == json!([PRIMARY]));
+        assert_eq!(coverage["available_collectors"], 1);
+        assert_eq!(coverage["unavailable_reasons"], json!({}));
+        assert_eq!(detail["totals"]["total_tokens"], json!(expected));
+        if expected.is_none() {
+            assert_eq!(coverage["state"], "unobserved");
+        }
+    }
 }
 
 fn check_candidate_progress(fixture: &Fixture, root: &std::path::Path, end: u64, tokens: u64) {

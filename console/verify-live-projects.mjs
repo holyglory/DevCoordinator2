@@ -285,25 +285,34 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
       const toggle = page.locator('[data-usage-worktree-scope-toggle]');
       const apply = scope.locator('[data-usage-worktree-apply]');
       const choices = scope.locator('[data-usage-worktree-id]');
-      const selectedCopy = choices.first();
       const focused = () => toggle.evaluate(node => document.activeElement === node);
       await toggle.press('Enter');
-      check('Usage shows the registered worktrees in its selection dialog', await choices.count() > 1
+      const count = await choices.count();
+      // Check two distinct copies, then the subset where it differs from All.
+      // A provider can identify a checkout even when it has no usage in this period.
+      const ids = await choices.evaluateAll(nodes => nodes.slice(0, 2).map(node => node.dataset.usageWorktreeId));
+      check('Usage shows the registered worktrees in its selection dialog', new Set(ids).size === 2
         && await scope.isVisible() && await scope.locator('[data-usage-worktree-all]').isChecked());
-      const id = await selectedCopy.getAttribute('data-usage-worktree-id');
-      for (const empty of [false, true]) {
+      const selections = ids.map(id => [id]);
+      if (count > ids.length) selections.push(ids);
+      selections.push([]);
+      for (const [index, requested] of selections.entries()) {
+        const empty = requested.length === 0;
         const response = page.waitForResponse(async result => {
           if (new URL(result.url()).pathname !== '/api/v3/usage.repository' || !result.ok()) return false;
+          const params = result.request().postDataJSON();
+          const sameIds = keys => keys?.length === requested.length && requested.every(id => keys.includes(id));
+          if (params.repository_id !== repository || params.range !== range || params.include_unassigned !== false
+              || !sameIds(params.worktree_ids)) return false;
           const {data} = await result.json();
           const selection = data?.worktree_scope;
-          const keys = selection?.selected_worktree_ids;
-          return data?.repository_id === repository && data.range === range && !selection?.include_unassigned
-            && (empty ? keys?.length === 0 : keys?.length === 1 && keys[0] === id)
-            && !data.coverage.loading && !['cache_refresh','source_read'].includes(data.coverage.snapshot?.progress_stage);
+          return data?.repository_id === repository && data.range === range && selection?.include_unassigned === false
+            && sameIds(selection.selected_worktree_ids)
+            && !await page.evaluate(coverage => window.DevCoordinatorUsageLoading.pending(coverage), data.coverage);
         }, {timeout});
-        if (empty) await toggle.press('Enter');
+        if (index) await toggle.press('Enter');
         await scope.locator('[data-usage-worktree-clear]').press('Enter');
-        if (!empty) await selectedCopy.press('Space');
+        for (const id of requested) await choices.nth(ids.indexOf(id)).press('Space');
         await apply.press('Enter');
         const {data: selected} = await (await response).json();
         const supported = !empty && selected.worktree_scope.attribution_available;
@@ -316,13 +325,30 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
             held && !reason.length && selected.coverage.state === 'unobserved' && !selected.worktree_scope.attribution_available
             && !selected.coverage.snapshot?.refresh_failed && !await page.locator('.usage-coverage-indicator.bad').count()
             && await focused());
+        } else if (!supported) {
+          check(`Worktree selection ${index + 1} has no borrowed total when attribution is unavailable`,
+            await focused() && held && selected.coverage.state === 'unavailable' && reason.length > 0
+            && reason.every(key => ['worktree_mapping_unavailable','worktree_attribution_unavailable'].includes(key))
+            && await page.locator('.usage-coverage-indicator.setup').count() === 1);
         } else {
-          check('A single worktree shows only attributable usage or a neutral explanation',
-            await focused() && (supported
-              ? await page.locator('.usage-metric .v').first().evaluate((node, count) => count != null
-                && node.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), selected.totals.total_tokens)
-              : held && reason.length > 0 && reason.every(key => ['worktree_mapping_unavailable','worktree_attribution_unavailable'].includes(key))
-                && await page.locator('.usage-coverage-indicator.setup').count() === 1));
+          const tokens = selected.totals.total_tokens;
+          const {coverage, worktree_scope: selection} = selected;
+          const matches = requested.every(id => selection.worktrees.some(row => row.worktree_id === id && row.available))
+            && selection.worktrees.every(row => !row.available || requested.includes(row.worktree_id));
+          const exact = matches && coverage.available_collectors > 0 && !coverage.snapshot?.refresh_failed && await focused();
+          const headline = page.locator('.usage-metric .v').first();
+          if (coverage.state === 'unobserved') {
+            check(`Worktree selection ${index + 1} without activity shows no token count`,
+              exact && tokens === null && !reason.length && coverage.contributing_collectors === 0
+              && await headline.innerText() === '—'
+              && await page.locator('.usage-coverage-indicator').evaluate(node =>
+                node.title === window.DevCoordinatorI18n.t('common.no_usage_measured_in_this_period_0fc97c')));
+          } else {
+            check(`Worktree selection ${index + 1} shows only its measured total`,
+              exact && ['complete','partial'].includes(coverage.state) && Number.isSafeInteger(tokens) && tokens >= 0
+              && await headline.evaluate((node, value) =>
+                node.textContent === window.DevCoordinatorI18n.number(value, {notation:'compact',maximumFractionDigits:1}), tokens));
+          }
         }
       }
       await toggle.press('Enter');
