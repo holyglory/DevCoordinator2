@@ -48652,6 +48652,13 @@
                   }
                 ]
               },
+              "earlier_visual_evidence_error_code": {
+                "description": "A deferred or unreadable history is distinct from a completed search with no match.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "execution_capacity": {
                 "anyOf": [
                   {

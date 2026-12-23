@@ -1058,6 +1058,9 @@ pub struct TestListRow {
     pub visual_evidence: VisualEvidenceSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_visual_evidence: Option<EarlierVisualEvidence>,
+    /// A deferred or unreadable history is distinct from a completed search with no match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_visual_evidence_error_code: Option<String>,
     #[serde(flatten)]
     pub summary: TestSummary,
 }

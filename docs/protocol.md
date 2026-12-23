@@ -254,3 +254,18 @@ omit case streams and detailed failure payloads. Truncation flags remain explici
 Use `test.status` for one current run's details. Console follows list cursors and
 shows the initial scoped results before loading later pages. It loads additional
 check details when their disclosure opens.
+
+The page spends at most four seconds waiting for optional screenshot summaries.
+Current and earlier evidence can finish independently. If storage is still busy,
+the current run stays visible. A current `visual_evidence.error_code` of `busy`
+means the counts are unknown. Retry the list to check again. A missing retained
+run instead reports `test_evidence_expired`, and an invalid manifest contributes
+to `issue_count`. Counts include distinct images whose current file size and PNG
+dimensions match. Opening an image still requires a full digest check.
+
+`earlier_visual_evidence` identifies the newest preceding run with readable
+screenshots. If the history search was deferred, the row contains
+`earlier_visual_evidence_error_code` set to `busy`. Unreadable history metadata
+reports `test_log_unavailable`. When the search completes without a match,
+both earlier fields are omitted. A known run remains addressable through
+`test.evidence.get` and `test.evidence.image` independently of the list.

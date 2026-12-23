@@ -2363,6 +2363,7 @@ impl TestLifecycle {
                 display_name,
                 repository_source,
                 earlier_visual_evidence: None,
+                earlier_visual_evidence_error_code: None,
                 visual_evidence: devcoordinator2_api::results::VisualEvidenceSummary {
                     status: "unavailable".to_owned(),
                     bundle_count: 0,

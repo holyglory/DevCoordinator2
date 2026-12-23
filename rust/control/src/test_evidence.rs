@@ -6,6 +6,8 @@
 //! host paths. Screenshot feedback is an immutable overlay linked atomically
 //! to an ordinary Plan `user_feedback` task.
 
+mod list;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -64,6 +66,7 @@ pub struct TestEvidenceService {
     database: Database,
     registry: Registry,
     clock: Arc<dyn Clock>,
+    list_readers: list::Readers,
 }
 
 impl TestEvidenceService {
@@ -76,6 +79,7 @@ impl TestEvidenceService {
             database,
             registry,
             clock,
+            list_readers: list::Readers::default(),
         }
     }
 
@@ -109,16 +113,7 @@ impl TestEvidenceService {
         worktree: &Path,
         run_id: &str,
     ) -> Result<VisualEvidenceSummary, ProtocolError> {
-        validate_run_id(run_id)?;
-        let loaded = self.load(worktree, run_id)?;
-        Ok(VisualEvidenceSummary {
-            status: availability(&loaded.bundles),
-            bundle_count: bounded_u32(loaded.bundles.len()),
-            image_count: bounded_u32(loaded.images.len()),
-            issue_count: bounded_u32(loaded.issues.len()),
-            issues_truncated: loaded.issues.len() >= 64,
-            error_code: None,
-        })
+        list::Scan::Direct.summary(worktree, run_id)
     }
 
     pub fn lookup(
@@ -209,35 +204,7 @@ impl TestEvidenceService {
     /// Attach bounded evidence availability to lifecycle-owned current runs
     /// without repeating caller Git discovery for every row.
     pub fn enrich_list(&self, list: &mut TestList) {
-        for run in &mut list.runs {
-            run.visual_evidence = self
-                .summary_registered(Path::new(&run.worktree_path), &run.summary.run_id)
-                .unwrap_or_else(|error| VisualEvidenceSummary {
-                    status: "unavailable".to_owned(),
-                    bundle_count: 0,
-                    image_count: 0,
-                    issue_count: 0,
-                    issues_truncated: false,
-                    error_code: Some(error.code.to_string()),
-                });
-            run.earlier_visual_evidence = crate::test_state::TestRunStore
-                .read_history(Path::new(&run.worktree_path))
-                .unwrap_or_default()
-                .into_iter()
-                .rev()
-                .filter(|entry| entry.run_id != run.summary.run_id)
-                .find_map(|entry| {
-                    let evidence = self
-                        .summary_registered(Path::new(&run.worktree_path), &entry.run_id)
-                        .ok()?;
-                    (evidence.image_count > 0).then_some(EarlierVisualEvidence {
-                        run_id: entry.run_id,
-                        test: entry.test,
-                        started_at: entry.started_at,
-                        visual_evidence: evidence,
-                    })
-                });
-        }
+        self.list_readers.enrich(list);
     }
 
     pub fn image(
@@ -286,43 +253,17 @@ impl TestEvidenceService {
     }
 
     fn load(&self, worktree: &Path, run_id: &str) -> Result<LoadedEvidence, ProtocolError> {
-        let run = open_run_directory(worktree, run_id).map_err(|_| expired())?;
         let mut bundles = Vec::new();
         let mut images = HashMap::new();
-        let mut issues = Vec::new();
-        for leaf in manifest_leaves(&run) {
-            let Ok(evidence) = open_evidence_directory(&run, &leaf) else {
-                continue;
-            };
-            let remaining = MAX_MANIFESTS.saturating_sub(bundles.len());
-            for directory in manifest_directories(&evidence, remaining) {
-                let result = (|| {
-                    let manifest_directory = open_relative_directory(&evidence, &directory)?;
-                    let raw = read_bounded_regular(
-                        &manifest_directory,
-                        MANIFEST_NAME,
-                        MAX_MANIFEST_BYTES,
-                    )?;
-                    sanitize_manifest(&manifest_directory, &raw, &leaf, run_id, &directory)
-                })();
-                match result {
-                    Ok((bundle, bundle_images)) => {
-                        bundles.push(bundle);
-                        images.extend(bundle_images);
-                    }
-                    Err(_) if issues.len() < 64 => issues.push(EvidenceIssue {
-                        check: leaf.check.clone(),
-                        phase: leaf.phase.clone(),
-                        case: leaf.case.clone().unwrap_or_default(),
-                        code: "invalid_evidence".to_owned(),
-                    }),
-                    Err(_) => {}
-                }
-            }
-            if bundles.len() >= MAX_MANIFESTS {
-                break;
-            }
-        }
+        let issues = Self::read_bundles(
+            worktree,
+            run_id,
+            list::Scan::Direct,
+            |bundle, bundle_images| {
+                bundles.push(bundle);
+                images.extend(bundle_images);
+            },
+        )?;
         bundles.sort_by(|left, right| {
             (
                 &left.check,
@@ -342,6 +283,57 @@ impl TestEvidenceService {
             images,
             issues,
         })
+    }
+
+    fn read_bundles(
+        worktree: &Path,
+        run_id: &str,
+        scan: list::Scan<'_>,
+        mut collect: impl FnMut(EvidenceBundle, HashMap<String, Image>),
+    ) -> Result<Vec<EvidenceIssue>, ProtocolError> {
+        let run = open_run_directory(worktree, run_id).map_err(|_| expired())?;
+        let mut bundle_count = 0;
+        let mut issues = Vec::new();
+        for leaf in manifest_leaves(&run, scan) {
+            if scan.expired() {
+                break;
+            }
+            let Ok(evidence) = open_evidence_directory(&run, &leaf) else {
+                continue;
+            };
+            let remaining = MAX_MANIFESTS.saturating_sub(bundle_count);
+            for directory in manifest_directories(&evidence, remaining, scan) {
+                if scan.expired() {
+                    break;
+                }
+                let result = (|| {
+                    let manifest_directory = open_relative_directory(&evidence, &directory)?;
+                    let raw = read_bounded_regular(
+                        &manifest_directory,
+                        MANIFEST_NAME,
+                        MAX_MANIFEST_BYTES,
+                    )?;
+                    sanitize_manifest(&manifest_directory, &raw, &leaf, run_id, &directory, scan)
+                })();
+                match result {
+                    Ok((bundle, bundle_images)) => {
+                        bundle_count += 1;
+                        collect(bundle, bundle_images);
+                    }
+                    Err(_) if issues.len() < 64 => issues.push(EvidenceIssue {
+                        check: leaf.check.clone(),
+                        phase: leaf.phase.clone(),
+                        case: leaf.case.clone().unwrap_or_default(),
+                        code: "invalid_evidence".to_owned(),
+                    }),
+                    Err(_) => {}
+                }
+            }
+            if bundle_count >= MAX_MANIFESTS {
+                break;
+            }
+        }
+        Ok(issues)
     }
 
     pub(crate) fn repository_id_for(
@@ -553,7 +545,7 @@ fn evidence_page_result(
         repository_id,
         worktree_id,
         run_id,
-        status: availability(&loaded.bundles),
+        status: availability(loaded.bundles.len()),
         bundles,
         feedback,
         issues_truncated: loaded.issues.len() >= 64,
@@ -729,14 +721,17 @@ fn read_bounded_regular(parent: &File, name: &str, maximum: usize) -> Result<Vec
     Ok(bytes)
 }
 
-fn manifest_leaves(run: &File) -> Vec<Leaf> {
+fn manifest_leaves(run: &File, scan: list::Scan<'_>) -> Vec<Leaf> {
     let Ok(checks_directory) = open_directory(run, "checks") else {
         return Vec::new();
     };
-    let mut checks = directory_names(&checks_directory, check_regex);
+    let mut checks = directory_names(&checks_directory, check_regex, scan);
     checks.truncate(64);
     let mut leaves = Vec::new();
     for check_name in checks {
+        if scan.expired() {
+            break;
+        }
         let Ok(check_directory) = open_directory(&checks_directory, &check_name) else {
             continue;
         };
@@ -753,10 +748,13 @@ fn manifest_leaves(run: &File) -> Vec<Leaf> {
         let Ok(cases_directory) = open_directory(&check_directory, "cases") else {
             continue;
         };
-        for case_name in directory_names(&cases_directory, case_regex)
+        for case_name in directory_names(&cases_directory, case_regex, scan)
             .into_iter()
             .take(MAX_MANIFESTS)
         {
+            if scan.expired() {
+                break;
+            }
             let leaf = Leaf {
                 check: check_name.clone(),
                 phase: "case".to_owned(),
@@ -774,7 +772,7 @@ fn manifest_leaves(run: &File) -> Vec<Leaf> {
     leaves
 }
 
-fn manifest_directories(evidence: &File, maximum: usize) -> Vec<Vec<String>> {
+fn manifest_directories(evidence: &File, maximum: usize, scan: list::Scan<'_>) -> Vec<Vec<String>> {
     let mut result = Vec::new();
     if maximum == 0 {
         return result;
@@ -788,8 +786,8 @@ fn manifest_directories(evidence: &File, maximum: usize) -> Vec<Vec<String>> {
     let Ok(runs) = open_directory(evidence, MULTI_BUNDLE_DIRECTORY) else {
         return result;
     };
-    for name in directory_names(&runs, digest_regex) {
-        if result.len() >= maximum {
+    for name in directory_names(&runs, digest_regex, scan) {
+        if scan.expired() || result.len() >= maximum {
             break;
         }
         let Ok(bundle) = open_directory(&runs, &name) else {
@@ -815,12 +813,19 @@ fn has_regular_file(directory: &File, name: &str) -> bool {
     .is_some_and(|metadata| metadata.is_file())
 }
 
-fn directory_names(directory: &File, predicate: fn() -> &'static Regex) -> Vec<String> {
+fn directory_names(
+    directory: &File,
+    predicate: fn() -> &'static Regex,
+    scan: list::Scan<'_>,
+) -> Vec<String> {
     let Ok(mut entries) = Dir::read_from(directory) else {
         return Vec::new();
     };
     let mut names = Vec::new();
     for entry in &mut entries {
+        if scan.expired() {
+            return Vec::new();
+        }
         let Ok(entry) = entry else { continue };
         let Ok(name) = entry.file_name().to_str() else {
             continue;
@@ -964,6 +969,7 @@ fn sanitize_manifest(
     leaf: &Leaf,
     governed_run_id: &str,
     directory: &[String],
+    scan: list::Scan<'_>,
 ) -> Result<(EvidenceBundle, HashMap<String, Image>), ReadError> {
     validate_manifest_shape(raw)?;
     let manifest: Manifest = serde_json::from_slice(raw).map_err(|_| ReadError::Unsafe)?;
@@ -983,13 +989,17 @@ fn sanitize_manifest(
     validate_required_coverage(&manifest.coverage)?;
     let manifest_sha = sha256_hex(raw);
     let mut seen_cells = HashSet::new();
-    let mut cells = Vec::with_capacity(manifest.cells.len());
-    let mut images = HashMap::new();
-    for source in manifest.cells {
-        if !seen_cells.insert(source.cell_id.clone()) {
-            return Err(ReadError::Unsafe);
-        }
-        let mut cell = sanitize_cell(&source, &manifest.run_id)?;
+    if manifest
+        .cells
+        .iter()
+        .any(|source| !seen_cells.insert(&source.cell_id))
+    {
+        return Err(ReadError::Unsafe);
+    }
+    let checked = scan.cells(&manifest.cells, |source| {
+        let mut cell = sanitize_cell(source, &manifest.run_id)?;
+        #[cfg(test)]
+        scan.before_cell(manifest_directory);
         let (viewport, viewport_image) = sanitize_screenshot(
             manifest_directory,
             leaf,
@@ -1012,7 +1022,12 @@ fn sanitize_manifest(
             viewport,
             full_page,
         };
-        for candidate in [viewport_image, full_page_image].into_iter().flatten() {
+        Ok((cell, [viewport_image, full_page_image]))
+    })?;
+    let mut cells = Vec::with_capacity(checked.len());
+    let mut images = HashMap::new();
+    for (cell, candidates) in checked {
+        for candidate in candidates.into_iter().flatten() {
             images.insert(
                 candidate.image_id.clone(),
                 Image {
@@ -1579,8 +1594,8 @@ fn positive(value: u32, maximum: u32) -> Result<(), ReadError> {
     Ok(())
 }
 
-fn availability(bundles: &[EvidenceBundle]) -> String {
-    if bundles.is_empty() {
+fn availability(bundle_count: usize) -> String {
+    if bundle_count == 0 {
         "unavailable"
     } else {
         "available"
@@ -3075,25 +3090,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_dispatcher_preserves_feedback_lifecycle_without_edge_git_access() {
-        let world = world();
-        fs::rename(
-            world.repo.join(".git"),
-            world.repo.join(".git-unavailable-fixture"),
-        )
-        .unwrap();
+    mod list_reads;
+
+    fn dispatcher(world: &World) -> (crate::control_plane::ControlPlane, Caller) {
         let edge_uid = rustix::process::getuid().as_raw() + 1;
         let mut owner = caller("owner@example.test");
         owner.uid = edge_uid;
         owner.gid = edge_uid;
-        assert!(
-            world
-                .service
-                .registry
-                .repository_status(&world.repo, Some((edge_uid, edge_uid)))
-                .is_err()
-        );
         world.database.transaction(|connection| {
             connection.execute("INSERT INTO users(user_id,email,administrator,created_at,created_by) VALUES('u1111111111111111','owner@example.test',1,'now','fixture')", [])?;
             Ok(())
@@ -3124,6 +3127,25 @@ mod tests {
             Arc::new(crate::platform::FixedClock(datetime!(2026-09-08 17:00 UTC))),
         )
         .unwrap();
+        (plane, owner)
+    }
+
+    #[test]
+    fn public_dispatcher_preserves_feedback_lifecycle_without_edge_git_access() {
+        let world = world();
+        fs::rename(
+            world.repo.join(".git"),
+            world.repo.join(".git-unavailable-fixture"),
+        )
+        .unwrap();
+        let (plane, owner) = dispatcher(&world);
+        assert!(
+            world
+                .service
+                .registry
+                .repository_status(&world.repo, Some((owner.uid, owner.gid)))
+                .is_err()
+        );
         let reference = json!({"path":world.repo,"run_id":RUN_ID});
         let readable = plane
             .execute("test.evidence.get", reference.clone(), &owner)
@@ -3951,6 +3973,7 @@ writeJourneyEvidenceArtifact({...original,pages,coverage,plan:{plannedPageCount:
                 display_name: "repo".to_owned(),
                 repository_source: None,
                 earlier_visual_evidence: None,
+                earlier_visual_evidence_error_code: None,
                 visual_evidence: VisualEvidenceSummary {
                     status: "unavailable".to_owned(),
                     bundle_count: 0,

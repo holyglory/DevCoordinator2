@@ -61,6 +61,12 @@ List visible test summaries with an optional `repository_id`, a page
 another checkout. The result can be empty, for example when there is no
 visible run for that checkout.
 
+If screenshot storage is slow, the list still returns run results.
+`visual_evidence.error_code` and `earlier_visual_evidence_error_code` can
+independently report `busy`. Retry for the deferred counts or use
+`test.evidence.get` for a known run. See the [list response contract](protocol.md)
+for missing, invalid and unavailable evidence.
+
 ## test.start
 
 Args:
