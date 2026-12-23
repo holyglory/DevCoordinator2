@@ -378,6 +378,7 @@ pub struct CheckoutObservationCursor {
     content: Option<fs::CheckoutSnapshot>,
     manual_losses: BTreeSet<&'static str>,
     retained: Option<RetainedIgnored>,
+    rechecking: bool,
     git_after: GitProbe,
     pub(crate) entries_hashed: u64,
     pub(crate) bytes_hashed: u64,
@@ -385,6 +386,20 @@ pub struct CheckoutObservationCursor {
 impl CheckoutObservationCursor {
     pub(crate) fn content_ready(&self) -> bool {
         self.content.is_some()
+    }
+
+    /// A retry must compare against the original Git and content proof.
+    /// Discard only the final Git cache. The walk checks the same names,
+    /// identities and timestamps again without rehashing source bytes.
+    pub(crate) fn retry_verification(&mut self) {
+        let walk = self.snapshot.as_ref().expect("completed checkout walk");
+        self.content = None;
+        self.git_after = GitProbe::default();
+        self.bytes_hashed = self
+            .git_before
+            .bytes_hashed()
+            .saturating_add(walk.progress().1);
+        self.rechecking = true;
     }
 
     pub(crate) fn phase(&self) -> &'static str {
@@ -470,6 +485,11 @@ impl HostBackend {
                 .snapshot
                 .as_mut()
                 .expect("checkout snapshot initialized");
+            // Reopen the tree only after validating its path and binding on
+            // this turn, and keep the usual maintenance budget for every pass.
+            if cursor.rechecking {
+                walk.recheck_metadata()?;
+            }
             cursor.content = walk.step(budget.entries, budget.bytes, budget.elapsed)?;
             let (entries, bytes, _) = walk.progress();
             cursor.entries_hashed = entries;
@@ -524,9 +544,29 @@ impl HostBackend {
                 }
             }
         }
-        state.source_scope.manual_losses = std::mem::take(&mut cursor.manual_losses);
-        state.retained = cursor.retained.take();
-        let snapshot = cursor.content.take().expect("checkout content observed");
+        // A recovery copy is outside the tree covered by the metadata pass.
+        if cursor.rechecking
+            && let Some(expected) = &cursor.retained
+            && self
+                .retained_ignored(
+                    binding,
+                    context,
+                    &state.ignored_names,
+                    &mut SourceScope::default(),
+                )
+                .as_ref()
+                != Some(expected)
+        {
+            return Err(blocked("checkout_retained_copy_changed"));
+        }
+        // Keep the proof intact through every fallible step, including
+        // reconciliation and progress writes by the calling service.
+        state
+            .source_scope
+            .manual_losses
+            .clone_from(&cursor.manual_losses);
+        state.retained.clone_from(&cursor.retained);
+        let snapshot = cursor.content.as_ref().expect("checkout content observed");
         let identity = fs::identity(&binding.path)?;
         if identity != (snapshot.measurement.device, snapshot.measurement.inode) {
             return Err(blocked("identity_changed"));
@@ -543,7 +583,7 @@ impl HostBackend {
         integration: Option<IntegrationProof>,
         context: &Context,
         state: GitState,
-        snapshot: fs::CheckoutSnapshot,
+        snapshot: &fs::CheckoutSnapshot,
         identity: (u64, u64),
     ) -> Result<(Record, BoundCheckout), ProtocolError> {
         let mut record = self.candidate(
@@ -713,7 +753,7 @@ impl HostBackend {
             possible_data_loss: losses,
             blockers,
             estimated_reclaimable_bytes: record.artifact.allocated_bytes,
-            content_fingerprint: snapshot.fingerprint,
+            content_fingerprint: snapshot.fingerprint.clone(),
             artifacts: Vec::new(),
             retained_external_artifacts: 0,
             retained_external_bytes: Some(0),

@@ -1119,6 +1119,28 @@ mod cursor_tests {
         );
         assert!(bounded.nested_git && bounded.protected_metadata && bounded.multiply_linked);
         assert!(MeasurementCursor::new(&root.join("alias")).is_err());
+
+        // Only a deliberate metadata check may reuse a completed checkout
+        // walk. It must still yield, without charging the source bytes twice.
+        let mut walk = CheckoutSnapshotCursor::new(&root).unwrap();
+        let slice =
+            |walk: &mut CheckoutSnapshotCursor| walk.step(3, 64, std::time::Duration::from_secs(1));
+        let finish = |walk: &mut CheckoutSnapshotCursor| {
+            (0..100)
+                .find_map(|_| slice(walk).unwrap())
+                .expect("bounded checkout walk")
+        };
+        let original = finish(&mut walk);
+        let (entries, bytes, _) = walk.progress();
+        assert_eq!(
+            slice(&mut walk).unwrap_err().message,
+            "checkout_snapshot_already_complete"
+        );
+        walk.recheck_metadata().unwrap();
+        assert!(slice(&mut walk).unwrap().is_none());
+        assert_eq!(finish(&mut walk), original);
+        assert_eq!((walk.progress().0, walk.progress().1), (entries, bytes));
+
         let (closed, proof) = measure_closed_links(&root).unwrap();
         assert_eq!(closed, bounded);
         proof.validate().unwrap();

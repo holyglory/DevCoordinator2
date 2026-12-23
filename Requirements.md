@@ -663,6 +663,12 @@ not contradict them.
   during checkout removal. A folder name, a tracked file or a declaration
   inside the checkout cannot exempt credentials or private messages from
   protection. Keep generic storage cleanup and ignored-file review separate.
+- **REQ-CLEANUP-17** (2026-12-23) Keep a checkout review on the same job
+  when a temporary conflict interrupts the final Git check, verification
+  of a recovery copy or saving progress. Count each target once. Recheck
+  incomplete observations and hold any target whose safety cannot be
+  established. Keep the requested grouping, protections and deadlines.
+  A retry cannot grant or extend approval for loss.
 
 ## Event notifications (REQ-EVENT)
 
