@@ -44,41 +44,23 @@ fn read(path: &Path) -> Result<Option<String>, ProtocolError> {
     }
 }
 
-fn process(text: &str) -> Result<(&str, u64, u64), ProtocolError> {
-    let fields = text
-        .rsplit_once(')')
-        .ok_or_else(unavailable)?
-        .1
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    let state = *fields.first().ok_or_else(unavailable)?;
-    let flags = fields
-        .get(6)
-        .ok_or_else(unavailable)?
-        .parse()
-        .map_err(|_| unavailable())?;
-    let ticks = fields
-        .get(19)
-        .ok_or_else(unavailable)?
-        .parse()
-        .map_err(|_| unavailable())?;
-    Ok((state, flags, ticks))
-}
-
-fn namespace(path: &Path, observed: &mut BTreeMap<(u64, u64), File>) -> Result<(), ProtocolError> {
+fn namespace(
+    path: &Path,
+    observed: &mut BTreeMap<(u64, u64), File>,
+) -> Result<bool, ProtocolError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 || e.raw_os_error() == Some(libc::ESRCH) =>
         {
-            return Ok(());
+            return Ok(false);
         }
         Err(_) => return Err(unavailable()),
     };
     let m = file.metadata().map_err(|_| unavailable())?;
     observed.entry((m.dev(), m.ino())).or_insert(file);
-    Ok(())
+    Ok(true)
 }
 
 fn kernel_device(device: u64) -> Result<u32, ProtocolError> {
@@ -178,26 +160,66 @@ pub(super) fn ensure(
     ensure_with_missing(source, entries, deadline, &BTreeSet::new())
 }
 
+fn deadline_error() -> ProtocolError {
+    blocked("terminal runtime IPC inspection exceeded the relocation review deadline")
+}
+
 pub(super) fn ensure_with_missing(
     source: &Path,
     entries: &[Entry],
     deadline: std::time::Instant,
     missing_socket_names: &BTreeSet<Vec<u8>>,
 ) -> Result<(), ProtocolError> {
-    let within_budget = || {
-        if std::time::Instant::now() < deadline {
-            Ok(())
-        } else {
-            Err(blocked(
-                "terminal runtime IPC inspection exceeded the relocation review deadline",
-            ))
-        }
-    };
-    within_budget()?;
+    if std::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
     if unsafe { libc::geteuid() } != 0 {
         return Err(unavailable());
     }
     super::super::copy_transfer::safety::ensure_terminal_ipc_mounts_until(source, deadline)?;
+    ensure_processes(
+        Path::new("/proc"),
+        entries,
+        deadline,
+        missing_socket_names,
+        &mut crate::process_stat::ExitChecks::new(Some(deadline)),
+    )
+}
+
+fn ensure_processes(
+    proc_root: &Path,
+    entries: &[Entry],
+    deadline: std::time::Instant,
+    missing_socket_names: &BTreeSet<Vec<u8>>,
+    checks: &mut crate::process_stat::ExitChecks,
+) -> Result<(), ProtocolError> {
+    let incomplete = |_| {
+        if std::time::Instant::now() >= deadline {
+            deadline_error()
+        } else {
+            unavailable()
+        }
+    };
+    checks.scan_as(incomplete, |exits| {
+        inspect_processes(proc_root, entries, deadline, missing_socket_names, exits)
+    })
+}
+
+fn inspect_processes(
+    proc_root: &Path,
+    entries: &[Entry],
+    deadline: std::time::Instant,
+    missing_socket_names: &BTreeSet<Vec<u8>>,
+    exits: &mut crate::process_stat::ProcessScan<'_>,
+) -> Result<(), ProtocolError> {
+    let within_budget = || {
+        if std::time::Instant::now() < deadline {
+            Ok(())
+        } else {
+            Err(deadline_error())
+        }
+    };
+    within_budget()?;
     let producers = entries
         .iter()
         .map(|entry| (entry.pid, entry.ticks))
@@ -218,22 +240,20 @@ pub(super) fn ensure_with_missing(
         .collect::<Result<BTreeSet<_>, ProtocolError>>()?;
     let mut namespaces = BTreeMap::new();
     let mut sockets = Vec::new();
+    let mut socket_owners = Vec::new();
     let mut handled = 0usize;
-    for row in std::fs::read_dir("/proc").map_err(|_| unavailable())? {
+    'process: for row in std::fs::read_dir(proc_root).map_err(|_| unavailable())? {
         within_budget()?;
         let row = row.map_err(|_| unavailable())?;
         let Some(pid) = row.file_name().to_str().and_then(|v| v.parse::<u32>().ok()) else {
             continue;
         };
         let root = row.path();
-        let Some(stat) = read(&root.join("stat"))? else {
+        let Some(ticks) = exits.live_start_ticks(&root, pid)? else {
             continue;
         };
-        let (state, flags, ticks) = process(&stat)?;
-        if flags & 0x0020_0000 != 0 || matches!(state, "Z" | "X" | "x") {
-            continue;
-        }
         let Some(status) = read(&root.join("status"))? else {
+            exits.confirm_exit(&root, pid, Some(ticks))?;
             continue;
         };
         let ids = status
@@ -247,22 +267,27 @@ pub(super) fn ensure_with_missing(
             .transpose()
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
-        if std::iter::once(pid)
-            .chain(ids)
-            .any(|id| producers.contains(&(id, ticks)))
-        {
+        if ids.first() != Some(&pid) || ids.contains(&0) {
+            return Err(unavailable());
+        }
+        if ids.into_iter().any(|id| producers.contains(&(id, ticks))) {
             return Err(blocked("terminal runtime IPC producer is still active"));
         }
-        namespace(&root.join("ns/net"), &mut namespaces)?;
+        if !namespace(&root.join("ns/net"), &mut namespaces)? {
+            exits.confirm_exit(&root, pid, Some(ticks))?;
+            continue;
+        }
         if pid == std::process::id() {
             continue;
         }
+        let before = sockets.len();
         let fds = match std::fs::read_dir(root.join("fd")) {
             Ok(fds) => fds,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
                     || e.raw_os_error() == Some(libc::ESRCH) =>
             {
+                exits.confirm_exit(&root, pid, Some(ticks))?;
                 continue;
             }
             Err(_) => return Err(unavailable()),
@@ -271,7 +296,10 @@ pub(super) fn ensure_with_missing(
             within_budget()?;
             let fd = match fd {
                 Ok(fd) => fd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                    exits.confirm_exit(&root, pid, Some(ticks))?;
+                    continue 'process;
+                }
                 Err(_) => return Err(unavailable()),
             };
             handled += 1;
@@ -313,7 +341,7 @@ pub(super) fn ensure_with_missing(
                     ));
                 }
                 Ok(name) if name.as_os_str().as_bytes().starts_with(b"net:[") => {
-                    namespace(&path, &mut namespaces)?
+                    namespace(&path, &mut namespaces)?;
                 }
                 Ok(_) => {}
                 Err(e)
@@ -321,6 +349,10 @@ pub(super) fn ensure_with_missing(
                         || e.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(_) => return Err(unavailable()),
             }
+        }
+        exits.finish_inspection(&root, pid, ticks)?;
+        if before != sockets.len() {
+            socket_owners.push((root, pid, ticks));
         }
     }
     if namespaces.len() > 1024 {
@@ -389,6 +421,12 @@ pub(super) fn ensure_with_missing(
                     || e.raw_os_error() == Some(libc::ESRCH) => {}
             Err(_) => return Err(unavailable()),
         }
+    }
+    // Socket classification above can revisit owner paths after the first
+    // scan. Recheck each identity once, including a leader which now has
+    // no visible descriptors but whose worker is still alive.
+    for (root, pid, ticks) in socket_owners {
+        exits.finish_inspection(&root, pid, ticks)?;
     }
     if extra_namespaces.len() > 1024 {
         return Err(unavailable());
@@ -665,4 +703,63 @@ fn unix_vfs() -> Result<Vec<UnixSocket>, ProtocolError> {
             at += (length + 3) & !3;
         }
     }
+}
+
+#[test]
+fn terminal_ipc_stays_protected_when_the_leader_exits() {
+    use crate::storage::native::process_tests::{fixture_pid, leader_view};
+    let temp = tempfile::tempdir().unwrap();
+    let producer = [Entry {
+        name: String::new(),
+        pid: fixture_pid(),
+        ticks: 42,
+        metadata: [0; 11],
+    }];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let inspect = || {
+        ensure_processes(
+            temp.path(),
+            &producer,
+            deadline,
+            &BTreeSet::new(),
+            &mut crate::process_stat::ExitChecks::brief(),
+        )
+    };
+    leader_view(temp.path(), "Z", 2);
+    let held = inspect();
+    leader_view(temp.path(), "Z", 1);
+    assert!(inspect().is_ok());
+    assert_eq!(held.unwrap_err().message, unavailable().message);
+    let task = leader_view(temp.path(), "S", 2);
+    std::fs::write(task.join("status"), format!("NSpid:\t{}\n", fixture_pid())).unwrap();
+    assert_eq!(
+        inspect().unwrap_err().message,
+        "terminal runtime IPC producer is still active"
+    );
+    // A live non-producer whose network namespace cannot be observed still
+    // prevents a complete inspection. An expired review cannot continue.
+    assert_eq!(
+        ensure_processes(
+            temp.path(),
+            &[],
+            deadline,
+            &BTreeSet::new(),
+            &mut crate::process_stat::ExitChecks::brief()
+        )
+        .unwrap_err()
+        .message,
+        unavailable().message
+    );
+    assert_eq!(
+        ensure_processes(
+            temp.path(),
+            &[],
+            std::time::Instant::now(),
+            &BTreeSet::new(),
+            &mut crate::process_stat::ExitChecks::brief()
+        )
+        .unwrap_err()
+        .message,
+        deadline_error().message
+    );
 }
