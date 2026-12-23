@@ -2,9 +2,11 @@ use super::{
     Backend, HostBackend, git_bytes, git_bytes_with_stderr, processes_reference, validate_path,
 };
 use crate::database::OptionalExtension;
+#[cfg(target_os = "linux")]
+use crate::storage::model::IgnoredReviewFile;
 use crate::storage::{
     blocked, db_error, fs, hash, invalid, json,
-    model::{Context, Discovery, IgnoredReview, IgnoredReviewFile, Locator, Record},
+    model::{Context, Discovery, IgnoredReview, Locator, Record},
     unavailable,
 };
 use devcoordinator2_api::{ProtocolError, storage as api};
@@ -20,7 +22,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 const MAX_IGNORED_REVIEW_FILES: usize = 128;
+#[cfg(target_os = "linux")]
 const MAX_IGNORED_REVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
 impl HostBackend {

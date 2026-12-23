@@ -1,25 +1,43 @@
 //! The provider owns its durable working directory. Keep temporary media and
 //! provider credentials in their separately configured locations.
-use super::{MAX_WORKING_DIRECTORY_BYTES, ProtocolError, invalid};
-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
-use rustix::io::Errno;
-use std::fs::File;
-use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use super::{ProtocolError, invalid};
+use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use {
+    super::MAX_WORKING_DIRECTORY_BYTES,
+    rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags},
+    rustix::io::Errno,
+    std::fs::File,
+    std::io,
+    std::os::fd::AsRawFd,
+    std::os::unix::fs::MetadataExt,
+    std::os::unix::process::CommandExt,
+    std::path::Component,
+    std::process::{Command, Stdio},
+};
+
+// Automatic setup requires openat2's no-symlink and mount guarantees.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn prepare(_: &Path, _: u32, _: u32) -> Result<PathBuf, ProtocolError> {
+    Err(invalid(
+        "Automatic Telegram agent workspace setup requires Linux.",
+    ))
+}
+
+#[cfg(target_os = "linux")]
 const BASE: &str = ".devcoordinator2";
+#[cfg(target_os = "linux")]
 const WORKSPACE: &str = "telegram-agent";
 
+#[cfg(target_os = "linux")]
 fn unavailable() -> ProtocolError {
     invalid(
         "Check the Telegram agent workspace. Use an account-owned private directory without symbolic links.",
     )
 }
 
+#[cfg(target_os = "linux")]
 fn directory(parent: &File, name: &str) -> io::Result<File> {
     fs::openat2(
         parent,
@@ -32,6 +50,7 @@ fn directory(parent: &File, name: &str) -> io::Result<File> {
     .map_err(Into::into)
 }
 
+#[cfg(target_os = "linux")]
 fn owned_child(parent: &File, name: &str, uid: u32, gid: u32) -> Result<File, ProtocolError> {
     let mut created = false;
     let child = match directory(parent, name) {
@@ -77,6 +96,7 @@ fn owned_child(parent: &File, name: &str, uid: u32, gid: u32) -> Result<File, Pr
     Ok(child)
 }
 
+#[cfg(target_os = "linux")]
 fn open_path(path: &Path) -> Result<File, ProtocolError> {
     fs::openat2(
         fs::CWD,
@@ -89,6 +109,7 @@ fn open_path(path: &Path) -> Result<File, ProtocolError> {
     .map_err(|_| unavailable())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn prepare(home: &Path, uid: u32, gid: u32) -> Result<PathBuf, ProtocolError> {
     let path = home.join(BASE).join(WORKSPACE);
     let current = rustix::process::geteuid();

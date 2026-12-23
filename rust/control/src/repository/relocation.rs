@@ -7,7 +7,9 @@ use crate::access::Caller;
 use devcoordinator2_api::project::relocation as api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -929,7 +931,6 @@ impl PreparedNative {
                     "terminal Git fixtures need an isolated linked rename",
                 ));
             }
-            #[cfg(target_os = "linux")]
             return fingerprint_v3::fingerprint_fixtures(
                 source,
                 repository_root,
@@ -937,8 +938,6 @@ impl PreparedNative {
                 (self.owner_uid, self.owner_gid),
                 fixtures,
             );
-            #[cfg(not(target_os = "linux"))]
-            return Err(blocked("terminal fixture inspection requires Linux"));
         }
         if (self.fingerprint_version == 11) != self.retained_git_input_manifest.is_some() {
             return Err(blocked("stored retained manifest scope changed"));
@@ -1095,6 +1094,7 @@ struct VerifiedTarget {
 
 pub(crate) mod consumers;
 mod copy_transfer;
+#[cfg(target_os = "linux")]
 pub(crate) use copy_transfer::tree::attributes as copy_attributes;
 #[cfg(test)]
 mod deployment_fence_tests;
@@ -2107,10 +2107,7 @@ impl Registry {
                     "terminal Git fixtures need an isolated linked rename",
                 ));
             }
-            #[cfg(target_os = "linux")]
             fingerprint_v3::validate_fixture_owner(&old, (uid, gid), fixtures)?;
-            #[cfg(not(target_os = "linux"))]
-            return Err(blocked("terminal fixture inspection requires Linux"));
         }
         let fingerprint_version = if data {
             project_data::VERSION
@@ -3693,7 +3690,6 @@ fn relocation_fingerprint(
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_os = "linux")]
 fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -3738,6 +3734,40 @@ mod terminal_ipc {
 #[cfg(not(target_os = "linux"))]
 mod fingerprint_v3 {
     use super::*;
+    pub(super) fn discover_module_group(
+        _: &Path,
+        _: (u32, u32),
+    ) -> Result<Vec<cohort::DiscoveredModule>, ProtocolError> {
+        Err(blocked("module group inspection requires Linux"))
+    }
+    pub(super) fn fingerprint_cohort(
+        _: &Path,
+        _: &cohort::Plan,
+        _: (u32, u32),
+    ) -> Result<String, ProtocolError> {
+        Err(blocked("module group relocation requires Linux"))
+    }
+    pub(super) fn ordinary_history(_: &Path, _: u32) -> Result<String, ProtocolError> {
+        Err(blocked(
+            "retained checkout history inspection requires Linux",
+        ))
+    }
+    pub(super) fn validate_fixture_owner(
+        _: &Path,
+        _: (u32, u32),
+        _: &api::TerminalGitFixtures,
+    ) -> Result<(), ProtocolError> {
+        Err(blocked("terminal fixture inspection requires Linux"))
+    }
+    pub(super) fn fingerprint_fixtures(
+        _: &Path,
+        _: &Path,
+        _: &NativeIdentity,
+        _: (u32, u32),
+        _: &api::TerminalGitFixtures,
+    ) -> Result<String, ProtocolError> {
+        Err(blocked("terminal fixture inspection requires Linux"))
+    }
     pub(super) fn fingerprint_manifest(
         _: &Path,
         _: &Path,

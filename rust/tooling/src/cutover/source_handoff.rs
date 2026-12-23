@@ -263,6 +263,12 @@ pub(super) fn validate(
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn directory(_: &Path) -> Result<std::fs::File, String> {
+    Err("canonical source handoff requires Linux directory containment".into())
+}
+
+#[cfg(target_os = "linux")]
 fn directory(path: &Path) -> Result<std::fs::File, String> {
     if !path.is_absolute() {
         return Err("source handoff paths must be absolute".into());

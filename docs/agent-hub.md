@@ -24,8 +24,10 @@ explicitly unregisters or an administrator removes it.
 
 Create a private directory outside any working tree or Git store. Use an
 absolute path without links. The directory must belong to the caller and have
-mode 0700. On Linux the filesystem must support anonymous temporary files
-and atomic links. Pass a private `agent.hub.register` request on standard input.
+mode 0700. The private registration command requires Linux and a filesystem
+that supports anonymous temporary files and atomic links. Other Unix clients
+return `registration_not_sent` before connecting to the Hub. Pass a private
+`agent.hub.register` request on standard input.
 Choose a new file for each identity.
 
 ```sh

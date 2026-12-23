@@ -18,6 +18,7 @@ pub struct Measurement {
 /// A zero-byte regular `.git` is neither a Git directory nor a gitdir pointer.
 /// Pass mode/size from nofollow metadata. This predicate classifies an entry;
 /// it does not authorize deletion or relax a caller's cache-context checks.
+#[cfg(target_os = "linux")]
 pub(crate) fn inert_empty_git_marker(name: &std::ffi::OsStr, mode: u32, size: u64) -> bool {
     name == ".git" && mode & libc::S_IFMT == libc::S_IFREG && size == 0
 }
@@ -49,6 +50,7 @@ pub(crate) fn protected_metadata_name(name: &std::ffi::OsStr) -> bool {
 /// directories of allowed metadata remain traversable; retained logs, chat
 /// histories and other data are protected. The root Git store is separately
 /// reviewed through every ref/stash before an independent clone is removed.
+#[cfg(target_os = "linux")]
 pub(crate) fn checkout_entry_protected(relative: &std::path::Path, is_directory: bool) -> bool {
     use std::path::Component;
     let components = relative.components().collect::<Vec<_>>();

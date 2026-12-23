@@ -2,7 +2,7 @@
 //! data after its Git checkout has gone. A parent rename preserves that data;
 //! it must never adopt the row as a current native Git checkout.
 use super::*;
-use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{self as unix, Dir, Mode, OFlags};
 use std::fs::File;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -323,7 +323,15 @@ fn rows(
     connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id<>$2 AND strpos(worktree_path,$3||'/')=1 ORDER BY worktree_id")?.query_map((context.repository,context.worktree,context.old.to_string_lossy().into_owned()),|row|Ok((row.get(0)?,PathBuf::from(row.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>().map_err(DatabaseError::from)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn administration(_: Context<'_>, _: &[History]) -> Result<(), DatabaseError> {
+    Err(blocked("retained checkout administration inspection requires Linux").into())
+}
+
+#[cfg(target_os = "linux")]
 fn administration(context: Context<'_>, history: &[History]) -> Result<(), DatabaseError> {
+    use rustix::fs::{AtFlags, FileType};
+
     if history.is_empty() {
         return Ok(());
     }

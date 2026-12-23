@@ -3,9 +3,10 @@
 //! cannot install a witness. No extra listener or reusable token is created.
 use super::*;
 use crate::daemon::PeerCredentials;
+#[cfg(target_os = "linux")]
+use devcoordinator2_api::MAX_RESPONSE_BYTES;
 use devcoordinator2_api::{
-    ClientContext, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, RequestEnvelope,
-    ResponseEnvelope,
+    ClientContext, MAX_REQUEST_BYTES, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope,
 };
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;

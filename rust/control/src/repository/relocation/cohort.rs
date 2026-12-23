@@ -16,6 +16,7 @@ pub(super) struct DiscoveredModule {
     pub membership_porcelain: Vec<u8>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub(super) struct Repair {
     pub base: PathBuf,
@@ -23,6 +24,7 @@ pub(super) struct Repair {
     pub gitfile: bool,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) struct HashInputs {
     pub owner: PathBuf,
     pub external: Vec<PathBuf>,
@@ -265,6 +267,12 @@ fn normalized(base: &Path, value: &Path) -> Result<PathBuf, ProtocolError> {
     Ok(result)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn control_file(_: &std::fs::File, _: &Path) -> Result<Vec<u8>, ProtocolError> {
+    Err(blocked("module control file inspection requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 fn control_file(directory: &std::fs::File, relative: &Path) -> Result<Vec<u8>, ProtocolError> {
     use rustix::fs::{self as unix, Mode, OFlags};
     let mut file = std::fs::File::from(
