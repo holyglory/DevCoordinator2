@@ -2455,23 +2455,13 @@ fn run_install(command: InstallCommand) -> ExitCode {
                         &HostRunner,
                         0,
                     )?;
-                    let checkout_commit = install::validate_live_checkout(
-                        std::path::Path::new(&candidate.source_root),
-                        false,
+                    devcoordinator2_tooling::cutover::maintenance::check_activation_checkout(
+                        &config,
                         &HostRunner,
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "Installed {}, requested {}. {error}",
-                            prior.source_commit, candidate.source_commit
-                        )
-                    })?;
-                    if checkout_commit != candidate.source_commit {
-                        return Err(format!(
-                            "candidate binaries do not match the current clean main checkout (installed {}, requested {}, checkout {}). Recheck install maintenance-status and qualify the exact current commit.",
-                            prior.source_commit, candidate.source_commit, checkout_commit
-                        ));
-                    }
+                        0,
+                        &prior,
+                        &candidate,
+                    )?;
                     let control_binary = candidate
                         .binaries
                         .iter()

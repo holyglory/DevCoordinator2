@@ -239,6 +239,145 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
 }
 
 #[test]
+fn installer_reviews_survive_a_busy_agent_and_restart_without_fallback() {
+    use crate::test_admission::installer::{Observation, Operation, Phase, Report, record};
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let runtime = world._temporary.path().join("run");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let restart = || {
+        let mut service = TelegramService::with_dependencies(
+            world.database.clone(),
+            Some(world.http.clone()),
+            world.clock.clone(),
+            Arc::new(TestRandom),
+        );
+        service.installer = Some(Arc::new(installer::Source::new(&runtime, uid)));
+        service
+    };
+    let state = PersistentAgentService::new(world.database.clone()).unwrap();
+    let hub = AgentHubService::new(world.database.clone()).unwrap();
+    let settings = state.settings().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    world.link_admin(77);
+    assert_eq!(rt.block_on(world.service.deliver_once()).unwrap(), 1);
+    world
+        .service
+        .subscribe(World::subscription(77, SCOPE_SERVER))
+        .unwrap();
+    let service = restart();
+    let step = |service: &TelegramService| {
+        service
+            .maintenance_step(false, StdDuration::from_secs(3))
+            .unwrap()
+    };
+    assert!(service.claim_hub(settings.revision, "hub-busy").unwrap());
+    let mut turn = inbox::Turn::new(&service, &hub, &settings, "hub-busy".into(), None);
+    let mut call = |value| rt.block_on(turn.handle(value));
+    let busy = Report {
+        verified_pid: Some(std::process::id()),
+        transaction_sha256: Some("d".repeat(64)),
+        installed_commit: Some("a".repeat(40)),
+        requested_commit: Some("b".repeat(40)),
+        observation: Observation::Busy {
+            operation: Operation::Activation,
+            target_commit: Some("c".repeat(40)),
+        },
+    };
+    // Two distinct conflicts and multiple phases between worker steps.
+    for _ in 0..3 {
+        record(&runtime, uid, busy.clone());
+    }
+    record(
+        &runtime,
+        uid,
+        Report {
+            verified_pid: None,
+            observation: Observation::Checkout {},
+            ..busy.clone()
+        },
+    );
+    for phase in [Phase::Draining, Phase::Switching, Phase::Failed] {
+        record(
+            &runtime,
+            uid,
+            Report {
+                observation: Observation::Maintenance {
+                    phase,
+                    wait_deadline_at_ms: None,
+                    estimated_switch_ms: None,
+                    reopened_at_ms: None,
+                    active_count: None,
+                },
+                ..busy.clone()
+            },
+        );
+    }
+    assert_eq!(step(&service), 0);
+    assert_eq!(step(&service), 0);
+    world.clock.advance(600);
+    assert_eq!(step(&restart()), 0);
+    assert!(service.next_notification().unwrap().is_none());
+    assert_eq!(world.outbox_count(), 0);
+    let page = call(json!({})).unwrap();
+    let diagnostics = page["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    let conflict = &diagnostics[0];
+    assert_eq!(conflict["kind"], "installer.conflict");
+    assert_eq!(conflict["facts"]["subscriber_count"], 1);
+    let reports = &conflict["facts"]["context"]["installer"];
+    assert_eq!(reports.as_array().unwrap().len(), 2);
+    assert_eq!(reports[0]["report"], json!(busy));
+    assert_eq!(reports[1]["report"]["observation"]["reason"], "checkout");
+    assert!(reports[1]["report"]["verified_pid"].is_null());
+    assert!(!page.to_string().contains("boot_id"));
+    let phases = &diagnostics[1]["facts"]["context"]["installer"];
+    assert_eq!(phases.as_array().unwrap().len(), 3);
+    assert_eq!(phases[2]["report"]["observation"]["phase"], "failed");
+    let quiet = json!({"op":"diagnostic","id":conflict["id"],"version":conflict["version"]});
+    assert_eq!(call(quiet.clone()).unwrap()["read"], true);
+    assert!(call(quiet).is_err());
+    service.finish_turn(Some("same-session"), None).unwrap();
+    let resumed = restart();
+    assert_eq!(step(&resumed), 0);
+    let (id, kind, _) = resumed.next_notification().unwrap().unwrap();
+    assert_eq!(kind, "installer.maintenance");
+    assert!(
+        resumed
+            .claim_turn(settings.revision, None, Some(id))
+            .unwrap()
+    );
+    resumed
+        .finish_notification(id, None, Some("NO_REPLY"))
+        .unwrap();
+    assert_eq!(step(&restart()), 0);
+    assert!(service.next_notification().unwrap().is_none());
+    let mut filtered = state.settings().unwrap();
+    filtered.event_filters.push("installer.conflict".into());
+    let mut filtered = state.save_settings(filtered, "fixture").unwrap();
+    record(
+        &runtime,
+        uid,
+        Report {
+            verified_pid: None,
+            observation: Observation::UnknownOwner {},
+            ..busy.clone()
+        },
+    );
+    assert_eq!(step(&service), 0);
+    filtered.event_filters.clear();
+    state.save_settings(filtered, "fixture").unwrap();
+    assert_eq!(step(&restart()), 0);
+    assert!(service.next_notification().unwrap().is_none());
+    assert_eq!(world.outbox_count(), 0);
+}
+
+#[test]
 fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
     let world = World::new();
     let rt = tokio::runtime::Builder::new_current_thread()

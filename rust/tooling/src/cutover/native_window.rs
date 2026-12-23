@@ -54,6 +54,13 @@ impl HostCutover {
         ) || !(bound(&prior.checkout)
             || (prior.source_commit == self.manifest.source_commit && bound(&prior.repository)))
         {
+            maintenance::source_conflict(
+                &self.config,
+                self.expected_owner.0,
+                &prior.source_commit,
+                &self.manifest.source_commit,
+                devcoordinator2_control::test_admission::installer::Observation::Gateway {},
+            );
             return Err(format!(
                 "the installed gateway must serve its verified release before native upgrade (installed {}, requested {}). Check install maintenance-status and wait for any active installer. Use install repair-edge-source first, then verify the running script, Console and authorized route.",
                 prior.source_commit, self.manifest.source_commit

@@ -2099,8 +2099,9 @@ pub fn recover_host(
         None,
         Some(&snapshot.candidate_commit),
     )?;
+    let candidate = snapshot.candidate_commit.clone();
     let receipt = recover_transaction(config, runner, expected_owner, snapshot)?;
-    maintenance::recovered(config, expected_owner)?;
+    maintenance::recovered(config, expected_owner, &candidate)?;
     Ok(receipt)
 }
 
@@ -2483,7 +2484,8 @@ fn try_begin_drain(
     let drain_path = runtime_dir.join(DRAIN_FILE);
     if let Some(document) = read_json_file(&drain_path)? {
         if lease_is_live(&document) {
-            return Err(maintenance::legacy_conflict(&document, None, None));
+            drop(lock);
+            return Err(maintenance::drain_conflict(runtime_dir, owner.0, &document));
         }
         remove_file_if_present(&drain_path)?;
     }
@@ -4205,6 +4207,7 @@ mod tests {
 
         let runtime_dir = root.join("run");
         std::fs::create_dir(&runtime_dir).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(
             runtime_dir.join(ACTIVITY_FILE),
             b"{\"schema\":1,\"generation\":1,\"active\":[]}",
@@ -4387,6 +4390,8 @@ mod tests {
         assert!(before["estimated_job_completion_at_ms"].is_null());
         assert!(before["maintenance"].is_null());
         assert!(!runtime.join("installer-window.lock").exists());
+        assert!(!runtime.join("installer-phase.json").exists());
+        assert!(!runtime.join("installer-conflict.json").exists());
         let database = Connection::open(&config.database_path).unwrap();
         database.execute_batch("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES('second','/fixture/second','second','2026',1,'2026');
             INSERT INTO releases(release_id,repository_id,seq,name,kind,status,requested_at,created_at,created_by,updated_at)
@@ -4413,6 +4418,14 @@ mod tests {
         assert!(!config.transaction_dir.exists());
         assert!(!runtime.join(DRAIN_FILE).exists());
         assert_eq!(status()["maintenance"]["phase"], "postponed");
+        let postponed = read_json_file(&runtime.join("installer-phase.json"))
+            .unwrap()
+            .expect("postponement available to the installation agent");
+        let postponed = postponed["entries"].as_array().unwrap().last().unwrap();
+        assert_eq!(postponed["report"]["observation"]["phase"], "postponed");
+        assert_eq!(postponed["report"]["observation"]["active_count"], 1);
+        assert_eq!(postponed["report"]["installed_commit"], "b".repeat(40));
+        assert_eq!(postponed["report"]["requested_commit"], world.commit);
         assert_eq!(pending(), "requested");
         // Even when a test starts after the last open-admission observation,
         // the acquisition checks the exact receipt again under the same lock.
@@ -4566,6 +4579,22 @@ mod tests {
         let drain = first.close_admission().unwrap();
         let original = std::fs::read(runtime.join(DRAIN_FILE)).unwrap();
         assert!(tests.start_guard().is_err());
+        let uid = world.expected_owner.0;
+        // Read-only status and runtime planning never leave a conflict for
+        // the live agent, even while the installation window is held.
+        let _ = maintenance::status(&world.config, None, runner.as_ref(), uid).unwrap();
+        assert!(
+            maintenance::Claim::acquire(
+                runtime,
+                world.expected_owner,
+                maintenance::Operation::RuntimeReview,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(!runtime.join("installer-conflict.json").exists());
         let mut competing = world.config.clone();
         competing.transaction_dir = world._temporary.path().join("competing");
         let refusal =
@@ -4574,6 +4603,33 @@ mod tests {
                 .unwrap_err();
         assert_eq!(std::fs::read(runtime.join(DRAIN_FILE)).unwrap(), original);
         assert_eq!(tests.accepted_activity_count().unwrap(), 1);
+        let conflict = read_json_file(&runtime.join("installer-conflict.json"))
+            .unwrap()
+            .expect("competing activation available to the installation agent");
+        let conflict = &conflict["entries"][0];
+        assert_eq!(conflict["report"]["installed_commit"], "b".repeat(40));
+        assert_eq!(conflict["report"]["requested_commit"], world.commit);
+        assert_eq!(conflict["report"]["observation"]["operation"], "activation");
+        assert_eq!(conflict["report"]["verified_pid"], std::process::id());
+        assert!(!conflict.to_string().contains('/'));
+        let reports = || {
+            read_json_file(&runtime.join("installer-conflict.json"))
+                .unwrap()
+                .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let refused =
+            maintenance::check_available(&competing, runner.as_ref(), uid, &"e".repeat(40))
+                .unwrap_err();
+        assert!(refused.contains(&"e".repeat(40)));
+        assert_eq!(reports().len(), 2);
+        assert_eq!(
+            reports()[1]["report"]["observation"]["target_commit"],
+            world.commit
+        );
+        assert_eq!(reports()[1]["report"]["requested_commit"], "e".repeat(40));
         first.reopen_admission(drain).unwrap();
         tests
             .start_guard()
@@ -4603,10 +4659,86 @@ mod tests {
             read_json_file(&runtime.join(DRAIN_FILE)).unwrap(),
             Some(stale)
         );
+        assert_eq!(reports().len(), 2);
+        assert!(
+            maintenance::Claim::acquire(
+                runtime,
+                world.expected_owner,
+                maintenance::Operation::EdgeRepair,
+                None,
+                Some(&"b".repeat(40)),
+                Some(&"b".repeat(40))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            reports()[2]["report"]["observation"]["reason"],
+            "stale_drain"
+        );
+        assert!(reports()[2]["report"]["verified_pid"].is_null());
+        assert!(!reports()[2].to_string().contains("do-not-repeat"));
+        let prior = install::read_and_verify_prior_manifest_owned(
+            &competing.installed_manifest,
+            runner.as_ref(),
+            uid,
+        )
+        .unwrap();
+        let mismatch = HostFake {
+            commit: world.commit.clone(),
+            upstream_commit: Some("e".repeat(40)),
+            ..HostFake::default()
+        };
+        let refusal = maintenance::check_activation_checkout(
+            &competing,
+            &mismatch,
+            uid,
+            &prior,
+            &first.manifest,
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains(&world.commit)
+                && refusal.contains(&prior.source_commit)
+                && refusal.contains("No installer owner was verified")
+                && refusal.contains("Preserve local changes")
+                && refusal.contains("origin/main")
+        );
+        assert_eq!(reports()[3]["report"]["observation"]["reason"], "checkout");
+        assert!(reports()[3]["report"]["verified_pid"].is_null());
+        let mut existing = competing.clone();
+        existing.transaction_dir = runtime.clone();
+        let refusal = maintenance::check_activation_checkout(
+            &existing,
+            runner.as_ref(),
+            uid,
+            &prior,
+            &first.manifest,
+        )
+        .unwrap_err();
+        assert!(refusal.contains("already exists"));
+        assert_eq!(
+            reports()[4]["report"]["observation"]["reason"],
+            "existing_transaction"
+        );
+        maintenance::check_activation_checkout(
+            &competing,
+            runner.as_ref(),
+            uid,
+            &prior,
+            &first.manifest,
+        )
+        .unwrap();
         let mut recovered =
             HostCutover::new_owned(competing, runner, world.expected_owner).unwrap();
         activate(&mut recovered).unwrap();
         assert!(!runtime.join(DRAIN_FILE).exists());
+        assert_eq!(reports().len(), 5);
+        let history = read_json_file(&runtime.join("installer-phase.json"))
+            .unwrap()
+            .unwrap();
+        let final_report = &history["entries"].as_array().unwrap().last().unwrap()["report"];
+        assert_eq!(final_report["observation"]["phase"], "reopened");
+        assert_eq!(final_report["installed_commit"], world.commit);
     }
 
     #[test]
@@ -5087,6 +5219,14 @@ mod tests {
                 .err()
                 .is_some_and(|e| e.contains("verified release"))
         );
+        let conflict = read_json_file(&candidate.runtime_dir.join("installer-conflict.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            conflict["entries"][0]["report"]["observation"]["reason"],
+            "gateway"
+        );
+        assert!(!conflict.to_string().contains("/other/console"));
         assert!(
             !failing
                 .requests
@@ -5237,6 +5377,8 @@ mod tests {
             std::fs::read(&cold_config.postgres.config_path).unwrap(),
             prior_config
         );
+        let unrelated_notice = cold_config.runtime_dir.join("installer-maintenance.json");
+        let before_recovery = std::fs::read(&unrelated_notice).unwrap();
         let recovered = recover_host(
             &RecoveryConfig {
                 transaction_dir: cold_config.transaction_dir.clone(),
@@ -5256,6 +5398,13 @@ mod tests {
         .unwrap();
         assert_eq!(recovered.status, "recovered");
         assert!(!recovered.database_restored);
+        let history = read_json_file(&cold_config.runtime_dir.join("installer-phase.json"))
+            .unwrap()
+            .unwrap();
+        let report = &history["entries"].as_array().unwrap().last().unwrap()["report"];
+        assert_eq!(report["observation"]["phase"], "recovered");
+        assert_eq!(report["requested_commit"], world.commit);
+        assert_eq!(std::fs::read(&unrelated_notice).unwrap(), before_recovery);
         assert_eq!(
             std::fs::read(&cold_config.postgres.config_path).unwrap(),
             prior_config

@@ -52,6 +52,40 @@ are open. Tell owners when admission may close, which work will continue,
 the likely interruption and what remains uncertain. Give the Telegram agent
 the decision about sending a notification. The installer sends no messages.
 
+### How the installation agent learns about maintenance
+
+The daemon gives the persistent Telegram agent a private review of
+activation conflicts (`installer.conflict`) and changes to the maintenance
+window (`installer.maintenance`). An active agent can read and acknowledge
+them in its inbox. An idle agent receives the pending review automatically.
+Standard filters and server subscriptions apply. Only the agent's explicit
+decision can send a subscriber notice. Silence, a timeout and a service
+restart never authorize a send. Running `install maintenance-status` or
+reviewing a plan does not create a review.
+
+Each observation describes what the installer verified **at that time**.
+The process ID identifies the operation at the observation time. It does
+not identify a person or prove that the process is still running. Unknown
+values stay empty. Recheck the current status before acting, especially
+after a failed switch, interruption or recovery.
+
+Both sides must support this handoff. New tooling writes the latest 16
+observations of each kind into two private files in the installation's
+runtime directory. Identical retries within a minute can share one entry.
+A supporting daemon reads them on its Telegram delivery worker, even after
+a daemon restart in the same boot. It saves the cursor and the pending
+review together. An older daemon cannot review the files during the first
+upgrade. A new daemon can pick up that upgrade's retained observations
+after activation. Older tooling produces no reviews. No events are inferred
+from an old status file or a previous boot. Reviews already saved in the
+database survive a reboot.
+
+Reporting is best effort. A missing, unsafe or unavailable report cannot
+block the installer, reopen admission or change the result of a command.
+Keep following the original transaction and check pending deliveries.
+
+### Choose the admission window
+
 The following example allows up to 15 minutes for an idle opportunity.
 
 ```sh

@@ -409,6 +409,23 @@ impl TelegramService {
         let Some(text) = routed.text else {
             return Ok(0);
         };
+        self.enqueue_review(
+            event,
+            routed.scopes,
+            text,
+            self.context_for_event(event)?,
+            &[],
+        )
+    }
+
+    pub(super) fn enqueue_review(
+        &self,
+        event: &TelegramEvent,
+        scopes: Vec<String>,
+        text: String,
+        mut context: Value,
+        entries: &[crate::test_admission::installer::Entry],
+    ) -> Result<u32, ProtocolError> {
         let now_value = self.inner.clock.now_utc();
         let now = timestamp(now_value)?;
         let group = group_tests(event);
@@ -417,15 +434,17 @@ impl TelegramService {
                 || matches!(field(event, "proof"), "selected" | "retry"));
         let ready = now_value + Duration::seconds(if group { GROUP_SECONDS } else { 0 });
         let ready_at = timestamp(ready)?;
-        let context = self.context_for_event(event)?;
         let destination = release_destination(event);
         let (count, review) = self.inner.database.transaction(|tx| {
+            if !installer::advance(tx, &event.kind, entries, &mut context)? {
+                return Ok((0,false));
+            }
             let mut statement = tx.prepare(
                 "SELECT chat_id,jsonb_agg(binding ORDER BY scope)::text FROM telegram_notification_subscribers
                  WHERE jsonb_exists($1::jsonb,scope) GROUP BY chat_id ORDER BY chat_id",
             )?;
             let recipients = statement
-                .query_map([json!(routed.scopes).to_string()], |r| {
+                .query_map([json!(scopes).to_string()], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
