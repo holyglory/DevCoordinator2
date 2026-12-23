@@ -138,6 +138,12 @@ case selection, tier, proof and applicable origin under admission. Earlier
 eligibility covers only the original source. A different request stays
 separate. Compose independent checks inside one schema-2 graph where possible.
 
+Source identity includes the Git index, actual working bytes, symbolic link
+targets and untracked inputs outside the ignored and runtime paths. Local Git
+settings that hide edits or normalize line endings cannot make stale results
+eligible for reuse. A change to a tracked file's owner execute bit requires
+a fresh run. Refreshing the Git index metadata alone does not.
+
 The daemon makes one attempt. On supported contention, connected CLI and MCP
 clients preserve the request, resolved test and known worktree identity, wait
 for the identified run or admission and try to launch again within the same

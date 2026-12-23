@@ -1,11 +1,11 @@
 mod outputs;
+mod source;
 pub(crate) use outputs::Outputs;
-use std::collections::BTreeSet;
+pub use source::source_digest;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use devcoordinator2_executor_protocol::{
@@ -19,7 +19,6 @@ use sha2::{Digest, Sha256};
 
 use crate::ExecutorError;
 
-const MAX_GIT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const COPY_BLOCK_BYTES: usize = 1024 * 1024;
 pub const RETAINED_ARTIFACT_MANIFEST: &str = "retained-artifacts.json";
 pub const RETAINED_ARTIFACT_DIRECTORY: &str = "retained";
@@ -72,43 +71,6 @@ pub struct RetainedArtifactIdentity<'a> {
     pub proof: ProofKind,
     pub source_sha256: &'a str,
     pub config_sha256: &'a str,
-}
-
-pub fn source_digest(worktree_root: &Path) -> Result<String, ExecutorError> {
-    let root = worktree_root
-        .canonicalize()
-        .map_err(|error| ExecutorError::new(format!("cannot resolve worktree root: {error}")))?;
-    if !root.is_dir() {
-        return Err(ExecutorError::new("worktree root is not a directory"));
-    }
-    let index = git_output(&root, &["ls-files", "--stage", "-z"])?;
-    let modified = decode_paths(git_output(
-        &root,
-        &["diff-files", "--name-only", "--no-ext-diff", "-z"],
-    )?)?;
-    let untracked = decode_paths(git_output(
-        &root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?)?;
-
-    let mut digest = Sha256::new();
-    digest.update(b"devcoordinator2-source-v2\0index\0");
-    digest.update(&index);
-    digest.update(b"\0");
-    let paths: BTreeSet<String> = modified.into_iter().chain(untracked).collect();
-    for relative in paths {
-        if relative == ".devcoordinator" || relative.starts_with(".devcoordinator/") {
-            continue;
-        }
-        // diff-files reports stat-cache candidates, not necessarily changed
-        // bytes. Never make the identity depend on whether git status happened
-        // to refresh that cache. Compare raw blobs without clean/text filters.
-        if matches_index_blob(&root, &relative, &index)? {
-            continue;
-        }
-        hash_source_path(&root, &relative, &mut digest)?;
-    }
-    Ok(lower_hex(&digest.finalize()))
 }
 
 pub fn artifact_receipts(
@@ -633,194 +595,6 @@ fn persist_artifact(file: &mut File, payload: &[u8]) -> Result<(), ExecutorError
         .map_err(|error| ExecutorError::io("cannot persist artifact", error))
 }
 
-fn git_command(root: &Path) -> Command {
-    let mut command = Command::new("/usr/bin/git");
-    command
-        .arg("-C")
-        .arg(root)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "safe.directory")
-        .env("GIT_CONFIG_VALUE_0", "*");
-    command
-}
-
-fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, ExecutorError> {
-    let output = git_command(root)
-        .args(args)
-        .output()
-        .map_err(|error| ExecutorError::new(format!("cannot inventory source: {error}")))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(ExecutorError::new(format!(
-            "cannot inventory source: {}",
-            bounded(&detail, 512)
-        )));
-    }
-    if output.stdout.len() > MAX_GIT_OUTPUT_BYTES {
-        return Err(ExecutorError::new(
-            "repository source inventory exceeds 16 MiB",
-        ));
-    }
-    Ok(output.stdout)
-}
-
-fn matches_index_blob(root: &Path, relative: &str, index: &[u8]) -> Result<bool, ExecutorError> {
-    let indexed = index.split(|byte| *byte == 0).find_map(|entry| {
-        let tab = entry.iter().position(|byte| *byte == b'\t')?;
-        if &entry[tab + 1..] != relative.as_bytes() {
-            return None;
-        }
-        let header = std::str::from_utf8(&entry[..tab]).ok()?;
-        let mut fields = header.split(' ');
-        let mode = fields.next()?;
-        let object = fields.next()?;
-        if fields.next()? != "0" {
-            return None;
-        }
-        Some((mode, object))
-    });
-    let Some((mode, object)) = indexed else {
-        return Ok(false);
-    };
-    validate_relative(relative)?;
-    let path = root.join(relative);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(ExecutorError::new(format!(
-                "cannot inspect source candidate: {error}"
-            )));
-        }
-    };
-    let hash = if metadata.is_file() && matches!(mode, "100644" | "100755") {
-        let executable = metadata.permissions().mode() & 0o111 != 0;
-        if executable != (mode == "100755") {
-            return Ok(false);
-        }
-        git_output(root, &["hash-object", "--no-filters", "--", relative])?
-    } else if metadata.file_type().is_symlink() && mode == "120000" {
-        // Hash the link's own bytes; never follow its destination for identity.
-        let target = fs::read_link(&path)
-            .map_err(|error| ExecutorError::new(format!("cannot read source link: {error}")))?;
-        let mut child = git_command(root)
-            .args(["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| ExecutorError::new(format!("cannot hash source link: {error}")))?;
-        let written = child
-            .stdin
-            .take()
-            .ok_or_else(|| ExecutorError::new("missing source hash input"))?
-            .write_all(target.as_os_str().as_encoded_bytes());
-        let output = child
-            .wait_with_output()
-            .map_err(|error| ExecutorError::new(format!("cannot finish source hash: {error}")))?;
-        written
-            .map_err(|error| ExecutorError::new(format!("cannot supply source link: {error}")))?;
-        if !output.status.success() {
-            return Err(ExecutorError::new("cannot hash source link"));
-        }
-        output.stdout
-    } else {
-        return Ok(false);
-    };
-    let after = fs::symlink_metadata(&path)
-        .map_err(|error| ExecutorError::new(format!("cannot restat source candidate: {error}")))?;
-    if identity(&metadata) != identity(&after)
-        || metadata.permissions().mode() != after.permissions().mode()
-    {
-        return Err(ExecutorError::new(
-            "source candidate changed during blob comparison",
-        ));
-    }
-    Ok(hash.strip_suffix(b"\n").unwrap_or(&hash) == object.as_bytes())
-}
-
-fn decode_paths(payload: Vec<u8>) -> Result<Vec<String>, ExecutorError> {
-    let mut paths = Vec::new();
-    for raw in payload
-        .split(|byte| *byte == 0)
-        .filter(|row| !row.is_empty())
-    {
-        let value = std::str::from_utf8(raw)
-            .map_err(|_| ExecutorError::new("repository contains a non-UTF-8 source path"))?;
-        validate_relative(value)?;
-        paths.push(value.to_owned());
-    }
-    let unique: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
-    if unique.len() != paths.len() {
-        return Err(ExecutorError::new(
-            "repository source inventory contains duplicate paths",
-        ));
-    }
-    Ok(paths)
-}
-
-fn hash_source_path(root: &Path, relative: &str, digest: &mut Sha256) -> Result<(), ExecutorError> {
-    validate_relative(relative)?;
-    digest.update(relative.as_bytes());
-    digest.update(b"\0");
-    let path = root.join(relative);
-    let before = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            digest.update(b"missing\0");
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(ExecutorError::new(format!(
-                "cannot inspect source path {relative:?}: {error}"
-            )));
-        }
-    };
-    digest.update(format!("{:o}\0", before.permissions().mode() & 0o7777).as_bytes());
-    if before.file_type().is_symlink() {
-        let target = fs::read_link(&path).map_err(|error| {
-            ExecutorError::new(format!("cannot read source symlink {relative:?}: {error}"))
-        })?;
-        digest.update(b"symlink\0");
-        digest.update(target.as_os_str().as_encoded_bytes());
-        digest.update(b"\0");
-        return Ok(());
-    }
-    if before.is_dir() {
-        digest.update(b"gitlink\0");
-        return Ok(());
-    }
-    if !before.is_file() {
-        return Err(ExecutorError::new(format!(
-            "source path {relative:?} is not a regular file"
-        )));
-    }
-    let mut file = File::open(&path).map_err(|error| {
-        ExecutorError::new(format!("cannot open source path {relative:?}: {error}"))
-    })?;
-    let mut block = vec![0_u8; COPY_BLOCK_BYTES];
-    loop {
-        let read = file.read(&mut block).map_err(|error| {
-            ExecutorError::new(format!("cannot read source path {relative:?}: {error}"))
-        })?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&block[..read]);
-    }
-    let after = file.metadata().map_err(|error| {
-        ExecutorError::new(format!("cannot restat source path {relative:?}: {error}"))
-    })?;
-    if identity(&before) != identity(&after) {
-        return Err(ExecutorError::new(format!(
-            "source path {relative:?} changed while hashing"
-        )));
-    }
-    Ok(())
-}
-
 fn artifact_receipt(root: &Path, relative: &str) -> Result<ArtifactReceipt, ExecutorError> {
     validate_relative(relative)?;
     let path = root.join(relative);
@@ -904,10 +678,6 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
         write!(&mut result, "{byte:02x}").expect("writing to String cannot fail");
     }
     result
-}
-
-fn bounded(value: &str, maximum: usize) -> String {
-    value.chars().take(maximum).collect()
 }
 
 #[cfg(test)]

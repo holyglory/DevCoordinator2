@@ -311,13 +311,22 @@ fn failure<'a>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_mismatch_leaves_terminal_incomplete_run_metadata() {
     let repository = Repository::new("source-mismatch-metadata");
-    let mut execution_plan = plan(
+    let source = repository.root.join("README.md");
+    run_git(&repository.root, &["config", "core.filemode", "true"]);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o770)).unwrap();
+    run_git(&repository.root, &["add", "README.md"]);
+    let execution_plan = plan(
         &repository,
         "run-source-mismatch-metadata",
         vec![direct("unit", fixture_exit(0))],
     );
-    execution_plan.source_digest = "0".repeat(64);
-    let _ = execute_error(execution_plan).await;
+    // The group can still execute the file, but Git sees the owner bit change.
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o670)).unwrap();
+    let error = execute_error(execution_plan).await;
+    assert_eq!(
+        error.to_string(),
+        "repository source changed before checks started"
+    );
     let metadata = run_metadata(&repository, "run-source-mismatch-metadata");
     assert_eq!(metadata.status, RunStatus::Failed);
     assert!(!metadata.complete);
@@ -1065,6 +1074,11 @@ async fn cache_reuses_a_completed_build_and_invalidates_artifact_source_and_cons
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_never_publishes_evidence_from_a_run_whose_source_changed() {
     let repository = cache_repository("cache-seal");
+    // Git may omit this edit from diff-files. The executor still ran on those bytes.
+    run_git(
+        &repository.root,
+        &["update-index", "--assume-unchanged", "README.md"],
+    );
     let build = cached_build();
     let mut mutation = direct(
         "mutation",
