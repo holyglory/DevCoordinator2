@@ -910,7 +910,10 @@ fn previous_external_reads() {
         world.old.join("media/objects").display()
     );
     let deployment_config = super::deployment_journey::config(&world);
-    world.registry = world.registry.with_deployment_inputs(&deployment_config);
+    world.registry = world
+        .registry
+        .clone()
+        .with_deployment_inputs(&deployment_config);
     let config = format!(
         "{config}\n[deployment.reader]\nsource='worktree'\ncomponents=['web']\n[deployment.reader.component.web]\ntype='process'\ncommand=['/usr/bin/sleep','30']\n[deployment.reader.component.web.env]\nMEDIA='{}'\n",
         world.old.join("media/objects").display()
@@ -948,6 +951,11 @@ fn previous_external_reads() {
         "reader",
         "worktree",
     );
+    let _stop = deployment_journey::StopDeployments {
+        deployments: &deployments,
+        caller: &world.caller,
+        ids: std::slice::from_ref(&reader),
+    };
     let applied = deployments
         .apply(app.to_str(), Some("reader"), None, &world.caller)
         .unwrap();

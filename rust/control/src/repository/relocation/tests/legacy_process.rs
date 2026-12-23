@@ -46,21 +46,6 @@ impl Drop for Cleanup {
                 }
             }
         }
-        for slice in [
-            format!(
-                "{}-{}.slice",
-                self.configuration.deploy_unit_prefix(),
-                self.id
-            ),
-            format!("{}.slice", self.configuration.deploy_unit_prefix()),
-            self.configuration.slice_name.clone(),
-        ] {
-            if let Ok(group) = systemd.control_group_path(&slice)
-                && systemd.prove_cgroup_empty(group.as_deref(), Duration::ZERO)
-            {
-                let _ = systemd.stop_unit(&slice);
-            }
-        }
     }
 }
 

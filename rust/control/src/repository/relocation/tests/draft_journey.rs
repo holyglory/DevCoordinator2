@@ -3,40 +3,6 @@
 use super::*;
 use crate::deployment_state::DeploymentStore;
 
-struct Cleanup {
-    deployments: crate::deployments::Deployments,
-    ids: Vec<String>,
-    caller: Caller,
-    configuration: crate::config::Config,
-}
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        use crate::systemd::SystemdControl;
-        let systemd = crate::systemd::SystemdCli::default();
-        for id in &self.ids {
-            let _ = self
-                .deployments
-                .control("stop", None, None, Some(id), None, &self.caller);
-            let slice = format!("{}-{id}.slice", self.configuration.deploy_unit_prefix());
-            if let Ok(cgroup) = systemd.control_group_path(&slice)
-                && systemd.prove_cgroup_empty(cgroup.as_deref(), Duration::ZERO)
-            {
-                let _ = systemd.stop_unit(&slice);
-            }
-        }
-        for slice in [
-            format!("{}.slice", self.configuration.deploy_unit_prefix()),
-            self.configuration.slice_name.clone(),
-        ] {
-            if let Ok(cgroup) = systemd.control_group_path(&slice)
-                && systemd.prove_cgroup_empty(cgroup.as_deref(), Duration::ZERO)
-            {
-                let _ = systemd.stop_unit(&slice);
-            }
-        }
-    }
-}
-
 fn saved(database: &Database, ids: &[String]) -> serde_json::Value {
     database.read(|connection|{
         let mut rows=Vec::new();
@@ -83,39 +49,23 @@ fn unbound_stop_preserves_unrecorded_native_process(
     ids: &[String],
 ) {
     use crate::systemd::{PersistentUnitSpec, SystemdControl};
-    struct Unit {
-        unit: String,
-        slice: String,
-    }
-    impl Drop for Unit {
-        fn drop(&mut self) {
-            let systemd = crate::systemd::SystemdCli::default();
-            let _ = systemd.stop_unit(&self.unit);
-            if let Ok(group) = systemd.control_group_path(&self.slice)
-                && systemd.prove_cgroup_empty(group.as_deref(), Duration::ZERO)
-            {
-                let _ = systemd.stop_unit(&self.slice);
-            }
-        }
-    }
     let unit = format!(
         "{}-{id}-web-g77.service",
         configuration.deploy_unit_prefix()
     );
-    let slice = format!("{}-unrecorded.slice", configuration.deploy_unit_prefix());
     let environment = world.old.with_file_name("unrecorded-process.env");
     write_owned(&environment, b"FIXTURE=unrecorded\n");
     let log = world.old.with_file_name("unrecorded-process.log");
     write_owned(&log, b"");
-    let _unit = Unit {
-        unit: unit.clone(),
-        slice: slice.clone(),
-    };
     let systemd = crate::systemd::SystemdCli::default();
-    systemd
-        .start_persistent(&PersistentUnitSpec {
+    let process = world
+        .units
+        .get()
+        .unwrap()
+        .start_process(PersistentUnitSpec {
             unit: unit.clone(),
-            slice_name: slice,
+            // Deliberately outside this deployment's recorded slice.
+            slice_name: configuration.slice_name.clone(),
             uid: world.caller.uid,
             gid: world.caller.gid,
             working_directory: world._temporary.path().to_owned(),
@@ -123,8 +73,7 @@ fn unbound_stop_preserves_unrecorded_native_process(
             command: vec!["/usr/bin/sleep".into(), "300".into()],
             log_path: log,
             allow_new_privileges: false,
-        })
-        .unwrap();
+        });
     assert_eq!(systemd.process_state(&unit).unwrap().state, "running");
     let before = saved(&world.database, ids);
     let error = deployments
@@ -148,7 +97,7 @@ fn unbound_stop_preserves_unrecorded_native_process(
             .is_err(),
         "relocation must also refuse an unrecorded native process outside the moving source"
     );
-    systemd.stop_unit(&unit).unwrap();
+    drop(process);
     let store = DeploymentStore::new(world.database.clone());
     let failed_row = store.generations(id).unwrap().into_iter().next().unwrap();
     let checkout_revision: u64 = world.database.read(|connection| {
@@ -230,7 +179,10 @@ fn real_stopped_worktree_and_failed_unselected_deployment_preserve_saved_spec_an
 {
     let mut world = World::new();
     let configuration = super::deployment_journey::config(&world);
-    world.registry = world.registry.with_deployment_inputs(&configuration);
+    world.registry = world
+        .registry
+        .clone()
+        .with_deployment_inputs(&configuration);
     let deployments = crate::deployments::Deployments::new(
         configuration.clone(),
         world.database.clone(),
@@ -255,11 +207,10 @@ fn real_stopped_worktree_and_failed_unselected_deployment_preserve_saved_spec_an
         "checkout",
     );
     let ids = vec![preview.clone(), failed.clone()];
-    let _cleanup = Cleanup {
-        deployments: deployments.clone(),
-        ids: ids.clone(),
-        caller: world.caller.clone(),
-        configuration: configuration.clone(),
+    let _cleanup = deployment_journey::StopDeployments {
+        deployments: &deployments,
+        ids: &ids,
+        caller: &world.caller,
     };
     deployments
         .apply(world.old.to_str(), Some("preview"), None, &world.caller)

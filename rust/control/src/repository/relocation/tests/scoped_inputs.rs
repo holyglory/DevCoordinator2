@@ -58,36 +58,10 @@ fn frozen_qa_reference_journey(historic: bool) {
         &["commit", "-qm", "app one with separate QA input"],
     );
     let id = DeploymentStore::deployment_id(&world.registered.worktree_id, "service", "checkout");
-    struct Cleanup {
-        deployments: crate::deployments::Deployments,
-        id: String,
-        caller: Caller,
-        slices: Vec<String>,
-    }
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ =
-                self.deployments
-                    .control("stop", None, None, Some(&self.id), None, &self.caller);
-            let systemd = crate::systemd::SystemdCli::default();
-            for slice in &self.slices {
-                if let Ok(path) = systemd.control_group_path(slice)
-                    && systemd.prove_cgroup_empty(path.as_deref(), std::time::Duration::ZERO)
-                {
-                    let _ = systemd.stop_unit(slice);
-                }
-            }
-        }
-    }
-    let _cleanup = Cleanup {
-        deployments: deployments.clone(),
-        id: id.clone(),
-        caller: world.caller.clone(),
-        slices: vec![
-            format!("{}-{id}.slice", configuration.deploy_unit_prefix()),
-            format!("{}.slice", configuration.deploy_unit_prefix()),
-            configuration.slice_name.clone(),
-        ],
+    let _stop = deployment_journey::StopDeployments {
+        deployments: &deployments,
+        caller: &world.caller,
+        ids: std::slice::from_ref(&id),
     };
     deployments
         .apply(world.old.to_str(), Some("service"), None, &world.caller)

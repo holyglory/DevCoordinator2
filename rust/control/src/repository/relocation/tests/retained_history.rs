@@ -2,7 +2,6 @@
 //! The terminal data is produced by the real governed lifecycle, then retained
 //! while its disposable Git checkout is normally retired. No live source is used.
 use super::*;
-use crate::systemd::SystemdControl;
 
 /// Submit only an isolated test-world declaration and wait for its native run and log finalization.
 pub(super) fn run_fixture_test(world: &World, nested: &Path) {
@@ -38,18 +37,11 @@ fn run_with_clock(world: &World, nested: &Path, clock: std::sync::Arc<dyn crate:
         path: String,
         caller: Caller,
         shutdown: tokio::sync::watch::Sender<bool>,
-        slice: String,
     }
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let _ = self.lifecycle.stop(&self.path, None, &self.caller);
             let _ = self.shutdown.send(true);
-            let systemd = crate::systemd::SystemdCli::default();
-            if let Ok(group) = systemd.control_group_path(&self.slice)
-                && systemd.prove_cgroup_empty(group.as_deref(), std::time::Duration::ZERO)
-            {
-                let _ = systemd.stop_unit(&self.slice);
-            }
         }
     }
     let cleanup = Cleanup {
@@ -57,7 +49,6 @@ fn run_with_clock(world: &World, nested: &Path, clock: std::sync::Arc<dyn crate:
         path: nested.to_string_lossy().into_owned(),
         caller: world.caller.clone(),
         shutdown,
-        slice: configuration.slice_name.clone(),
     };
     lifecycle
         .start(

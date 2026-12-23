@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use rustix::fs::{Mode, OFlags, open};
 use thiserror::Error;
 
+#[cfg(any(test, feature = "root-acceptance"))]
+pub mod fixture;
+
 pub const STOP_GRACE_SECONDS: &str = "10s";
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
