@@ -194,8 +194,18 @@ Each row keeps its own repository and checkout identity, original cutoff,
 refresh status and last measurement. Changing list order or switching between
 24 hours, seven days and 30 days cannot substitute another row or time range.
 The 30-second display interval starts after the last requested row finishes.
-An early row therefore cannot start a second sweep while a later row is
-waiting. A bounded continuation reuses
+Overlapping ranges share this interval when the registered repository IDs
+and roots, UTC hour and rate revision match. Each range keeps its own cutoff
+and pinned source view. A finished range remains readable while another
+range in the same group finishes. A later independent visit does not reset
+the group's interval. If a pending row needs another poll and the caller
+stops polling, it stops holding back its peers after 30 seconds of inactivity.
+An upstream publication backlog alone never holds the interval open.
+
+The foreground request reads active repository roots without enumerating
+worktrees. Its optional 650 ms wait includes time already spent looking up
+the list and checks only that range's display work. Both observations use
+the same registered roots, cutoff and rates. A bounded continuation reuses
 unfinished reads and retries admission when the queue is full. Waiting for
 capacity does not signal a source failure. The request thread never runs a
 separate scan of rich summaries before this refresh.

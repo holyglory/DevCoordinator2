@@ -89,6 +89,13 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RepositoryRecord {
+    pub repository_id: String,
+    pub display_name: String,
+    pub root_path: PathBuf,
+}
+
 /// Repository and worktree authority backed by the Coordinator database.
 #[derive(Clone)]
 pub struct Registry {
@@ -221,6 +228,28 @@ impl Registry {
             ));
         }
         Ok(Some(registered))
+    }
+
+    /// Consolidated usage needs the active roots, never every registered
+    /// worktree. Keep the same membership and order as list_repositories.
+    pub(crate) fn active_repository_roots(&self) -> Result<Vec<RepositoryRecord>, ProtocolError> {
+        self.database
+            .read(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT repository_id,root_path,display_name FROM repositories \
+                     WHERE archived_at IS NULL ORDER BY display_name,repository_id",
+                )?;
+                Ok(statement
+                    .query_map([], |row| {
+                        Ok(RepositoryRecord {
+                            repository_id: row.get(0)?,
+                            root_path: row.get::<_, String>(1)?.into(),
+                            display_name: row.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .map_err(database_error)
     }
 
     pub fn list_repositories(
@@ -2311,6 +2340,11 @@ mod tests {
             .expect("list repositories");
         assert_eq!(listed.repositories.len(), 1);
         assert_eq!(listed.repositories[0].worktrees.len(), 2);
+        let roots = fixture.registry.active_repository_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].repository_id, first.repository_id);
+        assert_eq!(roots[0].root_path, fixture.root);
+        assert_eq!(roots[0].display_name, listed.repositories[0].display_name);
         let status = fixture
             .registry
             .repository_status(&linked_root, Some((uid, gid)))
@@ -2407,6 +2441,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![target.repository_id.as_str()]
         );
+        let roots = fixture.registry.active_repository_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].repository_id, target.repository_id);
         let archived_error = fixture
             .registry
             .register(&fixture.root, uid, gid)

@@ -2513,6 +2513,11 @@ fn all_repositories_survive_slow_identity_gaps_across_parallel_continuations() {
 }
 
 #[test]
+fn all_repositories_keep_finished_ranges_while_one_source_read_outlives_the_display_interval() {
+    check_all_repository_ranges(108, ListLease::Staggered);
+}
+
+#[test]
 fn repository_list_checks_source_identity_again_after_preparation() {
     use crate::usage_api_fixture::ResponseGate;
     use std::time::Duration;
@@ -2858,6 +2863,7 @@ enum ListLease {
     Delayed,
     Expired,
     Congested,
+    Staggered,
     Slow,
 }
 
@@ -2918,7 +2924,15 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     });
     let gate = ResponseGate::default();
     let blocked = gate.clone();
-    let (arrived, first_request) = std::sync::mpsc::sync_channel(1);
+    enum FirstRead {
+        Identity,
+        Headline,
+    }
+    // At most one confirmation per root, a possible detail lookup and
+    // the opening headline. A background sweep can take more than three
+    // seconds while still making progress on every individual identity.
+    let steps = count + usize::from(lease == ListLease::Delayed) + 1;
+    let (arrived, first_request) = std::sync::mpsc::sync_channel(steps);
     let detail = ResponseGate::default();
     let blocked_detail = detail.clone();
     let (reading_detail, detail_request) = std::sync::mpsc::sync_channel(1);
@@ -2929,7 +2943,8 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     let slow = lease == ListLease::Slow;
     let rotating = lease == ListLease::Expired;
     let congested = lease == ListLease::Congested;
-    let full_size = slow || rotating || congested;
+    let staggered = lease == ListLease::Staggered;
+    let full_size = slow || rotating || congested || staggered;
     let missing = move |id: u64| id == 52 || (full_size && (31..52).contains(&id));
     let unmapped = (0..count).filter(|&id| missing(id as u64)).count();
     let mapped = count - unmapped;
@@ -2949,9 +2964,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         Some(cap),
         vec![],
         move |path| {
-            if congested {
-                let _ = resolving.try_send(());
-            }
+            let _ = resolving.try_send(FirstRead::Identity);
             let i = path
                 .file_name()
                 .unwrap()
@@ -2974,7 +2987,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 }
                 return Ok(response(params, NOW + 30_000, 135));
             }
-            let _ = arrived.try_send(());
+            let _ = arrived.try_send(FirstRead::Headline);
             blocked.wait();
             let id = u64::from_str_radix(
                 params["repositoryKey"]
@@ -3008,7 +3021,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                         "message":"local usage snapshot changed; restart pagination fixture-private",
                         "data":"fixture-private"}));
             }
-            if slow {
+            if slow || (staggered && start == RANGES[2].1 && id == count as u64 - 1) {
                 hold_response();
             }
             *last_response = Some(Instant::now());
@@ -3080,10 +3093,25 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         clock.store(end, Ordering::SeqCst);
         let cold = read(range, false);
         if range == "24h" {
-            first_request.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Keep the foreground one-second assertion and the same gate.
+            // Fail on a stalled or repeated preparation, not a long list.
+            let reached_gate = (0..steps).any(|_| {
+                match first_request
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("the fixture producer stopped receiving requests")
+                {
+                    FirstRead::Identity => congested,
+                    FirstRead::Headline => true,
+                }
+            });
+            assert!(
+                reached_gate,
+                "identity requests repeated before the first headline"
+            );
         }
         cold
     });
+    drop(first_request);
     clock.store(NOW + 30_000, Ordering::SeqCst);
     let duplicate = RANGES.map(|(range, _, _)| read(range, false));
     if lease == ListLease::Delayed {
@@ -3103,6 +3131,55 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         eprintln!("{count} repositories, source still occupied after {elapsed:?}");
     }
     release.release();
+
+    if staggered {
+        // The last pinned read outlives the foreground wait. Age only the
+        // finished display rows, leaving the real producer request in flight.
+        let last = held.recv_timeout(Duration::from_secs(10)).unwrap();
+        let usage = plane.usage();
+        assert!(usage.wait_for_display_refresh(Instant::now() + Duration::from_secs(2)));
+        assert!(!usage.wait_for_collector_refresh(Instant::now()));
+        let saved = ["24h", "7d"].map(|range| read(range, false).0);
+        for report in &saved {
+            assert!(
+                report["repositories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| {
+                        row["coverage"]["snapshot"]["progress_stage"].is_null()
+                            && row["coverage"]["loading"].is_null()
+                    })
+            );
+        }
+        usage.expire_repository_lists();
+        let polled = std::thread::scope(|scope| {
+            RANGES
+                .map(|(range, _, _)| scope.spawn(move || read(range, true)))
+                .map(|request| request.join().unwrap())
+        });
+        last.release();
+        for ((range, _, _), (report, elapsed)) in RANGES.into_iter().zip(&polled) {
+            let pending = report["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    !row["coverage"]["snapshot"]["progress_stage"].is_null()
+                        || !row["coverage"]["loading"].is_null()
+                })
+                .count();
+            eprintln!("{count} repositories, {range}, {pending} pending after {elapsed:?}");
+            assert_eq!(
+                pending,
+                usize::from(range == "30d"),
+                "{range} started a second sweep"
+            );
+        }
+        for (before, (after, _)) in saved.iter().zip(&polled) {
+            assert_eq!(before["repositories"], after["repositories"]);
+        }
+    }
 
     let mut loading = [0; 3];
     for (index, (range, _, _)) in RANGES.iter().enumerate() {
@@ -3139,7 +3216,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         });
     let mut longest_wait = Duration::ZERO;
     let mut collect = || loop {
-        let progress = if congested {
+        let progress = if congested || staggered {
             std::thread::scope(|scope| {
                 RANGES
                     .map(|(range, _, _)| scope.spawn(move || read(range, true)))
@@ -3283,7 +3360,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 assert!(row[key].is_null(), "deferred {key} must remain unknown");
             }
         }
-        let (warm, _) = read(range, true);
+        let (warm, _) = read(range, !staggered);
         assert_eq!(warm["repositories"], populated["repositories"]);
         let envelope =
             devcoordinator2_api::ResponseEnvelope::success("usage-regression", warm).unwrap();
@@ -3347,13 +3424,49 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     if full_size {
         assert_eq!(
             confirmations,
-            83 + 22 * RANGES.len(),
+            mapped + unmapped * RANGES.len(),
             "a publication restart must preserve this cycle's identity confirmations"
         );
     } else {
         assert_eq!(confirmations, count - 1 + RANGES.len());
     }
     drop(requests);
+    if staggered {
+        // After the shared interval a new read of one range must revalidate
+        // at its own later cutoff even with producer backlog in the others.
+        plane.usage().expire_repository_lists();
+        let (refresh, _) = read("24h", false);
+        assert!(
+            refresh["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| { row["coverage"]["snapshot"]["progress_stage"] == "cache_refresh" })
+        );
+        assert!(
+            plane
+                .usage()
+                .wait_for_display_refresh(Instant::now() + Duration::from_secs(10))
+        );
+        let (renewed, _) = read("24h", false);
+        let observed = &renewed["repositories"][0]["coverage"];
+        assert!(observed["snapshot"]["progress_stage"].is_null());
+        assert_eq!(
+            observed["sources"][0]["source_watermark"],
+            watermark(RANGES[0].1, 2)
+        );
+        let requests = peer.requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .rev()
+                .filter(|r| r["method"] == "localUsage/summary")
+                .take(mapped)
+                .all(
+                    |r| r["params"]["toAt"] == NOW + 30_000 && r["params"]["fromAt"] == RANGES[0].1
+                )
+        );
+    }
     if rotating {
         std::thread::scope(|s| {
             let release = detail.release_on_drop();

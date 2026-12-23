@@ -23,7 +23,11 @@ const LEASE_BYTES_PER_SOURCE: usize = 2048;
 // pages. Even empty or blocked rows count against the same byte budget.
 const ROWS_PER_PAGE: usize = 32;
 const MAX_PENDING: usize = 32;
-const MAX_WAIT: Duration = Duration::from_millis(650);
+pub(super) const MAX_WAIT: Duration = Duration::from_millis(650);
+
+// Overlapping ranges may share a display interval. Only this small timing
+// marker is shared. Each range still owns its cutoff, loaders and source pins.
+type Sweep = Arc<[u8; 32]>;
 
 pub(super) type Prepare = Box<dyn FnOnce(CollectionRow) + Send>;
 type Load = Box<dyn FnOnce() -> Result<(Display, u64), ProtocolError> + Send>;
@@ -111,11 +115,53 @@ impl State {
         }
     }
 
+    // Join only an unfinished sweep with exactly the same membership. Once
+    // its last row completes, a later visit starts an independent interval.
+    fn sweep(&mut self, scope: &str, membership: [u8; 32]) -> Sweep {
+        let active = self
+            .entries
+            .values()
+            .filter(|page| page.scope.is_some())
+            .find_map(|page| {
+                page.rows.values().find_map(|entry| {
+                    let sweep = entry.sweep.as_ref()?;
+                    (sweep.as_ref() == &membership && entry.pending(page.touched)).then_some(sweep)
+                })
+            })
+            .cloned();
+        let Some(active) = active else {
+            return Arc::new(membership);
+        };
+        // A dashboard can already have a warm range when the other ranges
+        // open. Only an actual overlapping read joins it to the same sweep.
+        for page in self
+            .entries
+            .values_mut()
+            .filter(|p| p.scope.as_deref() == Some(scope))
+        {
+            for entry in page.rows.values_mut() {
+                if let Some(previous) = &mut entry.sweep
+                    && previous.as_ref() == &membership
+                    && !Arc::ptr_eq(previous, &active)
+                {
+                    *previous = active.clone();
+                }
+            }
+        }
+        active
+    }
+
     // Install warm replacements together on the first read after all
     // requested rows settle. Removed roots cannot delay that handoff.
-    fn collection_needs_refresh(&mut self, scope: &str, windows: &[Window]) -> bool {
+    fn collection_needs_refresh(
+        &mut self,
+        scope: &str,
+        membership: &[u8; 32],
+        windows: &[Window],
+    ) -> bool {
         let mut revalidate = true;
         let mut ready = Vec::new();
+        let mut sweep = None;
         for window in windows {
             let Some(id) = self.find(Some(scope), &window.key) else {
                 continue;
@@ -125,6 +171,12 @@ impl State {
                 return false;
             };
             revalidate &= at.elapsed() >= FRESH_FOR;
+            if sweep.is_none()
+                && let Some(current) = &entry.sweep
+                && current.as_ref() == membership
+            {
+                sweep = Some(current.clone());
+            }
             if matches!(entry.cycle, CollectionCycle::Ready { .. }) {
                 ready.push((id, &window.key));
             }
@@ -155,7 +207,23 @@ impl State {
                 }
             }
         }
+        // A faster range must still be readable when its slow sibling
+        // finishes. Do not extend the interval for unrelated lists, detail
+        // reads or producer publication backlog.
         revalidate
+            && !sweep.is_some_and(|sweep| {
+                self.entries.values().any(|page| {
+                    page.scope.as_deref().is_some_and(|name| name != scope)
+                        && page.rows.values().any(|entry| {
+                            entry
+                                .sweep
+                                .as_ref()
+                                .is_some_and(|other| Arc::ptr_eq(other, &sweep))
+                                && (entry.pending(page.touched)
+                                    || entry.completed.is_some_and(|at| at.elapsed() < FRESH_FOR))
+                        })
+                })
+            })
     }
 
     fn reserve(&mut self, page: Option<usize>, growth: usize) -> bool {
@@ -280,6 +348,7 @@ enum CollectionCycle {
 struct Entry {
     repository_id: String,
     report: Display,
+    sweep: Option<Sweep>,
     projection: Option<Projection>,
     cutoff_ms: u64,
     completed: Option<Instant>,
@@ -290,6 +359,15 @@ struct Entry {
     updated_at_ms: Option<u64>,
     bytes: usize,
 }
+
+impl Entry {
+    fn pending(&self, touched: Instant) -> bool {
+        // An unfinished row that needs another poll must not block other
+        // ranges indefinitely if its caller stopped asking for the list.
+        self.refreshing || (self.completed.is_none() && touched.elapsed() < FRESH_FOR)
+    }
+}
+
 impl UsageCache {
     pub(super) fn prepared_row(
         &self,
@@ -348,6 +426,7 @@ impl UsageCache {
         state: &mut State,
         batch: &mut Batch,
         scope: Option<&str>,
+        sweep: Option<&Sweep>,
         window: Window,
         revalidate: bool,
     ) -> Display {
@@ -391,6 +470,7 @@ impl UsageCache {
                 Entry {
                     repository_id,
                     report,
+                    sweep: None,
                     projection: None,
                     cutoff_ms,
                     completed: None,
@@ -424,6 +504,9 @@ impl UsageCache {
             }
             entry.refreshing = room;
             entry.refresh_failed = false;
+            if entry.projection.is_none() {
+                entry.sweep = sweep.cloned();
+            }
             let projection = entry.projection.get_or_insert(projection);
             if room {
                 let cutoff_ms = entry.cutoff_ms;
@@ -489,9 +572,10 @@ impl UsageCache {
     pub(super) fn collection(
         &self,
         scope: &str,
+        membership: [u8; 32],
         windows: impl IntoIterator<Item = Window>,
     ) -> Vec<UsageRepositoryRow> {
-        self.windows(Some(scope), windows)
+        self.windows(Some((scope, membership)), windows)
             .into_iter()
             .map(|report| {
                 let Display::Row(row) = report else {
@@ -506,7 +590,7 @@ impl UsageCache {
     // rotates between batches after each row, including detail/chart reads.
     fn windows(
         &self,
-        scope: Option<&str>,
+        collection: Option<(&str, [u8; 32])>,
         windows: impl IntoIterator<Item = Window>,
     ) -> Vec<Display> {
         let windows = windows.into_iter().collect::<Vec<_>>();
@@ -518,11 +602,24 @@ impl UsageCache {
         // Start that interval at completion of the last requested row. A
         // removed repository cannot hold back the remaining rows, and new
         // roots or unfinished rows are always eligible for cold admission.
-        let revalidate = scope.is_none_or(|scope| state.collection_needs_refresh(scope, &windows));
+        let revalidate = collection.is_none_or(|(scope, membership)| {
+            state.collection_needs_refresh(scope, &membership, &windows)
+        });
+        let scope = collection.map(|(scope, _)| scope);
+        let sweep = collection.map(|(scope, membership)| state.sweep(scope, membership));
         let mut batch = Batch::new();
         let mut reports = windows
             .into_iter()
-            .map(|window| Self::admit(&mut state, &mut batch, scope, window, revalidate))
+            .map(|window| {
+                Self::admit(
+                    &mut state,
+                    &mut batch,
+                    scope,
+                    sweep.as_ref(),
+                    window,
+                    revalidate,
+                )
+            })
             .collect::<Vec<_>>();
         if !batch.is_empty() {
             state.pending.push_back(batch);
@@ -756,6 +853,28 @@ impl UsageCache {
         changed.notify_all();
     }
     pub(crate) fn wait(&self, repository_id: Option<&str>) {
+        self.wait_while(Instant::now() + MAX_WAIT, |state| {
+            state
+                .entries
+                .values()
+                // A repository detail or chart continuation has no
+                // dependency on compact list rows for that repository.
+                .filter(|page| repository_id.is_none() || page.scope.is_none())
+                .flat_map(|page| page.rows.values())
+                .any(|e| e.refreshing && repository_id.is_none_or(|id| e.repository_id == id))
+        });
+    }
+
+    pub(super) fn wait_for_collection(&self, scope: &str, deadline: Instant) {
+        self.wait_while(deadline, |state| {
+            state
+                .entries
+                .values()
+                .any(|page| page.scope.as_deref() == Some(scope) && page.refreshing())
+        });
+    }
+
+    fn wait_while(&self, deadline: Instant, pending: impl Fn(&mut State) -> bool) {
         let state = self
             .0
             .0
@@ -764,16 +883,11 @@ impl UsageCache {
         let _waited = self
             .0
             .1
-            .wait_timeout_while(state, MAX_WAIT, |state| {
-                state
-                    .entries
-                    .values()
-                    // A repository detail or chart continuation has no
-                    // dependency on compact list rows for that repository.
-                    .filter(|page| repository_id.is_none() || page.scope.is_none())
-                    .flat_map(|page| page.rows.values())
-                    .any(|e| e.refreshing && repository_id.is_none_or(|id| e.repository_id == id))
-            })
+            .wait_timeout_while(
+                state,
+                deadline.saturating_duration_since(Instant::now()),
+                pending,
+            )
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
@@ -850,9 +964,10 @@ fn report_bytes(key: &str, report: &Display) -> Option<usize> {
     let mut count = Counter(key.len().saturating_add(128));
     serde_json::to_writer(&mut count, report).ok()?;
     let leases = match report {
-        Display::Row(row) => {
-            (row.coverage.configured_collectors as usize).saturating_mul(LEASE_BYTES_PER_SOURCE)
-        }
+        // Charge even the last owner of a shared display marker.
+        Display::Row(row) => (row.coverage.configured_collectors as usize)
+            .saturating_mul(LEASE_BYTES_PER_SOURCE)
+            .saturating_add(64),
         Display::Detail(_) => 0,
     };
     let bytes = (count.0 * 8 + LOADING_BYTES).saturating_add(leases);
@@ -1314,8 +1429,25 @@ mod tests {
         // The second list starts in a different order with a new tail.
         // Shared rows keep the first cutoff even across a page boundary.
         let last = ROWS_PER_PAGE * 2;
-        cache.collection("range", (0..=ROWS_PER_PAGE).map(|i| list_window(i, 100)));
-        cache.collection("range", (1..=last).rev().map(|i| list_window(i, 200)));
+        cache.collection(
+            "range",
+            [0; 32],
+            (0..=ROWS_PER_PAGE).map(|i| list_window(i, 100)),
+        );
+        cache.collection(
+            "range",
+            [0; 32],
+            (1..=last).rev().map(|i| list_window(i, 200)),
+        );
+        // A continuation owes time only to this range and only until
+        // the original deadline, even while the worker is occupied.
+        let started = Instant::now();
+        cache.wait_for_collection("unrelated", started + MAX_WAIT);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let started = Instant::now();
+        let remaining = Duration::from_millis(25);
+        cache.wait_for_collection("range", started + remaining);
+        assert!((remaining..Duration::from_millis(500)).contains(&started.elapsed()));
         {
             let state = cache.0.0.lock().unwrap();
             assert_eq!(state.pending.len(), 3);
@@ -1335,7 +1467,7 @@ mod tests {
         }
         release.send(()).unwrap();
         finish_refreshes(&cache);
-        let rows = cache.collection("range", (0..=last).map(|i| list_window(i, 300)));
+        let rows = cache.collection("range", [0; 32], (0..=last).map(|i| list_window(i, 300)));
         for (i, row) in rows.iter().enumerate() {
             let cutoff = if i <= ROWS_PER_PAGE { 100 } else { 200 };
             assert_eq!(row.total_tokens, Some(cutoff + i as u64));
@@ -1455,13 +1587,13 @@ mod tests {
             }),
             ..list_window(index, 100)
         };
-        cache.collection("range", [list_window(0, 100), list_window(1, 100)]);
+        cache.collection("range", [0; 32], [list_window(0, 100), list_window(1, 100)]);
         finish_refreshes(&cache);
         expire(&cache, "list-0");
         expire(&cache, "list-1");
-        cache.collection("range", [oversized(0), oversized(1)]);
+        cache.collection("range", [0; 32], [oversized(0), oversized(1)]);
         finish_refreshes(&cache);
-        let rows = cache.collection("range", [list_window(0, 200), list_window(1, 200)]);
+        let rows = cache.collection("range", [0; 32], [list_window(0, 200), list_window(1, 200)]);
         assert_eq!(rows[0].total_tokens, Some(900));
         assert_eq!(rows[1].total_tokens, Some(101));
         assert!(rows[1].coverage.snapshot.as_ref().unwrap().refresh_failed);
@@ -1478,7 +1610,7 @@ mod tests {
     #[test]
     fn pending_reads_are_bounded_and_all_admitted_reads_finish() {
         let cache = UsageCache::default();
-        cache.collection("range", [list_window(1, 50)]);
+        cache.collection("range", [0; 32], [list_window(1, 50)]);
         finish_refreshes(&cache);
         expire(&cache, "list-1");
         let (release, blocked) = mpsc::channel();
@@ -1495,7 +1627,8 @@ mod tests {
         }
         let refused = cache.get("overflow".into(), report(None), || panic!("queue overflow"));
         assert!(refused.coverage.snapshot.unwrap().refresh_failed);
-        let deferred = cache.collection("range", [list_window(0, 100), list_window(1, 100)]);
+        let deferred =
+            cache.collection("range", [0; 32], [list_window(0, 100), list_window(1, 100)]);
         let pending = deferred[0].coverage.snapshot.as_ref().unwrap();
         assert!(pending.refreshing && !pending.refresh_failed);
         assert_eq!(deferred[0].total_tokens, None);
@@ -1506,18 +1639,19 @@ mod tests {
         assert_eq!(cache.0.0.lock().unwrap().pending.len(), MAX_PENDING);
         release.send(()).unwrap();
         finish_refreshes(&cache);
-        cache.collection("range", [list_window(0, 200), list_window(1, 200)]);
+        cache.collection("range", [0; 32], [list_window(0, 200), list_window(1, 200)]);
         finish_refreshes(&cache);
-        let completed = cache.collection("range", [list_window(0, 300), list_window(1, 300)]);
+        let completed =
+            cache.collection("range", [0; 32], [list_window(0, 300), list_window(1, 300)]);
         assert_eq!(completed[0].total_tokens, Some(100));
         assert_eq!(completed[1].total_tokens, Some(101));
         // A slow collection can outlast the display freshness interval.
         // The first row must not start another cycle while the tail is fresh.
         expire(&cache, "list-0");
-        let warm = cache.collection("range", [list_window(0, 400), list_window(1, 400)]);
+        let warm = cache.collection("range", [0; 32], [list_window(0, 400), list_window(1, 400)]);
         assert_eq!(warm, completed);
         expire(&cache, "list-1");
-        let stale = cache.collection("range", [list_window(0, 500), list_window(1, 500)]);
+        let stale = cache.collection("range", [0; 32], [list_window(0, 500), list_window(1, 500)]);
         assert!(
             stale
                 .iter()
@@ -1546,10 +1680,38 @@ mod tests {
             assert_eq!(candidates, replacements);
         };
         charged(2);
-        let next = cache.collection("range", [list_window(0, 600), list_window(1, 600)]);
+        let next = cache.collection("range", [0; 32], [list_window(0, 600), list_window(1, 600)]);
         charged(0);
         assert_eq!(next[0].total_tokens, Some(500));
         assert_eq!(next[1].total_tokens, Some(501));
+        // A previously warm range joins only if it is read again alongside
+        // an unfinished range for the same membership. A changed membership
+        // must immediately be able to refresh its retained rows.
+        let pending = Window {
+            load: Box::new(|_, _| {
+                let mut row = report(None);
+                row.coverage
+                    .unavailable_reasons
+                    .insert("api_refresh_pending".into(), 1);
+                Ok(row)
+            }),
+            ..list_window(2, 600)
+        };
+        cache.collection("other", [0; 32], [pending]);
+        finish_refreshes(&cache);
+        let read = |members| {
+            cache.collection("range", members, [list_window(0, 700), list_window(1, 700)])
+        };
+        assert_eq!(read([0; 32]), next);
+        expire(&cache, "list-0");
+        expire(&cache, "list-1");
+        assert_eq!(read([0; 32]), next);
+        assert!(
+            read([1; 32])
+                .iter()
+                .all(|row| row.coverage.snapshot.as_ref().unwrap().refreshing)
+        );
+        finish_refreshes(&cache);
         for i in 0..MAX_PENDING {
             assert_eq!(
                 cache
