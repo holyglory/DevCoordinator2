@@ -1769,7 +1769,10 @@ async function run(tmp, cleanup) {
       check('usage-only: a late repository reply cannot publish totals for a worktree subset',
         await heldWithoutTotals() && (await toggleScope.innerText()).includes('2') && await scopeFocused());
       await page.locator('[data-usage-coverage-hint-toggle]').click();
-      check('usage-only: worktree coverage explains separate totals', /common Git root/.test(await page.locator('.usage-coverage-popover').innerText()));
+      const gapText = await page.locator('.usage-coverage-popover').innerText();
+      check('usage-only: worktree coverage explains unverified totals and recovery',
+        gapText.includes('This selection has no verified usage total.') && /[Ss]elect all worktrees/.test(gapText)
+        && !/Git root/.test(gapText));
       await page.keyboard.press('Escape');
       await openScope();
       await page.locator('[data-usage-worktree-all]').check();
@@ -3030,7 +3033,7 @@ async function run(tmp, cleanup) {
   check('usage: individual worktree selection stays truthful when producer attribution is unavailable',
     await page.locator('.usage-worktree-unavailable').count() === 1
     && await page.locator('.usage-metrics').count() === 0
-    && /common Git root/.test(await page.locator('.usage-worktree-unavailable').innerText())
+    && /no verified usage total\..*[Ss]elect all worktrees/.test(await page.locator('.usage-worktree-unavailable p').innerText())
     && daemon.calls.some((call) => call.operation === 'usage.repository' && call.params.worktree_ids?.length === 2 && call.params.include_unassigned === false));
   await page.click('[data-usage-worktree-scope-toggle]');
   await page.locator('[data-usage-worktree-all]').check();

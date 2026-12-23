@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Tokenë të periudhës së përmbledhjes",
   "all_reviews_ab84bf": "Të gjitha rishikimet",
   "repository_totals_3058a4": "Totalet e depos",
+  "worktreeScope": "Raportet e performancës mbulojnë të gjithë depon. Zgjidhni «Të gjitha kopjet e punës» për t’i parë.",
   "loading_measurements_baea02": "Po ngarkohen matjet…",
   "loading_token_breakdowns_b62cda": "Po ngarkohet ndarja e tokenëve…",
   "tokens_by_outcome_860e7c": "Tokenë sipas rezultatit",

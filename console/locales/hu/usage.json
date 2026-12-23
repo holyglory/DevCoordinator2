@@ -90,7 +90,7 @@
   "treeApply": "Alkalmaz",
   "treeNone": "Nincs kijelölt munkapéldány",
   "treeChoose": "A használat megtekintéséhez válasszon munkapéldányt.",
-  "treeWhy": "A Codex a közös Git-gyökérnél rögzíti a használatot, ezért nem tudja ellenőrizni a külön összegeket. A tárház összesítéséhez jelölje ki az összes példányt.",
+  "treeWhy": "A kiválasztott munkapéldányok összesített használata nem igazolható. A tárház teljes használatához jelölje ki az összes munkapéldányt.",
   "dataCurrent": "Adatok frissítve {time}",
   "rebuildingCache": "Használati gyorsítótár újraépítése",
   "readingSource": "Forrásadatok olvasása",

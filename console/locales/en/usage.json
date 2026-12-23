@@ -90,7 +90,7 @@
   "treeApply": "Apply",
   "treeNone": "No worktrees selected",
   "treeChoose": "Select a worktree to view its usage.",
-  "treeWhy": "Codex records usage at the common Git root. It cannot verify separate totals for these worktrees. Select all worktrees to see the repository total.",
+  "treeWhy": "This selection has no verified usage total. Select all worktrees to see the repository total.",
   "dataCurrent": "Data current {time}",
   "rebuildingCache": "Rebuilding usage cache",
   "readingSource": "Reading source data",

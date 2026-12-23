@@ -92,7 +92,7 @@
   "treeApply": "Použít",
   "treeNone": "Není vybrána žádná pracovní kopie",
   "treeChoose": "Vyberte pracovní kopii a zobrazí se její využití.",
-  "treeWhy": "Codex zaznamenává využití ve společném kořeni Gitu a nemůže ověřit součty pro jednotlivé kopie. Pro součet za repozitář vyberte všechny kopie.",
+  "treeWhy": "Pro tento výběr není k dispozici ověřený součet využití. Chcete-li zobrazit součet za repozitář, vyberte všechny pracovní kopie.",
   "dataCurrent": "Data aktualizována {time}",
   "rebuildingCache": "Obnova mezipaměti využití",
   "readingSource": "Čtení zdrojových dat",

@@ -95,13 +95,33 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   await page.locator('#test-live-status').filter({ hasText: /Fixture next page unavailable/ }).waitFor();
   verify('continuation errors preserve real results and stay visible', await page.locator('.test-result').count() === 1 && !/No test runs yet/.test(await page.locator('#test-runs-collection').innerText()));
   daemon.setScenario({ ...scenario, earlierEvidence: true, admission: true, testPaged: true, testPagingJourney: true });
-  const pending = page.waitForRequest((request) => request.url().endsWith('/api/v3/test.list') && request.postDataJSON()?.after_worktree_id === 'w1');
-  await page.reload(); await page.locator('.test-result').waitFor(); await pending;
-  const cancelled = page.waitForEvent('requestfailed', { predicate: (request) => request.url().endsWith('/api/v3/test.list') && request.postDataJSON()?.after_worktree_id === 'w1' }).then(() => true, () => false);
-  await openProjectView(page,'plan');
-  const requestCancelled = await cancelled; await page.locator('.plan-context').waitFor();
-  daemon.releaseDelayed();
-  verify('navigation cancels the pending page and retains the destination', requestCancelled && await page.locator('.tests-workspace').count() === 0 && await page.locator('.plan-context').isVisible());
+  try {
+    // Observe both waits immediately. A startup failure must reach the
+    // journey report even if the request times out before the first row.
+    const [pending] = await Promise.all([
+      page.waitForRequest(request => request.url().endsWith('/api/v3/test.list')
+        && request.postDataJSON()?.repository_id === 'r0123456789abcdef'
+        && request.postDataJSON()?.after_worktree_id === 'w1'),
+      page.reload().then(() => page.locator('.test-result').waitFor()),
+    ]);
+    const [cancelled] = await Promise.all([
+      page.waitForEvent('requestfailed', { predicate: request => request === pending }),
+      openProjectView(page, 'plan').then(() => page.locator('.plan-context').waitFor()),
+    ]);
+    verify('navigation cancels the pending page and retains the destination',
+      cancelled.failure()?.errorText === 'net::ERR_ABORTED'
+      && await page.locator('.tests-workspace').count() === 0 && await page.locator('.plan-context').isVisible());
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      workspace: Boolean(window.DevCoordinatorWorkspace),
+      results: document.querySelectorAll('.test-result').length,
+      retry: Boolean(document.querySelector('main > button')),
+      plan: Boolean(document.querySelector('.plan-context')),
+    }));
+    throw new Error(`Tests continuation cancellation failed (${error.name}). State ${JSON.stringify(state)}. Browser errors ${errors.length}`, {cause:error});
+  } finally {
+    daemon.releaseDelayed();
+  }
   daemon.setScenario({ ...scenario, earlierEvidence: true, admission: true, testPaged: true });
   await page.goto(`${baseUrl}#/tests?repository=r0123456789abcdef`);
   await page.locator('.test-result').waitFor();

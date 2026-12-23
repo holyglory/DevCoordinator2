@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "개요 기간의 토큰",
   "all_reviews_ab84bf": "모든 검토",
   "repository_totals_3058a4": "저장소 합계",
+  "worktreeScope": "성능 보고서는 저장소 전체를 대상으로 합니다. 보고서를 보려면 ‘모든 작업 사본’을 선택하세요.",
   "loading_measurements_baea02": "측정값 불러오는 중…",
   "loading_token_breakdowns_b62cda": "토큰 내역 불러오는 중…",
   "tokens_by_outcome_860e7c": "성과별 토큰",

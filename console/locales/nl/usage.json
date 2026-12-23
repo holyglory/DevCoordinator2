@@ -90,7 +90,7 @@
   "treeApply": "Toepassen",
   "treeNone": "Geen werkkopieën geselecteerd",
   "treeChoose": "Selecteer een werkkopie om het gebruik ervan te bekijken.",
-  "treeWhy": "Codex registreert het gebruik in de gedeelde Git-hoofdmap en kan geen afzonderlijke totalen voor deze kopieën bevestigen. Selecteer alle kopieën voor het totaal van de repository.",
+  "treeWhy": "Het totale gebruik voor deze selectie is niet bevestigd. Selecteer alle werkkopieën om het totaal voor de repository te zien.",
   "dataCurrent": "Gegevens bijgewerkt {time}",
   "rebuildingCache": "Gebruikscache wordt opnieuw opgebouwd",
   "readingSource": "Brongegevens worden gelezen",

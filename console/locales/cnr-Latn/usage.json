@@ -91,7 +91,7 @@
   "treeApply": "Primijeni",
   "treeNone": "Nije izabrana nijedna radna kopija",
   "treeChoose": "Izaberite radnu kopiju da vidite njenu potrošnju.",
-  "treeWhy": "Codex bilježi potrošnju u zajedničkom korijenu Git repozitorijuma i ne može da potvrdi zbir za svaku kopiju. Za ukupan zbir izaberite sve kopije.",
+  "treeWhy": "Ukupna potrošnja za ovaj izbor nije potvrđena. Izaberite sve radne kopije da vidite ukupnu potrošnju za repozitorijum.",
   "dataCurrent": "Podaci ažurirani {time}",
   "rebuildingCache": "Obnova keša potrošnje",
   "readingSource": "Čitanje izvornih podataka",

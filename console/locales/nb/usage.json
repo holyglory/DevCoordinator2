@@ -90,7 +90,7 @@
   "treeApply": "Bruk",
   "treeNone": "Ingen arbeidskopier valgt",
   "treeChoose": "Velg en arbeidskopi for å se bruken.",
-  "treeWhy": "Codex registrerer bruken i den felles Git-roten og kan ikke bekrefte separate summer for disse kopiene. Velg alle for å se totalen for kodelageret.",
+  "treeWhy": "Det samlede forbruket for dette utvalget er ikke bekreftet. Velg alle arbeidskopier for å se totalen for kodelageret.",
   "dataCurrent": "Data oppdatert {time}",
   "rebuildingCache": "Bygger opp hurtigbufferen for bruk på nytt",
   "readingSource": "Leser kildedata",

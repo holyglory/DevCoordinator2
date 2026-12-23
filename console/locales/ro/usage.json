@@ -91,7 +91,7 @@
   "treeApply": "Aplică",
   "treeNone": "Nu ai selectat nicio copie de lucru",
   "treeChoose": "Selectează o copie pentru a vedea utilizarea ei.",
-  "treeWhy": "Codex înregistrează utilizarea la rădăcina Git comună și nu poate verifica totalul fiecărei copii. Selectează toate copiile pentru totalul depozitului.",
+  "treeWhy": "Nu s-a putut verifica utilizarea totală pentru această selecție. Selectează toate copiile de lucru pentru a vedea totalul depozitului de cod.",
   "dataCurrent": "Date actualizate {time}",
   "rebuildingCache": "Se reconstruiește memoria cache de utilizare",
   "readingSource": "Se citesc datele sursă",

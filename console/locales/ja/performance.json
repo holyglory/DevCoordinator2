@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "概要の対象期間のトークン",
   "all_reviews_ab84bf": "すべてのレビュー",
   "repository_totals_3058a4": "リポジトリの合計",
+  "worktreeScope": "パフォーマンスレポートはリポジトリ全体を対象としています。表示するには「すべての作業コピー」を選択してください。",
   "loading_measurements_baea02": "計測値を読み込み中…",
   "loading_token_breakdowns_b62cda": "トークンの内訳を読み込み中…",
   "tokens_by_outcome_860e7c": "成果別のトークン",

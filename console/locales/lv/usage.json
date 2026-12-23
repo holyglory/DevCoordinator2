@@ -91,7 +91,7 @@
   "treeApply": "Lietot",
   "treeNone": "Nav atlasīta neviena darba kopija",
   "treeChoose": "Atlasiet kopiju, lai skatītu tās lietojumu.",
-  "treeWhy": "Codex reģistrē lietojumu kopīgajā Git saknē un nevar apstiprināt atsevišķas summas katrai kopijai. Atlasiet visas kopijas, lai skatītu repozitorija kopsummu.",
+  "treeWhy": "Šīs atlases kopējais lietojums nav apstiprināts. Atlasiet visas darba kopijas, lai skatītu repozitorija kopsummu.",
   "dataCurrent": "Dati atjaunināti {time}",
   "rebuildingCache": "Atjauno lietojuma kešatmiņu",
   "readingSource": "Lasa avota datus",

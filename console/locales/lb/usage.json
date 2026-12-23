@@ -90,7 +90,7 @@
   "treeApply": "Uwenden",
   "treeNone": "Keng Aarbechtskopie ausgewielt",
   "treeChoose": "Wielt eng Kopie fir hir Notzung ze gesinn.",
-  "treeWhy": "De Codex erfaasst d’Notzung an der gemeinsamer Git-Wuerzel a kann d’Zomme vun den eenzele Kopien net bestätegen. Wielt all d’Kopië fir den Total vum Repository.",
+  "treeWhy": "Déi gesamt Notzung fir dës Auswiel konnt net bestätegt ginn. Wielt all d’Aarbechtskopië fir den Total vum Repository ze gesinn.",
   "dataCurrent": "Donnéeën aktualiséiert {time}",
   "rebuildingCache": "De Cache fir d’Notzung gëtt nei opgebaut",
   "readingSource": "Quelldonnéeë gi gelies",

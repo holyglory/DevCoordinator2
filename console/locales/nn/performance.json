@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Token i oversiktsperioden",
   "all_reviews_ab84bf": "Alle vurderingar",
   "repository_totals_3058a4": "Totalt for kodelageret",
+  "worktreeScope": "Ytingsrapportane dekkjer heile kodelageret. Vel «Alle arbeidskopiar» for å sjå dei.",
   "loading_measurements_baea02": "Lastar målingar…",
   "loading_token_breakdowns_b62cda": "Lastar tokenfordeling…",
   "tokens_by_outcome_860e7c": "Token etter arbeidsresultat",

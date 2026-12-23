@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Genel bakış dönemi tokenları",
   "all_reviews_ab84bf": "Tüm incelemeler",
   "repository_totals_3058a4": "Depo toplamları",
+  "worktreeScope": "Performans raporları deponun tamamını kapsar. Raporları görmek için “Tüm çalışma kopyaları” seçeneğini belirleyin.",
   "loading_measurements_baea02": "Ölçümler yükleniyor…",
   "loading_token_breakdowns_b62cda": "Token dökümleri yükleniyor…",
   "tokens_by_outcome_860e7c": "Sonuca göre tokenlar",

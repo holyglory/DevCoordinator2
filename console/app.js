@@ -3317,11 +3317,16 @@ function bindUsageWorktreeScope(root, repositoryId, scope, saved) {
   };
 }
 
+function worktreeNotice(title, explanation) {
+  return `<section class="usage-worktree-unavailable" data-worktree-unavailable role="status">
+    <strong data-ui-continuation-anchor>${window.DevCoordinatorI18n.markup(title)}</strong>
+    <p>${window.DevCoordinatorI18n.markup(explanation)}</p></section>`;
+}
+
 function usageWorktreeUnavailable(scope) {
   if (!scope?.unavailable) return '';
-  return `<section class="usage-worktree-unavailable" data-worktree-unavailable role="status">
-    <strong data-ui-continuation-anchor>${scope.empty ? usageMessage('treeNone') : window.DevCoordinatorI18n.markup('common.usageTreeUnavailable')}</strong>
-    <p>${usageMessage(scope.empty ? 'treeChoose' : 'treeWhy')}</p></section>`;
+  return scope.empty ? worktreeNotice('usage.treeNone', 'usage.treeChoose')
+    : worktreeNotice('common.usageTreeUnavailable', 'usage.treeWhy');
 }
 
 const usageRefreshTimers = new Map();
@@ -5806,7 +5811,7 @@ async function render(event) {
   if (view === 'progress') return viewProgress(arg);
   if (view === 'performance' && route.tree) {
     main.innerHTML = pageHeading('Performance', navigation.featureHref('performance', route.repositoryId))
-      + usageWorktreeUnavailable({ unavailable: true });
+      + worktreeNotice('performance.repository_totals_3058a4', 'performance.worktreeScope');
     return;
   }
   if (view === 'performance') return performancePage.render(main,arg,signal,preparedPerformance);

@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Token under översiktsperioden",
   "all_reviews_ab84bf": "Alla granskningar",
   "repository_totals_3058a4": "Kodarkivets totaler",
+  "worktreeScope": "Prestandarapporterna omfattar hela kodarkivet. Välj ”Alla arbetskopior” för att visa dem.",
   "loading_measurements_baea02": "Läser in mätningar…",
   "loading_token_breakdowns_b62cda": "Läser in tokenfördelning…",
   "tokens_by_outcome_860e7c": "Token per arbetsresultat",

@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Pārskata perioda tokeni",
   "all_reviews_ab84bf": "Visi vērtējumi",
   "repository_totals_3058a4": "Repozitorija kopsummas",
+  "worktreeScope": "Veiktspējas pārskati aptver visu repozitoriju. Lai tos skatītu, atlasiet “Visas darba kopijas”.",
   "loading_measurements_baea02": "Ielādē mērījumus…",
   "loading_token_breakdowns_b62cda": "Ielādē tokenu sadalījumus…",
   "tokens_by_outcome_860e7c": "Tokeni pēc rezultāta",

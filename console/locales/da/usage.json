@@ -90,7 +90,7 @@
   "treeApply": "Anvend",
   "treeNone": "Ingen arbejdskopier valgt",
   "treeChoose": "Vælg en arbejdskopi for at se forbruget.",
-  "treeWhy": "Codex registrerer forbruget i den fælles Git-rod og kan ikke bekræfte tal for de enkelte kopier. Vælg alle kopier for at se det samlede forbrug i kodelageret.",
+  "treeWhy": "Det samlede forbrug for dette valg er ikke bekræftet. Vælg alle arbejdskopier for at se det samlede forbrug i kodelageret.",
   "dataCurrent": "Data opdateret {time}",
   "rebuildingCache": "Genopbygger cachen for forbrug",
   "readingSource": "Læser kildedata",

@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Áttekintési időszak tokenjei",
   "all_reviews_ab84bf": "Összes ellenőrzés",
   "repository_totals_3058a4": "Tárház-összesítések",
+  "worktreeScope": "A teljesítményjelentések a teljes tárházra vonatkoznak. Megtekintésükhöz válassza az „Összes munkapéldány” lehetőséget.",
   "loading_measurements_baea02": "Mérések betöltése…",
   "loading_token_breakdowns_b62cda": "Tokenbontások betöltése…",
   "tokens_by_outcome_860e7c": "Tokenek eredmény szerint",

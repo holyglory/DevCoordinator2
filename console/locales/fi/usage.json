@@ -91,7 +91,7 @@
   "treeApply": "Käytä",
   "treeNone": "Työkopioita ei ole valittu",
   "treeChoose": "Valitse työkopio, jonka käytön haluat nähdä.",
-  "treeWhy": "Codex tallentaa käytön yhteiseen Git-juureen eikä voi vahvistaa kopioiden erillisiä summia. Näet tietovaraston kokonaissumman valitsemalla kaikki kopiot.",
+  "treeWhy": "Valinnan kokonaiskäyttöä ei ole voitu vahvistaa. Näet tietovaraston kokonaiskäytön valitsemalla kaikki työkopiot.",
   "dataCurrent": "Tiedot päivitetty {time}",
   "rebuildingCache": "Luodaan käyttövälimuisti uudelleen",
   "readingSource": "Luetaan lähdetietoja",

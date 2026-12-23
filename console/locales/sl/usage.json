@@ -92,7 +92,7 @@
   "treeApply": "Uporabi",
   "treeNone": "Izbrana ni nobena delovna kopija",
   "treeChoose": "Izberite kopijo za prikaz njene uporabe.",
-  "treeWhy": "Codex beleži uporabo v skupnem korenu sistema Git in ne more potrditi vsot za posamezne kopije. Za vsoto repozitorija izberite vse kopije.",
+  "treeWhy": "Skupna uporaba za ta izbor ni potrjena. Za prikaz skupne uporabe za repozitorij izberite vse delovne kopije.",
   "dataCurrent": "Podatki posodobljeni {time}",
   "rebuildingCache": "Obnavljanje predpomnilnika uporabe",
   "readingSource": "Branje izvornih podatkov",

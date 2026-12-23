@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Tokens del período mostrado",
   "all_reviews_ab84bf": "Todas las revisiónes",
   "repository_totals_3058a4": "Totales del repositorio",
+  "worktreeScope": "Los informes de rendimiento abarcan todo el repositorio. Selecciona «Todas las copias de trabajo» para verlos.",
   "loading_measurements_baea02": "Cargando mediciones…",
   "loading_token_breakdowns_b62cda": "Cargando desglose de tokens…",
   "tokens_by_outcome_860e7c": "Tokens por resultado de trabajo",

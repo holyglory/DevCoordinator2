@@ -92,7 +92,7 @@
   "treeApply": "Taikyti",
   "treeNone": "Nepasirinkta nė viena darbinė kopija",
   "treeChoose": "Pasirinkite kopiją, kad matytumėte jos naudojimą.",
-  "treeWhy": "„Codex“ registruoja naudojimą bendrame „Git“ šakniniame aplanke ir negali patvirtinti atskirų kopijų sumų. Jei norite matyti saugyklos sumą, pasirinkite visas kopijas.",
+  "treeWhy": "Šios atrankos bendra naudojimo apimtis nepatvirtinta. Pasirinkite visas darbines kopijas, kad matytumėte bendrą saugyklos sumą.",
   "dataCurrent": "Duomenys atnaujinti {time}",
   "rebuildingCache": "Atkuriamas naudojimo podėlis",
   "readingSource": "Skaitomi šaltinio duomenys",

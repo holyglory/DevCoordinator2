@@ -91,7 +91,7 @@
   "treeApply": "Aplicar",
   "treeNone": "Nenhuma cópia de trabalho selecionada",
   "treeChoose": "Selecione uma cópia para ver o uso dela.",
-  "treeWhy": "O Codex registra o uso na raiz comum do Git e não consegue verificar os totais individuais destas cópias. Selecione todas para ver o total do repositório.",
+  "treeWhy": "Não foi possível verificar o uso total desta seleção. Selecione todas as cópias de trabalho para ver o total do repositório.",
   "dataCurrent": "Dados atualizados {time}",
   "rebuildingCache": "Reconstruindo o cache de uso",
   "readingSource": "Lendo dados de origem",

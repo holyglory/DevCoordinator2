@@ -91,7 +91,7 @@
   "treeApply": "Rakenda",
   "treeNone": "Ühtki töökoopiat pole valitud",
   "treeChoose": "Kasutuse vaatamiseks vali töökoopia.",
-  "treeWhy": "Codex salvestab kasutuse Giti ühises juurkaustas ega saa nende koopiate eraldi summasid kinnitada. Hoidla kogusumma vaatamiseks vali kõik koopiad.",
+  "treeWhy": "Selle valiku kasutuse kogusumma pole kinnitatud. Hoidla kogusumma vaatamiseks vali kõik töökoopiad.",
   "dataCurrent": "Andmeid värskendati {time}",
   "rebuildingCache": "Kasutuse vahemälu taastamine",
   "readingSource": "Lähteandmete lugemine",

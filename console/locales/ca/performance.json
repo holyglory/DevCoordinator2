@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Tokens del període de resum",
   "all_reviews_ab84bf": "Totes les revisions",
   "repository_totals_3058a4": "Totals del repositori",
+  "worktreeScope": "Els informes de rendiment abasten tot el repositori. Trieu «Totes les còpies de treball» per veure’ls.",
   "loading_measurements_baea02": "Carregant mesures…",
   "loading_token_breakdowns_b62cda": "Carregant el desglossament de tokens…",
   "tokens_by_outcome_860e7c": "Tokens per resultat",

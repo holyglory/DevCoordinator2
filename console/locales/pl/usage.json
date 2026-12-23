@@ -92,7 +92,7 @@
   "treeApply": "Zastosuj",
   "treeNone": "Nie wybrano kopii roboczych",
   "treeChoose": "Wybierz kopię, aby zobaczyć jej użycie.",
-  "treeWhy": "Codex rejestruje użycie we wspólnym katalogu głównym Git i nie może potwierdzić sum dla poszczególnych kopii. Wybierz wszystkie kopie, aby zobaczyć sumę dla repozytorium.",
+  "treeWhy": "Nie udało się potwierdzić łącznego użycia dla tego wyboru. Wybierz wszystkie kopie robocze, aby zobaczyć sumę dla repozytorium.",
   "dataCurrent": "Dane zaktualizowano {time}",
   "rebuildingCache": "Odbudowa pamięci podręcznej użycia",
   "readingSource": "Odczyt danych źródłowych",

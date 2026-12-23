@@ -90,7 +90,7 @@
   "treeApply": "Bruk",
   "treeNone": "Ingen arbeidskopiar valde",
   "treeChoose": "Vel ein arbeidskopi for å sjå bruken.",
-  "treeWhy": "Codex registrerer bruken i den felles Git-rota og kan ikkje stadfeste eigne summar for desse kopiane. Vel alle for å sjå totalen for kodelageret.",
+  "treeWhy": "Det samla forbruket for dette utvalet er ikkje stadfesta. Vel alle arbeidskopiar for å sjå totalen for kodelageret.",
   "dataCurrent": "Data oppdaterte {time}",
   "rebuildingCache": "Byggjer opp mellomlageret for bruk på nytt",
   "readingSource": "Les kjeldedata",
