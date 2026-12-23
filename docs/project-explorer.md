@@ -93,6 +93,15 @@ and measured space. The storage totals count each shared store once. A store
 outside declared roots keeps its size unknown. No primary checkout, execution
 grant, removal permission or branch retirement record is created.
 
+The working copy and its in-scope Git store are measured independently.
+Slow scans resume in short turns within the observation deadline, leaving
+time to verify the Git pointers and head again. If a scan cannot finish,
+the copy’s `allocated_bytes` or the store’s `git_store_bytes` stays `null`.
+The affected storage totals stay unknown and `storage.unmeasured_count`
+includes the missing allocation. A verified copy can still refresh
+successfully. Check the affected directory for unsupported files or slow
+storage and run a fresh local refresh to measure it again.
+
 Run `project.refresh` again with a fresh request key after resolving a terminal
 observation failure. A changed owner, replaced directory, broken lookup path
 or inconsistent Git pointer keeps the prior observation with an error and

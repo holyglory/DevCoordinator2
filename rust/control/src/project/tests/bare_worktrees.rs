@@ -1,4 +1,5 @@
 use super::*;
+use rustix::fs::{CWD, Mode, mkfifoat};
 use serde_json::json;
 use std::os::unix::fs::symlink;
 
@@ -59,6 +60,13 @@ fn accounting_preserves_bare_stores_without_native_execution_or_cleanup() {
                 .is_err()
         );
         fs::write(checkout.join("private-work.txt"), b"keep original bytes").unwrap();
+        // Force several cursor turns without depending on filesystem speed.
+        // The stores and the working copies have different allocations.
+        let files = checkout.join("payload");
+        fs::create_dir(&files).unwrap();
+        for index in 0..2_000 {
+            fs::write(files.join(format!("item-{index}")), b"local data").unwrap();
+        }
         inputs.push(json!({"path":checkout, "original_path":lookup}));
         retained.push((
             fs::read(store.join("config")).unwrap(),
@@ -78,6 +86,15 @@ fn accounting_preserves_bare_stores_without_native_execution_or_cleanup() {
     assert!(service.configure(invalid, &caller()).is_err());
     let configured = service.configure(configuration.clone(), &caller()).unwrap();
     let project = configured.project.project_id.clone();
+    let bytes = |path: &Path| crate::storage::fs::measure(path).unwrap().bytes;
+    assert_eq!(configured.bare_worktrees.len(), inputs.len());
+    for row in &configured.bare_worktrees {
+        assert_eq!(row.allocated_bytes, Some(bytes(Path::new(&row.path))));
+        assert_eq!(
+            row.git_store_bytes,
+            Some(bytes(Path::new(&row.git_common_dir)))
+        );
+    }
     for turn in 0..2 {
         if turn == 1 {
             git(
@@ -126,7 +143,8 @@ fn accounting_preserves_bare_stores_without_native_execution_or_cleanup() {
             assert_eq!(row["git_common_dir"], json!(store));
             assert_eq!(row["head"], git(path, &["rev-parse", "HEAD"]));
             assert_eq!(row["branch"], git(path, &["branch", "--show-current"]));
-            assert!(row["allocated_bytes"].as_u64().unwrap() > 0);
+            assert_eq!(row["allocated_bytes"].as_u64(), Some(bytes(path)));
+            assert_eq!(row["git_store_bytes"].as_u64(), Some(bytes(store)));
             assert!(row.get("worktree_id").is_none() && row.get("repository_id").is_none());
             assert_eq!(fs::read(store.join("config")).unwrap(), *config);
             assert_eq!(fs::read(path.join(".git")).unwrap(), *pointer);
@@ -142,6 +160,41 @@ fn accounting_preserves_bare_stores_without_native_execution_or_cleanup() {
             );
         }
     }
+    // A special file stops just that scan. Replace its old byte count with
+    // unknown while keeping the verified identity and the independent size.
+    let path = Path::new(inputs[0]["path"].as_str().unwrap());
+    let store = &retained[0].2;
+    for (blocked, key) in [(path, "copy-size"), (store.as_path(), "store-size")] {
+        let pipe = blocked.join("active.pipe");
+        mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+        drain(&service, &project, key);
+        let status = service.status(reference(&project), &caller()).unwrap();
+        let row = &status.bare_worktrees[0];
+        assert!(row.error.is_none());
+        assert_eq!(row.head, git(path, &["rev-parse", "HEAD"]));
+        assert_eq!(row.allocated_bytes, (blocked != path).then(|| bytes(path)));
+        assert_eq!(
+            row.git_store_bytes,
+            (blocked != store).then(|| bytes(store))
+        );
+        assert!(status.storage.allocated_bytes.is_none());
+        assert_eq!(status.storage.source_bytes.is_none(), blocked == path);
+        assert_eq!(status.storage.shared_bytes.is_none(), blocked == store);
+        assert_eq!(status.storage.unmeasured_count, 1);
+        fs::remove_file(pipe).unwrap();
+    }
+    drain(&service, &project, "sizes-restored");
+    let recovered = service.status(reference(&project), &caller()).unwrap();
+    assert_eq!(recovered.storage.unmeasured_count, 0);
+    assert_eq!(
+        recovered.bare_worktrees[0].allocated_bytes,
+        Some(bytes(path))
+    );
+    assert_eq!(
+        recovered.bare_worktrees[0].git_store_bytes,
+        Some(bytes(store))
+    );
+
     let mut omitted = configuration.clone();
     omitted.project_id = Some(project.clone());
     omitted.expected_revision = configured.revision;
@@ -158,6 +211,8 @@ fn accounting_preserves_bare_stores_without_native_execution_or_cleanup() {
     assert_eq!(partial.state, "partial");
     let unavailable = service.status(reference(&project), &caller()).unwrap();
     assert!(unavailable.bare_worktrees[0].error.is_some());
+    assert!(unavailable.bare_worktrees[0].allocated_bytes.is_none());
+    assert!(unavailable.bare_worktrees[0].git_store_bytes.is_none());
     assert_eq!(
         unavailable.bare_worktrees[0].head,
         retained.bare_worktrees[0].head
