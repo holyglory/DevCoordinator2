@@ -494,6 +494,7 @@ fn retention_roots(worktree: &Path) -> Result<(File, File), LogQueryError> {
 
 // Directory cookies resume kernel enumeration without rescanning or sorting a
 // potentially enormous directory. Every reopen also checks its exact inode.
+#[cfg(target_os = "linux")]
 fn retention_next_name(
     directory: &File,
     cookie: &mut u64,
@@ -528,6 +529,13 @@ fn retention_next_name(
         return Ok(Some(name.to_owned()));
     }
     Ok(None)
+}
+
+// Other Unix clients can read logs, but cannot safely resume a Linux
+// maintenance cursor. Refuse the walk before it can authorize removal.
+#[cfg(not(target_os = "linux"))]
+fn retention_next_name(_: &File, _: &mut u64) -> Result<Option<String>, LogQueryError> {
+    Err(LogQueryError::Unavailable)
 }
 
 fn retention_names(directory: &File, limit: usize) -> Result<Vec<String>, LogQueryError> {

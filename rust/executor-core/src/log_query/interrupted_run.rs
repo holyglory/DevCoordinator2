@@ -2,6 +2,7 @@
 //! its original running manifest and an unheld lifecycle lock.
 use super::*;
 
+#[cfg(target_os = "linux")]
 pub(super) fn entry(parent: &File, name: &str, directory: bool) -> Result<File, LogQueryError> {
     let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     if directory {
@@ -18,6 +19,12 @@ pub(super) fn entry(parent: &File, name: &str, directory: bool) -> Result<File, 
     )
     .map(File::from)
     .map_err(map_open_error)
+}
+
+// A no-follow open alone cannot guarantee that we stayed on the same mount.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn entry(_: &File, _: &str, _: bool) -> Result<File, LogQueryError> {
+    Err(LogQueryError::Unavailable)
 }
 
 fn owned(
