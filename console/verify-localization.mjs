@@ -133,8 +133,17 @@ export async function verifyLocalization({ page, daemon, check, baseUrl, output,
   const healthDetails=page.locator('.hi-repo-details').first();
   await healthDetails.locator('summary').click();
   const expandedRepository=await healthDetails.getAttribute('data-hi-repo');
+  // The previous charts stay visible while the next range is loading.
+  const readyChart = page.locator('#hi-history[data-state="ready"][aria-busy="false"] svg').first();
+  await readyChart.waitFor();
+  const rangeStart = daemon.calls.length;
   await page.locator('[data-hi-range="7d"]').click();
-  await page.waitForFunction(()=>document.querySelectorAll('#hi-history svg').length>0);
+  await readyChart.waitFor();
+  const metrics = daemon.calls.slice(rangeStart)
+    .filter(call => call.operation === 'health.history' && call.params.minutes === 7 * 24 * 60)
+    .map(call => call.params.metric);
+  verify('Health loads the selected week before switching languages',
+    ['cpu_percent', 'memory_used', 'storage_bytes'].every(metric => metrics.includes(metric)));
   const healthCalls=daemon.calls.filter(call=>call.operation.startsWith('health.')).length;
   const healthScroll=await healthSearch.evaluate(node=>{node.dataset.identityProof='retained';node.focus({preventScroll:true});node.setSelectionRange(1,3);window.scrollTo(0,200);return {x:scrollX,y:scrollY};});
   await page.evaluate(()=>window.DevCoordinatorI18n.setLocale('fr'));
