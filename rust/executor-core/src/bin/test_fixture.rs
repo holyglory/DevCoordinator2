@@ -157,6 +157,7 @@ fn serve_http(version: &str) -> Result<i32, String> {
     Ok(0)
 }
 
+#[cfg(target_os = "linux")]
 fn hold_terminal_ipc() -> Result<i32, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::{fs::OpenOptionsExt, net::UnixListener, net::UnixStream};
@@ -287,6 +288,7 @@ fn hold_terminal_ipc() -> Result<i32, String> {
 fn run() -> Result<i32, String> {
     let action = argument(1, "action")?;
     match action.as_str() {
+        #[cfg(target_os = "linux")]
         "hold-terminal-ipc" => hold_terminal_ipc(),
         "terminal-dotnet-ipc" => {
             use std::os::unix::{ffi::OsStringExt, net::UnixListener};

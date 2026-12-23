@@ -36,6 +36,14 @@ devcoordinator2-executor source-digest --worktree /absolute/worktree
 devcoordinator2-executor receipts-match --worktree /absolute/worktree --receipts receipts.json
 ```
 
+The source check compares tracked files with the index using their actual
+working bytes, including line endings, and reads symbolic links as link
+targets. Staging a normalized file or setting `assume-unchanged` or
+`skip-worktree` cannot hide an edit. Regular files use Git's owner execute
+bit even when local status ignores mode changes. A group execute bit from
+a shared directory's access control list does not by itself change the
+identity of a file that matches the index.
+
 Normal commands print one bounded JSON receipt. Every direct check, discovery
 step, and expanded case writes byte-complete private streams and indexes below
 the exact stable `log_dir` named by the plan. There is no aggregate output copy

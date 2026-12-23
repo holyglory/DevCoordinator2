@@ -30,10 +30,13 @@ not contradict them.
   after unit collection. Reject an observed account mismatch and require
   a verifiable account for a running process. Finish both output streams
   before finalizing. A rejected launch cannot establish a passing result.
-- **REQ-TEST-02** (revised 2026-12-16) One current test slot exists per Git
+- **REQ-TEST-02** (revised 2026-12-23) One current test slot exists per Git
   worktree. Compare the source and configuration digests, test, targets,
   checks, cases, tier, proof and applicable origin. Check again under admission
-  before launch. Preserve a different active run unless explicitly replacing
+  before launch. Check the actual working bytes, tracked link targets and
+  owner execute bit even when Git status suppresses a change. Refreshing
+  Git's file metadata alone must leave the source identity unchanged.
+  Preserve a different active run unless explicitly replacing
   its exact `replace_run_id`. If ownership changes, refuse that replacement.
   Stop only the identified workload (whole cgroup, TERM then KILL), prove the
   cgroup empty and remove only its disposable test directory before launch.

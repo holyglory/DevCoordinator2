@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use devcoordinator2_executor_core::source_digest;
+use sha2::{Digest, Sha256};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -13,13 +14,17 @@ struct Repository(PathBuf);
 
 impl Repository {
     fn new() -> Self {
+        Self::with_format("sha1")
+    }
+
+    fn with_format(format: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
             "dc2-source-content-{}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        git(&path, &["init", "-q"]);
+        git(&path, &["init", "-q", &format!("--object-format={format}")]);
         fs::write(path.join("source.txt"), b"unchanged fixture\n").unwrap();
         fs::write(path.join("data.bin"), [0, 1, 0, 255]).unwrap();
         git(&path, &["add", "source.txt", "data.bin"]);
@@ -28,6 +33,25 @@ impl Repository {
 
     fn digest(&self) -> String {
         source_digest(&self.0).unwrap()
+    }
+
+    fn clean_digest(&self) -> String {
+        let index = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(["ls-files", "--stage", "-z"])
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        let mut digest = Sha256::new();
+        digest.update(b"devcoordinator2-source-v2\0index\0");
+        digest.update(index.stdout);
+        digest.update(b"\0");
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 
@@ -60,6 +84,9 @@ fn change_time(path: &Path) {
 fn timestamp_and_index_refresh_do_not_change_source_identity() {
     let repo = Repository::new();
     let before = repo.digest();
+    assert_eq!(before, repo.clean_digest());
+    // A group execute bit (also used for ACL masks) is not Git's executable bit.
+    fs::set_permissions(repo.0.join("source.txt"), fs::Permissions::from_mode(0o670)).unwrap();
     change_time(&repo.0.join("source.txt"));
     change_time(&repo.0.join("data.bin"));
     assert_eq!(
@@ -91,8 +118,14 @@ fn real_bytes_modes_deletion_staging_and_untracked_files_are_detected() {
     assert_ne!(before, staged);
     change_time(&repo.0.join("source.txt"));
     assert_eq!(staged, repo.digest());
+    // Ignoring mode changes in a local status display cannot make them safe to reuse.
+    git(&repo.0, &["config", "core.filemode", "false"]);
     fs::set_permissions(repo.0.join("source.txt"), fs::Permissions::from_mode(0o755)).unwrap();
-    assert_ne!(staged, repo.digest());
+    change_time(&repo.0.join("source.txt"));
+    let executable = repo.digest();
+    assert_ne!(staged, executable);
+    git(&repo.0, &["update-index", "--refresh"]);
+    assert_eq!(executable, repo.digest());
     fs::set_permissions(repo.0.join("source.txt"), fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(staged, repo.digest());
     fs::write(repo.0.join("untracked"), b"included\n").unwrap();
@@ -112,23 +145,49 @@ fn raw_bytes_are_not_hidden_by_git_line_ending_filters() {
     git(&repo.0, &["add", ".gitattributes", "source.txt"]);
     let before = repo.digest();
     fs::write(repo.0.join("source.txt"), b"unchanged fixture\r\n").unwrap();
+    let raw = repo.digest();
     assert_ne!(
-        before,
-        repo.digest(),
+        before, raw,
         "raw working bytes matter even if Git normalizes line endings"
     );
+    git(&repo.0, &["add", "source.txt"]);
+    assert_eq!(
+        raw,
+        repo.digest(),
+        "staging LF did not change the CRLF file"
+    );
+    fs::write(repo.0.join("source.txt"), b"unchanged fixture\n").unwrap();
+    assert_eq!(before, repo.digest());
 }
 
 #[test]
 fn unchanged_symlink_target_is_stable_and_retargeting_is_detected() {
-    let repo = Repository::new();
+    let repo = Repository::with_format("sha256");
     symlink("source.txt", repo.0.join("link")).unwrap();
     git(&repo.0, &["add", "link"]);
     let before = repo.digest();
+    assert_eq!(before, repo.clean_digest());
+    git(&repo.0, &["update-index", "--skip-worktree", "link"]);
     fs::remove_file(repo.0.join("link")).unwrap();
     symlink("source.txt", repo.0.join("link")).unwrap();
     assert_eq!(before, repo.digest());
     fs::remove_file(repo.0.join("link")).unwrap();
     symlink("data.bin", repo.0.join("link")).unwrap();
     assert_ne!(before, repo.digest());
+    fs::remove_file(repo.0.join("link")).unwrap();
+    assert_ne!(before, repo.digest(), "a missing link is also a change");
+
+    // Replacing an indexed parent must not make outside bytes part of the proof.
+    let directory = repo.0.join("nested");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("item"), b"original").unwrap();
+    git(&repo.0, &["add", "nested/item"]);
+    let original = repo.digest();
+    let neighbor = tempfile::tempdir().unwrap();
+    fs::rename(&directory, neighbor.path().join("moved")).unwrap();
+    symlink(neighbor.path().join("moved"), &directory).unwrap();
+    let replaced = repo.digest();
+    assert_ne!(original, replaced);
+    fs::write(neighbor.path().join("moved/item"), b"outside").unwrap();
+    assert_eq!(replaced, repo.digest());
 }
