@@ -3,9 +3,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +23,7 @@ import {
   LOCAL_AGENT_HEADER_VALUE,
 } from '../devcoordinator2-edge.mjs';
 import { canonicalJson } from '../lib/routes-store.mjs';
+import { createProxy } from '../lib/proxy.mjs';
 import { startIssuer } from './fixture-issuer.mjs';
 import { createPageLocalization } from '../lib/localization.mjs';
 
@@ -42,9 +45,9 @@ async function publish(routes, access, generation) {
   await edge.store.reload();
 }
 
-function get(pathname, { host, cookie, acceptLanguage, authorization, method = 'GET', body } = {}) {
+function get(pathname, { host, cookie, acceptLanguage, authorization, method = 'GET', body, targetPort = port } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: pathname, method,
+    const req = http.request({ host: '127.0.0.1', port: targetPort, path: pathname, method,
       headers: { host: host || `console.${BASE}`, ...(cookie ? { cookie } : {}),
         ...(acceptLanguage ? { 'accept-language': acceptLanguage } : {}),
         ...(authorization ? { authorization } : {}),
@@ -132,7 +135,95 @@ after(async () => {
   }
 });
 
+function certificate(dir, host) {
+  const tlsCert = path.join(dir, 'test.crt');
+  const tlsKey = path.join(dir, 'test.key');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-days', '1', '-subj', `/CN=${host}`, '-addext', `subjectAltName=DNS:${host}`,
+    '-keyout', tlsKey, '-out', tlsCert], { stdio: 'ignore' });
+  return { tlsCert, tlsKey };
+}
+
 for (const secure of [false, true]) {
+  test(`an idle ${secure ? 'HTTPS' : 'HTTP'} upstream can expire without losing or replaying requests`, { timeout: 10000 }, async (t) => {
+    const host = `app.${BASE}`;
+    const requests = [];
+    let partial;
+    const tlsFiles = secure && certificate(await fs.mkdtemp(path.join(tmp, 'upstream-')), host);
+    const app = tlsFiles
+      ? https.createServer({ cert: await fs.readFile(tlsFiles.tlsCert), key: await fs.readFile(tlsFiles.tlsKey) })
+      : http.createServer();
+    app.on('request', async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      requests.push([req.method, req.url, body]);
+      if (req.url === '/reset') return req.socket.destroy();
+      if (req.url === '/partial') {
+        partial = res;
+        res.writeHead(200, { 'content-length': 100 });
+        return res.write('prefix');
+      }
+      res.end(req.headers['x-devcoordinator2-email']);
+    });
+    const proxy = createProxy({
+      sessionCookieName: 'dc2_session', log: { warn() {}, error: assert.fail },
+      renderBadGateway: (req, res) => res.writeHead(502).end(),
+    });
+    const gateway = http.createServer((req, res) => {
+      // The peer has expired this socket, but the proxy cannot observe the FIN
+      // until the next event-loop turn. No timer or scheduling race is needed.
+      if (req.url === '/save') app.closeIdleConnections();
+      proxy.forward(req, res, {
+        port: app.address().port, publicHost: host, route: { auth: 'authenticated' },
+        localAttribution: { routeId: 'isolated/app', email: 'dev@example.test' },
+        upstreamScheme: secure ? 'https' : 'http', upstreamServerName: host,
+        upstreamTlsVerify: false, // disposable self-signed upstream only
+      });
+    });
+    t.after(async () => {
+      proxy.close();
+      await Promise.all([gateway, app].map(server => new Promise(resolve => {
+        server.close(resolve);
+        server.closeAllConnections();
+      })));
+    });
+    app.listen(0, '127.0.0.1');
+    gateway.listen(0, '127.0.0.1');
+    await Promise.all([once(app, 'listening'), once(gateway, 'listening')]);
+    // A retry after a stale write might reach the application only once.
+    // Count the proxy's own attempts as well as the requests it delivered.
+    const starts = channel('http.client.request.start');
+    const appHost = `127.0.0.1:${app.address().port}`;
+    const attempts = [];
+    const observe = ({ request }) => {
+      if (request.getHeader('host') === appHost) attempts.push(request.path);
+    };
+    starts.subscribe(observe);
+    t.after(() => starts.unsubscribe(observe));
+    const targetPort = gateway.address().port;
+    const post = { host, targetPort, method: 'POST', body: { value: 1 } };
+    const warm = await get('/warm', { host, targetPort });
+    const saved = await get('/save', post);
+    const reset = await get('/reset', post);
+    const stream = http.get({ host: '127.0.0.1', port: targetPort, path: '/partial' });
+    const [response] = await once(stream, 'response');
+    const [prefix] = await once(response, 'data');
+    const aborted = once(response, 'aborted', { signal: AbortSignal.timeout(5000) });
+    partial.destroy();
+    await aborted;
+    const recovered = await get('/after', { host, targetPort });
+
+    assert.deepEqual([warm.status, saved.status, reset.status, response.statusCode, recovered.status], [200, 200, 502, 200, 200]);
+    assert.equal(saved.body, 'dev@example.test');
+    assert.equal(prefix.toString(), 'prefix');
+    assert.equal(response.complete, false);
+    assert.deepEqual(requests, [
+      ['GET', '/warm', ''], ['POST', '/save', '{"value":1}'], ['POST', '/reset', '{"value":1}'],
+      ['GET', '/partial', ''], ['GET', '/after', ''],
+    ]);
+    assert.deepEqual(attempts, requests.map(([, url]) => url));
+  });
+
   test(`stopping the ${secure ? 'HTTPS' : 'HTTP'} edge closes idle, pending and refused upgrades`, async () => {
     const dir = await fs.mkdtemp(path.join(tmp, 'shutdown-'));
     const config = { ...edgeConfig, httpOnly: !secure, httpsPort: 0,
@@ -142,13 +233,7 @@ for (const secure of [false, true]) {
       { deployment_id: 'd0123456789abcd02', component: 'api', label: 'open', domain: host,
         port: upstreamPort, scheme: 'http', auth: 'public', generation: 1 },
     ], { owners: [], grants: [] }, 1));
-    if (secure) {
-      config.tlsCert = path.join(dir, 'test.crt');
-      config.tlsKey = path.join(dir, 'test.key');
-      execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-        '-nodes', '-days', '1', '-subj', `/CN=${host}`, '-addext', `subjectAltName=DNS:${host}`,
-        '-keyout', config.tlsKey, '-out', config.tlsCert], { stdio: 'ignore' });
-    }
+    if (secure) Object.assign(config, certificate(dir, host));
     const local = await createEdge(config, { log: { info() {}, warn() {}, error() {}, debug() {} } });
     const sockets = [];
     function track(socket) {

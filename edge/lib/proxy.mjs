@@ -200,9 +200,12 @@ export function createProxy({
   // The edge consumes these credentials for access control. Routed projects
   // are separate trust domains and must never receive or mutate them.
   const protectedCookieNames = new Set([sessionCookieName, FLOW_COOKIE_NAME]);
-  const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 256 });
-  const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 256 });
-  // Upgrade requests deliberately bypass both keep-alive agents.
+  // The app can expire an idle socket before a busy edge observes its close.
+  // Keep the per-upstream limit without retaining idle sockets or retrying requests.
+  const agentOptions = { keepAlive: false, maxSockets: 256 };
+  const httpAgent = new http.Agent(agentOptions);
+  const httpsAgent = new https.Agent(agentOptions);
+  // Upgrade requests deliberately bypass both agents.
   const upgrades = new Set();
   let closed = false;
 
@@ -261,12 +264,10 @@ export function createProxy({
         headers.authorization = target.upstreamAuthorization;
       }
     }
-    if (upgrade) {
-      // Re-add the one hop we intentionally carry across: the upgrade itself.
-      headers.connection = 'Upgrade';
-      if (req.headers.upgrade) headers.upgrade = req.headers.upgrade;
-      // Sec-WebSocket-* are end-to-end headers and already passed through.
-    }
+    // With a finite maxSockets, Node can still hand a connection directly to
+    // a queued request. Tell the app to close after each ordinary response.
+    headers.connection = upgrade ? 'Upgrade' : 'close';
+    if (upgrade && req.headers.upgrade) headers.upgrade = req.headers.upgrade;
     return headers;
   }
 
@@ -315,7 +316,7 @@ export function createProxy({
 
     upstreamReq.on('socket', (socket) => {
       if (socket.connecting) socket.once('connect', () => clearTimeout(connectTimer));
-      else clearTimeout(connectTimer); // reused keep-alive socket
+      else clearTimeout(connectTimer);
     });
 
     upstreamReq.on('response', (r) => {
@@ -408,7 +409,7 @@ export function createProxy({
       method: req.method || 'GET',
       path: req.url,
       headers: buildRequestHeaders(req, target, { upgrade: true }),
-      agent: false, // hijacked sockets must not enter the keep-alive pool
+      agent: false, // hijacked sockets are tracked separately
       setHost: false,
       ...tls,
     });
