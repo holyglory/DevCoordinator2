@@ -91,28 +91,19 @@ mod native {
     }
 
     fn eligible(path: &Path) -> bool {
-        let validation = path.strip_prefix(VALIDATION).ok();
-        let leaf = validation.unwrap_or(path);
-        if validation.is_some()
-            && (leaf.components().count() < 2
-                || !matches!(
-                    leaf.extension().and_then(OsStr::to_str),
-                    Some(
-                        "tap"
-                            | "log"
-                            | "txt"
-                            | "md"
-                            | "json"
-                            | "patch"
-                            | "diff"
-                            | "mjs"
-                            | "js"
-                            | "png"
-                    )
-                ))
-        {
-            return false;
-        }
+        let leaf = if let Ok(relative) = path.strip_prefix(VALIDATION) {
+            // Report names are tool-specific. The executor owns the entire
+            // logs/runs subtree, even after it releases its active.lock.
+            let mut components = relative.components();
+            components.next(); // validation run
+            let report = components.as_path();
+            if report.as_os_str().is_empty() || report.starts_with("logs/runs") {
+                return false;
+            }
+            relative
+        } else {
+            path
+        };
         !leaf.as_os_str().is_empty()
             && HostBackend::ignored_review_path_allowed(leaf)
             && leaf.components().all(|c| {
