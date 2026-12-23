@@ -170,7 +170,10 @@ impl ProjectService {
         self.database.read_transaction(|c| {
             let ids=c.prepare("SELECT p.project_id FROM projects p WHERE ($1::text IS NULL OR p.project_id>$1) AND ($3::text IS NULL OR strpos(lower(p.name),lower($3))>0 OR strpos(lower(p.slug),lower($3))>0) AND ($2::jsonb IS NULL OR EXISTS(SELECT 1 FROM project_repository_memberships m WHERE m.project_id=p.project_id AND m.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))) ORDER BY p.project_id LIMIT $4")?.query_map(params![p.after_project_id,visible,p.query,i64::from(p.limit)+1],|r|r.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
             let more=ids.len()>usize::from(p.limit); let mut projects=Vec::new();
-            for id in ids.into_iter().take(usize::from(p.limit)) { projects.push(summary(c,&id,&scope)?); }
+            for id in ids.into_iter().take(usize::from(p.limit)) {
+                let (project, _) = summary(c, &id, &scope)?;
+                projects.push(project);
+            }
             Ok(api::ProjectList { next_project_id:more.then(||projects.last().unwrap().project_id.clone()),projects })
         }).map_err(database_error)
     }
@@ -179,12 +182,11 @@ impl ProjectService {
         let scope = self.scope(caller)?;
         self.database.read_transaction(|c| {
             c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
-            let project=summary(c,&p.project_id,&scope)?;
+            let (project,storage)=summary(c,&p.project_id,&scope)?;
             let repositories=load_sources(c,&p.project_id,&scope)?;
             let roots=load_roots(c,&p.project_id,&scope)?;
             let page=api::Page {project_id:p.project_id.clone(),cursor:None,limit:50,query:None,lifecycle:None};
             let branches=branch_page(c,&page,&scope,None)?; let checkouts=checkout_page(c,&page,&scope,None)?;
-            let storage=storage_summary(c,&p.project_id,&scope)?;
             let activity=history_page(c,&api::Page {limit:20,..page},&scope)?.events;
             let edit=!repositories.is_empty() && repositories.iter().all(|r|r.permissions.edit);
             let (refreshing,refreshed_at)=c.query_row("SELECT EXISTS(SELECT 1 FROM project_jobs j WHERE j.project_id=p.project_id AND j.state IN('queued','running')),p.refreshed_at FROM projects p WHERE p.project_id=$1",[&p.project_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -202,7 +204,7 @@ impl ProjectService {
         self.database
             .read_transaction(|c| {
                 c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
-                summary(c, &p.project_id, &scope)?;
+                visible_project(c, &p.project_id, &scope)?;
                 branch_page(c, &p, &scope, None)
             })
             .map_err(database_error)
@@ -217,7 +219,7 @@ impl ProjectService {
         self.database
             .read_transaction(|c| {
                 c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
-                summary(c, &p.project_id, &scope)?;
+                visible_project(c, &p.project_id, &scope)?;
                 checkout_page(c, &p, &scope, None)
             })
             .map_err(database_error)
@@ -227,7 +229,7 @@ impl ProjectService {
         let scope = self.scope(caller)?;
         self.database
             .read_transaction(|c| {
-                summary(c, &p.project_id, &scope)?;
+                visible_project(c, &p.project_id, &scope)?;
                 history_page(c, &p, &scope)
             })
             .map_err(database_error)
@@ -494,7 +496,7 @@ impl ProjectService {
         let now = timestamp();
         let actor = caller.actor();
         let job=self.database.transaction(|c|{
-            summary(c,&p.project_id,&scope)?;
+            visible_project(c,&p.project_id,&scope)?;
             // Serialize only admission for this project. Locking the project
             // row would invert the refresh worker's job -> project lock order.
             c.query_row("SELECT pg_advisory_xact_lock(hashtextextended('project-refresh:'||$1,0))",[&p.project_id],|_|Ok(()))?;
@@ -528,7 +530,7 @@ impl ProjectService {
         validate_id(&p.job_id)?;
         let scope = self.scope(caller)?;
         self.database.read_transaction(|c| {
-            summary(c, &p.project_id, &scope)?;
+            visible_project(c, &p.project_id, &scope)?;
             let permitted = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_jobs WHERE project_id=$1 AND job_id=$2
                     AND ($3::jsonb IS NULL OR (authorized_repositories<@$3::jsonb
@@ -544,9 +546,32 @@ impl ProjectService {
     }
 }
 
-fn summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::ProjectSummary, DatabaseError> {
+// Pages and jobs require this same membership check without reading unrelated
+// branch, checkout and storage history.
+fn visible_project(
+    c: &Connection,
+    id: &str,
+    scope: &Scope,
+) -> Result<(String, String, u32), DatabaseError> {
+    c.query_row(
+        "SELECT p.name,p.slug,p.revision FROM projects p
+         WHERE p.project_id=$1 AND ($2::jsonb IS NULL OR EXISTS(
+             SELECT 1 FROM project_repository_memberships m WHERE m.project_id=p.project_id
+               AND m.physical_repository_id IN (SELECT jsonb_array_elements_text($2::jsonb))))",
+        params![id, scope.visible_json()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()?
+    .ok_or_else(not_found_db)
+}
+
+fn summary(
+    c: &Connection,
+    id: &str,
+    scope: &Scope,
+) -> Result<(api::ProjectSummary, api::Storage), DatabaseError> {
+    let (name, slug, revision) = visible_project(c, id, scope)?;
     let visible = scope.visible_json();
-    let identity=c.query_row("SELECT p.name,p.slug,p.revision FROM projects p WHERE p.project_id=$1 AND ($2::jsonb IS NULL OR EXISTS(SELECT 1 FROM project_repository_memberships m WHERE m.project_id=p.project_id AND m.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))))",params![id,visible],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?))).optional()?.ok_or_else(not_found_db)?;
     let repository_count = c.query_row(
         &format!(
             "SELECT count(*) FROM project_sources s WHERE s.project_id=$1 AND {SOURCE_VISIBLE}"
@@ -563,18 +588,19 @@ fn summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::ProjectSummar
         |r| r.get(0),
     )?;
     let storage = storage_summary(c, id, scope)?;
-    Ok(api::ProjectSummary {
+    let project = api::ProjectSummary {
         project_id: id.into(),
-        name: identity.0,
-        slug: identity.1,
-        revision: identity.2,
+        name,
+        slug,
+        revision,
         repository_count,
         checkout_count,
         bare_worktree_count: bare_worktrees::targets(c, id, scope)?.len() as u32,
         branch_count,
         local_bytes: storage.allocated_bytes,
         unmeasured_count: storage.unmeasured_count,
-    })
+    };
+    Ok((project, storage))
 }
 fn load_sources(
     c: &Connection,
@@ -652,29 +678,37 @@ fn storage_summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::Stora
     let api::Storage{allocated_bytes:total,source_bytes:source,build_bytes:build,shared_bytes:shared,unmeasured_count:unmeasured,measured_at:measured}=c.query_row("SELECT sum(allocated_bytes)::bigint,sum(allocated_bytes) FILTER(WHERE kind='source')::bigint,sum(allocated_bytes) FILTER(WHERE kind='build')::bigint,sum(allocated_bytes) FILTER(WHERE kind='shared')::bigint,count(*) FILTER(WHERE allocated_bytes IS NULL),min(measured_at) FROM project_storage WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,visible],|r|Ok(api::Storage{allocated_bytes:r.get(0)?,source_bytes:r.get(1)?,build_bytes:r.get(2)?,shared_bytes:r.get(3)?,unmeasured_count:r.get(4)?,measured_at:r.get(5)?}))?;
     // A missing directory by itself says nothing about whether the original
     // allocation was released. Only the exact recorded storage retirement can
-    // account for an absent source as zero bytes.
+    // account for an absent source as zero bytes. Scan removal events once
+    // even before PostgreSQL has statistics for a freshly populated project.
     let (missing, retired): (u32, bool) = c.query_row(
-        "SELECT count(*) FILTER (WHERE NOT confirmed),coalesce(bool_or(confirmed),false)
-         FROM (
-            SELECT c.exists_on_disk IS FALSE AND c.lifecycle='retired' AND EXISTS (
-                SELECT 1 FROM project_events e
-                JOIN storage_item_receipts r ON r.job_id=substring(e.actor FROM 9)
-                JOIN storage_artifacts a ON a.artifact_id=r.artifact_id
-                WHERE e.project_id=c.project_id AND e.repository_id=c.repository_id
-                  AND e.physical_repository_id=c.physical_repository_id AND e.target_id=c.worktree_id
-                  AND e.kind='checkout_removed' AND e.actor LIKE 'storage:%' AND e.actor=c.updated_by
-                  AND r.receipt_json->>'status'='removed' AND r.receipt_json->>'code' IS NULL
-                  AND a.kind='worktree' AND a.removed_at_ms::text=r.receipt_json->>'removed_at_ms'
-                  AND a.record_json#>>'{locator,path}'=c.absolute_path
-                  AND a.record_json#>>'{artifact,repository_id}'=c.physical_repository_id
-            ) AS confirmed
+        "WITH candidates AS MATERIALIZED (
+            SELECT c.worktree_id,c.repository_id,c.physical_repository_id,c.absolute_path,c.updated_by,
+                   c.exists_on_disk IS FALSE AND c.lifecycle='retired' AS retired
             FROM project_checkouts c WHERE c.project_id=$1
               AND NOT coalesce((c.record_json->>'immutable_generation')::boolean,false)
               AND ($2::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))
               AND (c.exists_on_disk IS FALSE OR NOT EXISTS(
                   SELECT 1 FROM project_storage s WHERE s.project_id=c.project_id
                     AND s.worktree_id=c.worktree_id AND s.kind='source'))
-         ) observations",
+         ), events AS MATERIALIZED (
+            SELECT repository_id,physical_repository_id,target_id,actor
+            FROM project_events
+            WHERE project_id=$1 AND kind='checkout_removed' AND actor LIKE 'storage:%'
+         ), removals AS MATERIALIZED (
+            SELECT c.worktree_id,c.physical_repository_id,c.absolute_path,substring(e.actor FROM 9) AS job_id
+            FROM candidates c JOIN events e ON e.repository_id=c.repository_id
+              AND e.physical_repository_id=c.physical_repository_id AND e.target_id=c.worktree_id
+              AND e.actor=c.updated_by
+            WHERE c.retired
+         )
+         SELECT (SELECT count(*) FROM candidates)-count(DISTINCT c.worktree_id),count(*)>0
+         FROM removals c
+         JOIN storage_item_receipts r ON r.job_id=c.job_id
+         JOIN storage_artifacts a ON a.artifact_id=r.artifact_id
+         WHERE r.receipt_json->>'status'='removed' AND r.receipt_json->>'code' IS NULL
+           AND a.kind='worktree' AND a.removed_at_ms::text=r.receipt_json->>'removed_at_ms'
+           AND a.record_json#>>'{locator,path}'=c.absolute_path
+           AND a.record_json#>>'{artifact,repository_id}'=c.physical_repository_id",
         params![id,visible], |r| Ok((r.get(0)?,r.get(1)?)),
     )?;
     let (unknown_source,unknown_build,unknown_shared):(bool,bool,bool)=c.query_row("SELECT coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='source'),false),coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='build'),false),coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='shared'),false) FROM project_storage WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,visible],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -712,29 +746,68 @@ fn branch_page(
 ) -> Result<api::BranchPage, DatabaseError> {
     let inventory_revision = inventory_version(c, p, scope)?;
     let after = read_cursor(p, "branch", Some(&inventory_revision))?;
-    let rows=c.prepare(&format!("SELECT b.branch_id,b.record_json::text FROM project_branches b WHERE b.project_id=$1 AND {BRANCH_VISIBLE} AND b.branch_id>$3 AND ($4::text IS NULL OR strpos(lower(b.branch_name),lower($4))>0 OR strpos(lower(coalesce(b.intent,'')),lower($4))>0) AND ($5::text IS NULL OR b.lifecycle=$5) AND ($7::text IS NULL OR b.branch_id=$7) ORDER BY b.branch_id LIMIT $6"))?.query_map(params![p.project_id,scope.visible_json(),after,p.query,p.lifecycle,i64::from(p.limit)+1,target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
+    let visible = scope.visible_json();
+    // Select the first visible observation in local-first order. A remote
+    // head is the fallback only when there is no visible observation.
+    // Find the latest matching removal for the page in one pass over history.
+    let rows = c.prepare(&format!(
+        "WITH selected AS MATERIALIZED (
+            SELECT b.branch_id,b.repository_id,b.branch_name,b.record_json::text AS raw,
+                   CASE WHEN o.local_present IS NULL THEN b.remote_head ELSE o.head END AS head,
+                   o.upstream,coalesce(o.local_present,false) AS present
+            FROM project_branches b LEFT JOIN LATERAL (
+                SELECT head,upstream,local_present FROM project_branch_observations
+                WHERE project_id=b.project_id AND branch_id=b.branch_id
+                  AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))
+                ORDER BY local_present DESC,observed_at DESC,physical_repository_id LIMIT 1
+            ) o ON true
+            WHERE b.project_id=$1 AND {BRANCH_VISIBLE} AND b.branch_id>$3
+              AND ($4::text IS NULL OR strpos(lower(b.branch_name),lower($4))>0 OR strpos(lower(coalesce(b.intent,'')),lower($4))>0)
+              AND ($5::text IS NULL OR b.lifecycle=$5) AND ($7::text IS NULL OR b.branch_id=$7)
+            ORDER BY b.branch_id LIMIT $6
+         ), removals AS MATERIALIZED (
+            SELECT target_id,actor,event_id FROM project_events
+            WHERE project_id=$1 AND kind='checkout_removed'
+         ), latest AS MATERIALIZED (
+            SELECT DISTINCT ON (b.branch_id) b.branch_id,e.actor,c.worktree_id
+            FROM selected b JOIN project_checkouts c ON c.project_id=$1 AND c.repository_id=b.repository_id
+              AND c.branch_name=b.branch_name AND c.head=b.head
+            JOIN removals e ON e.target_id=c.worktree_id
+            WHERE c.exists_on_disk IS FALSE
+              AND ($2::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))
+            ORDER BY b.branch_id,e.event_id DESC
+         )
+         SELECT b.raw,b.head,b.upstream,b.present,r.actor,r.worktree_id
+         FROM selected b LEFT JOIN latest r USING(branch_id) ORDER BY b.branch_id"
+    ))?.query_map(
+        params![p.project_id,visible,after,p.query,p.lifecycle,i64::from(p.limit)+1,target],
+        |r| Ok((
+            r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,
+            r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,
+        )),
+    )?.collect::<crate::database::Result<Vec<_>>>()?;
     let more = rows.len() > usize::from(p.limit);
     let mut branches = Vec::new();
-    for (_, raw) in rows.into_iter().take(usize::from(p.limit)) {
+    // Bound eager checkout records to a single branch at a time. Retired
+    // checkouts supply receipt history only, never actionable local copies.
+    let mut active_copies = c.prepare(
+        "SELECT record_json::text FROM project_checkouts
+         WHERE project_id=$1 AND branch_id=$2 AND exists_on_disk IS DISTINCT FROM false
+           AND ($3::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($3::jsonb)))
+         ORDER BY worktree_id LIMIT 4097",
+    )?;
+    for (raw, head, upstream, present, actor, worktree_id) in
+        rows.into_iter().take(usize::from(p.limit))
+    {
         let mut b: api::Branch = from_json(&raw)?;
-        // Local facts are recomputed only from visible persisted observations.
-        let heads=c.prepare("SELECT head,upstream,local_present FROM project_branch_observations WHERE project_id=$1 AND branch_id=$2 AND ($3::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($3::jsonb))) ORDER BY local_present DESC,observed_at DESC,physical_repository_id LIMIT 257")?.query_map(params![p.project_id,b.branch_id,scope.visible_json()],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,bool>(2)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
-        b.local_present = heads.iter().any(|r| r.2);
-        if let Some((head, upstream, _)) = heads.first() {
-            b.head = head.clone();
-            b.upstream = upstream.clone();
-        } else {
-            b.head = c.query_row(
-                "SELECT remote_head FROM project_branches WHERE project_id=$1 AND branch_id=$2",
-                params![p.project_id, b.branch_id],
-                |r| r.get(0),
-            )?;
-            b.upstream = None;
-        }
-        // Retired checkout rows remain for history and cleanup receipts, but
-        // they are not current local copies and must not create an actionable
-        // removal control for a retired branch.
-        let checkouts=c.prepare("SELECT record_json::text FROM project_checkouts WHERE project_id=$1 AND branch_id=$2 AND exists_on_disk IS DISTINCT FROM false AND ($3::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($3::jsonb))) ORDER BY worktree_id LIMIT 4097")?.query_map(params![p.project_id,b.branch_id,scope.visible_json()],|r|r.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
+        b.local_present = present;
+        b.head = head;
+        b.upstream = upstream;
+        let checkouts = active_copies
+            .query_map(params![p.project_id, b.branch_id, visible], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<crate::database::Result<Vec<_>>>()?;
         b.worktree_ids.clear();
         let (mut source, mut build, mut local) = (Some(0u64), Some(0u64), Some(0u64));
         if checkouts.is_empty() {
@@ -761,7 +834,14 @@ fn branch_page(
         b.source_bytes = source;
         b.build_bytes = build;
         b.local_bytes = local;
-        b.cleanup_receipt=c.query_row("SELECT e.actor,c.worktree_id FROM project_events e JOIN project_checkouts c ON c.project_id=e.project_id AND c.worktree_id=e.target_id WHERE e.project_id=$1 AND c.repository_id=$2 AND c.branch_name=$3 AND c.head=$4 AND c.exists_on_disk IS FALSE AND e.kind='checkout_removed' AND ($5::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($5::jsonb))) ORDER BY e.event_id DESC LIMIT 1",params![p.project_id,b.repository_id,b.branch_name,b.head,scope.visible_json()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?.and_then(|(actor,worktree_id)|actor.strip_prefix("storage:").map(|job|api::CleanupReceiptCandidate{job_id:job.into(),worktree_id}));
+        b.cleanup_receipt = actor.zip(worktree_id).and_then(|(actor, worktree_id)| {
+            actor
+                .strip_prefix("storage:")
+                .map(|job| api::CleanupReceiptCandidate {
+                    job_id: job.into(),
+                    worktree_id,
+                })
+        });
         branches.push(b);
     }
     if target.is_none() {

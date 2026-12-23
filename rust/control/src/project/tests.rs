@@ -2109,6 +2109,7 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
             .job_id,
         viewer_job.job_id
     );
+    check_retired_inventory(&fixture, &service, project, &viewer, &admin);
     fixture
         .database
         .transaction(|c| {
@@ -2128,6 +2129,142 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
             .projects
             .is_empty()
     );
+    assert!(service.branches(page(project, 50), &viewer).is_err());
+    assert!(service.checkouts(page(project, 50), &viewer).is_err());
+    assert!(service.history(page(project, 20), &viewer).is_err());
+}
+
+// Exercise the real read paths against a project with much more history than
+// the first page shows. Retired entries remain in the registry indefinitely.
+fn check_retired_inventory(
+    fixture: &Fixture,
+    service: &ProjectService,
+    project: &str,
+    viewer: &Caller,
+    admin: &Caller,
+) {
+    let restricted = service.status(reference(project), viewer).unwrap();
+    let complete = service.status(reference(project), admin).unwrap();
+    let branch = empty_branch("template", "project-alpha", "template");
+    let copy = empty_checkout(
+        "template",
+        "project-alpha",
+        "",
+        String::new(),
+        "source".into(),
+        "worktree",
+    );
+    fixture.database.transaction(|c| {
+        c.execute(
+            "INSERT INTO project_branches(project_id,branch_id,repository_id,branch_name,head,record_json,updated_at,updated_by)
+             SELECT $1,'archive-'||n,'project-alpha','feature-'||n,'head-'||n,
+                    $2::jsonb||jsonb_build_object('branch_id','archive-'||n,'branch_name','feature-'||n),'t','fixture'
+             FROM generate_series(0,63) n",
+            params![project, json(&branch)?],
+        )?;
+        c.execute(
+            "INSERT INTO project_branch_observations(project_id,branch_id,physical_repository_id,head,local_present,observed_at)
+             SELECT $1,'archive-'||n,'project-alpha','head-'||n,false,'t' FROM generate_series(0,63) n",
+            [project],
+        )?;
+        c.execute(
+            "INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,
+                    branch_id,branch_name,head,exists_on_disk,lifecycle,record_json,updated_at,updated_by)
+             SELECT $1,'gone-'||n,'project-alpha',CASE WHEN n>320 THEN 'private-clone' ELSE 'project-alpha' END,
+                    '/gone/'||n,'worktree','archive-'||(n%64),'feature-'||(n%64),'head-'||(n%64),false,'retired',
+                    $2::jsonb||jsonb_build_object('worktree_id','gone-'||n,'exists',false,'lifecycle','retired'),
+                    't','storage:job-'||n FROM generate_series(1,384) n",
+            params![project, json(&copy)?],
+        )?;
+        c.execute_batch(
+            "INSERT INTO storage_jobs(job_id,kind,state,idempotency_key,request_sha256,actor,caller_uid,job_json,request_json,created_at_ms)
+             SELECT 'job-'||n,'cleanup','succeeded','key-'||n,'fixture','fixture',1,'{}','{}',1
+             FROM generate_series(1,384) n;
+             INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,removed_at_ms,record_json,updated_at_ms)
+             SELECT 'artifact-'||n,physical,'worktree',1,5,
+                    jsonb_build_object('locator',jsonb_build_object('path',CASE WHEN n=1 THEN '/other' ELSE '/gone/'||n END),
+                        'artifact',jsonb_build_object('repository_id',CASE WHEN n=2 THEN 'private-clone' ELSE physical END)),5
+             FROM (SELECT n,CASE WHEN n>320 THEN 'private-clone' ELSE 'project-alpha' END physical
+                   FROM generate_series(1,384) n) copies;
+             INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json)
+             SELECT 'job-'||n,'artifact-'||n,1,jsonb_build_object(
+                    'status', CASE WHEN n=3 THEN 'blocked' ELSE 'removed' END,
+                    'code', CASE WHEN n=4 THEN 'invalid' END,
+                    'removed_at_ms', CASE WHEN n IN (5,321) THEN 4 ELSE 5 END)
+             FROM generate_series(1,384) n;"
+        )?;
+        c.execute(
+            "INSERT INTO project_events(project_id,repository_id,physical_repository_id,target_id,kind,summary,actor,at)
+             SELECT $1,'project-alpha',CASE WHEN n=6 OR n>320 THEN 'private-clone' ELSE 'project-alpha' END,
+                    'gone-'||n,'checkout_removed','Removed',CASE WHEN n=7 THEN 'storage:job-8' ELSE 'storage:job-'||n END,'t'
+             FROM generate_series(1,384) n ORDER BY n",
+            [project],
+        )?;
+        // A second matching receipt cannot double count an allocation or
+        // mask a mismatched one. Ordinary project history also shares the table.
+        c.execute_batch(
+            "INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json)
+             SELECT job_id,artifact_id,2,receipt_json FROM storage_item_receipts WHERE job_id='job-64';"
+        )?;
+        c.execute(
+            "INSERT INTO project_events(project_id,kind,summary,actor,at)
+             SELECT $1,'refresh','Refreshed','fixture','t' FROM generate_series(1,8192)",
+            [project],
+        )?;
+        Ok(())
+    }).unwrap();
+    for (who, before, extra, unknown, newest) in [
+        (viewer, restricted, 320, 7, 320),
+        (admin, complete, 384, 8, 384),
+    ] {
+        let started = std::time::Instant::now();
+        let loaded = service.status(reference(project), who).unwrap();
+        let status_time = started.elapsed();
+        let listed = service.list(api::List::default(), who).unwrap();
+        let list_time = started.elapsed() - status_time;
+        let branches = service.branches(page(project, 50), who).unwrap();
+        let checkouts = service.checkouts(page(project, 50), who).unwrap();
+        service.history(page(project, 20), who).unwrap();
+        eprintln!(
+            "project read with {extra} retired checkouts: status {status_time:?}, list {list_time:?}, pages {:?}",
+            started.elapsed() - status_time - list_time
+        );
+        assert!(listed.projects.contains(&loaded.project));
+        assert_eq!(
+            loaded.project.checkout_count,
+            before.project.checkout_count + extra
+        );
+        assert_eq!(
+            loaded.project.branch_count,
+            before.project.branch_count + 64
+        );
+        assert_eq!(
+            loaded.project.unmeasured_count,
+            before.storage.unmeasured_count + unknown
+        );
+        assert_eq!(
+            loaded.storage.unmeasured_count,
+            loaded.project.unmeasured_count
+        );
+        assert_eq!(loaded.storage.allocated_bytes, None);
+        assert_eq!(loaded.storage.source_bytes, None);
+        assert_eq!(loaded.inventory_revision, branches.inventory_revision);
+        assert_eq!(loaded.inventory_revision, checkouts.inventory_revision);
+        let row = branches
+            .branches
+            .iter()
+            .find(|b| b.branch_id == "archive-0")
+            .unwrap();
+        assert_eq!(row.head.as_deref(), Some("head-0"));
+        assert!(!row.local_present && row.worktree_ids.is_empty());
+        assert_eq!(
+            row.cleanup_receipt,
+            Some(api::CleanupReceiptCandidate {
+                job_id: format!("job-{newest}"),
+                worktree_id: format!("gone-{newest}"),
+            })
+        );
+    }
 }
 
 #[test]
