@@ -2199,3 +2199,180 @@ The audit found no P0, P1 or P2 issues. The slightly narrower table and
 extra historic scale labels are P3 differences.
 
 final result: passed
+
+# Repository and worktree selector review — 2026-12-23
+
+final result: passed
+
+## Findings
+
+The installed selector passed the first side-by-side review. No P0 blockers,
+P1 major findings, P2 mismatches or P3 follow-up items remain for this flow.
+The selected worktree persists across the four views. A repository report
+stays separate from an individual worktree's measurements.
+
+## Reference and scope
+
+Review `worktree-review-f261-01` covers REQ-CONSOLE-09, decisions 241 and 562
+and the selected first option in batch `k8006a5589b85e19a`.
+The current selection resolved to `s42e651f38004ebad` before capture.
+The reviewed source is `f261de00cd960c8f72e2baa2293996325cb87ada`.
+The selected image shows the signed-in Tests view with Atlas API expanded and main
+checked. The source measures 1495 × 1052 pixels. I compared it at its declared
+1280 × 900 CSS viewport with a fresh 1280 × 900 Chromium capture at device scale
+factor 1. I used the authenticated Console assets with an isolated Atlas response
+for matching text and content. I also used the deployed service and real project
+in a separate read-only session.
+
+The following paths are relative to the retained review evidence. The
+private report includes each accepted screenshot inline. Screen captures and
+site details stay outside Git.
+
+- Reference `header-menu.png` with SHA-256 `e3fb2d226696ddcc2ecf63f35cf7e8c1b573361dce88f0c199986765d0c6173e`
+- Implementation `qa-atlas-1/02-approved.png` with SHA-256 `4f6ee6ded3ae19d609f32a7e8ffd264c624a702dc4d77d73cd5556eb11d19aaa`
+- Paired captures in `qa-compare/worktree-review-f261-01/` use the reference on the left.
+  I inspected `full.png` for composition, `context.png` for the project rail
+  and heading, and `menu.png` for typography, hierarchy, icons and focus.
+  The `pairs.json` digest is
+  `7e53d1b0b643b6e8286db6d248e0b162a54042bb9bc3f15786fa1a7fdb952afa`.
+
+## Checked steps
+
+1. **Check the current worktree** passed. The heading pairs Atlas with Atlas API /
+    main. The active project and Tests tab use a bar, weight and color. The branch
+    icon and chevron separate scope from the adjacent edit button. The fixture keeps
+    the check result visible without running a job.
+    `qa-atlas-1/01-tests.png`
+2. **Open the menu** passed. The open menu follows the selected design. Search
+    receives a visible focus ring, the current row has a check and a Primary badge,
+    and the next repository stays collapsed. The menu aligns with its button and keeps
+    the Tests status in view.
+    `qa-atlas-1/02-approved.png`
+3. **Search by branch** passed. Typing “export” narrows the expanded repository to
+    fix/export. The header still identifies main until the user chooses a result. The
+    field retains focus and exposes its clear control.
+    `qa-atlas-1/03-find.png`
+4. **Recover from no matches** passed. The plain message “No matching worktrees.”
+    stays with the current group. The query remains editable. All worktrees and the
+    other repository are still reachable, so recovery needs no page reload.
+    `qa-atlas-1/04-empty.png`
+5. **Expand another repository** passed. Each repository has a separate All
+    worktrees choice. The second Primary badge names web-main without taking the
+    active check from main. The divider, indentation and disclosure arrows make the
+    two groups easy to tell apart.
+    `qa-atlas-1/05-second.png`
+6. **Read Usage with no measurements** passed. Main remains selected. The
+    unmeasured token and price fields show dashes while the known request count is
+    zero. Text below the chart explains the missing measurements. The signed-in
+    comparison separately checked measured totals.
+    `qa-scope-1/01-usage.png`
+7. **Check the Performance scope** passed. A short notice under the heading
+    explains that Performance covers the whole repository. It names All worktrees
+    exactly as it appears in the menu. The screen withholds broader metrics while main
+    is selected.
+    `qa-scope-1/02-performance.png`
+8. **Return to repository totals** passed. Choosing All worktrees updates the
+    heading and restores the reporting controls, totals, charts and activity table.
+    Period labels and numeric values accompany color. These figures come from the
+    disposable scenario.
+    `qa-scope-1/03-restored.png`
+9. **Use search on the signed-in Console** passed. The search field scrolls to the
+    end of a long query in both sizes. All worktrees remains checked above the
+    no-match message. Arrow Down reached the repository and Escape returned focus to
+    its button. Protected cards are masked.
+    `qa-journey-4/1280-light-empty.png` and `qa-journey-4/390-dark-empty.png`
+10. **Select and reload Tests** passed. The main selection, checkmark and Primary
+    badge survive reload. A shortened identifier leaves room for the badge even on the
+    phone. The browser checked every returned row against the selected repository and
+    worktree before and after reload.
+    `qa-journey-4/1280-light-tests.png` and `qa-journey-4/390-dark-tests.png`
+11. **Follow the selection to Deployments** passed. The button and the checked row
+    still agree. The visible set matched the selected owner, which had no deployments
+    here. The menu overlays the empty notice until dismissed. The closed-state review
+    covers its text.
+    `qa-journey-4/1280-light-deployments.png` and `qa-journey-4/390-dark-deployments.png`
+12. **Confirm measured Usage** passed. The menu and title still identify the same
+    main worktree. The signed-in browser separately compared the token headline with
+    its exact response, which excluded unassigned activity. Metrics and other choices
+    are masked in these views.
+    `qa-journey-4/1280-light-usage.png` and `qa-journey-4/390-dark-usage.png`
+13. **Restore Performance on the live site** passed. The menu presents All
+    worktrees above the checked branch. The browser confirmed that this choice
+    restores the repository report and that the single-worktree view requested no
+    whole-repository totals. Steps 7 and 8 show the unmasked equivalent.
+    `qa-journey-4/1280-light-performance.png` and `qa-journey-4/390-dark-performance.png`
+
+## Visual and accessibility review
+
+### Type and wording
+
+The heading uses Inter at 28 px, weight 650, line height 37.8 px and −0.035 em
+tracking. Inter falls back to system UI and sans serif. The menu uses 15 px text
+at 21 px leading. The 13 px semibold Primary badge fits beside the branch. The
+smaller labels look sharper than the resampled source. The wording, hierarchy,
+line breaks and truncation remain clear.
+
+### Layout
+
+The 193 × 34 px trigger and 340 × 262 px menu share a left edge and a 5 px gap.
+The menu has 10 × 12 px padding, a 7 px radius and a soft shadow. Rows have at
+least 32 px height. The existing project rail shifts the trigger about 7 px right
+of the scaled sketch. The selected row remains in the same position relative to
+the field. Keeping the original rail follows decision 562.
+
+### Contrast and focus
+
+The light menu uses dark #202a30 on white. The checked row uses pale #e1f2ef, a
+tick and a text badge. Focus follows the active search field. The sketch retained
+focus on a background control. Moving it to search supports immediate keyboard
+entry. Dark mode kept the check, label and focus ring distinct.
+
+### Icons and imagery
+
+The branch, repository, disclosure, search, file and tick icons retain consistent
+line weights and alignment. The installed icon assets and test previews are sharp
+with no visible halos or distortion. Dates, screenshots and neighboring project
+names vary with the data. The live privacy masks cover unrelated names, results
+and amounts.
+
+### Responsive use
+
+The four widths were 390, 760, 1280 and 1487 CSS pixels. At phone width the
+heading wraps above the menu and the list scrolls. A long name shortens within its
+row. Keyboard selection, Escape, disclosure, clearing and reload worked. Exact
+worktree identity remained visible in the selected route.
+
+## Verification history
+
+The earlier release failed its live loading threshold in 38 of 40 views per theme.
+The project lookup fix removed that delay. All 80 live and 88 isolated states
+passed on this release with a separate manual decision for each. The 80 live
+document paint measurements ranged from 180 to 548 ms. The supplemental check
+first blocked artifact catalogs, then accepted paged preview reads. Its 50 checks
+passed. I replaced one capture taken while the sidebar loaded and repeated the
+whole pass with ten sidebar checks. All 60 passed without blocked requests or page
+exceptions. The first paired design review required no product change.
+
+- Isolated runs `formal-web-ui-my07e3lf-d3a84170` and
+  `formal-web-ui-my07f39k-063bd3a4` covered expansion of a second repository.
+- Live runs `formal-web-ui-my0e0xiw-b9ca84df` and
+  `formal-web-ui-my0e238f-0b65d9a7` covered the installed Console.
+- The signed-in interaction evidence in `qa-journey-4/observed.sha256`
+  has digest `97f47f4e90a575c87c937611c3105a2f4457a52952fce42aa177e0a39e3903d5`.
+
+## Open questions and limits
+
+The reference covers the open light desktop menu. I assessed other sizes, dark
+mode and other states against the documented behavior. I checked visible focus,
+labels, size and contrast, along with real keyboard input. This review does not
+certify screen-reader speech, every zoom setting or physical touch accuracy.
+Protected content was checked through scoped replies. Sample values in the first
+eight steps illustrate the UI.
+
+## Implementation checklist
+
+- [x] Verify the approved trigger, focus, search, empty state and expansion.
+- [x] Keep the selected owner through navigation, reload and dismissal.
+- [x] Separate missing measurements from zero and whole-repository reports.
+- [x] Verify both themes, all four viewport widths and the paired captures.
+- [x] Retain the screenshots, decisions and exact release identity.
