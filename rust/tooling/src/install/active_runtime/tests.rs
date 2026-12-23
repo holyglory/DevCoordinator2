@@ -59,6 +59,11 @@ impl World {
             .unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
         let base = root.path();
+        // The installer inspects every entry in the state directory. Keep
+        // source, service configuration and PostgreSQL in sibling directories.
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o751)).unwrap();
         let private = base.join("private");
         std::fs::create_dir(&private).unwrap();
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -446,7 +451,7 @@ impl World {
                 },
                 runtime_dir: self.config.runtime_dir.clone(),
                 socket_path: base.join("unused.sock"),
-                database_path: base.join("unused.sqlite3"),
+                database_path: base.join("state/authority.sqlite3"),
                 source_cache_dir: base.join("unused-sources"),
                 tmpfiles_path: base.join("tmpfiles.conf"),
                 daemon_unit_path: base.join("daemon.service"),
@@ -508,10 +513,18 @@ fn real_active_runtime_adoption_preserves_authority_and_retries_after_receipt() 
         )
         .unwrap();
         assert_eq!(old, world.old);
-        assert!(
-            world.next_cutover().is_ok(),
-            "the next cutover must accept the exact protected adoption proof"
-        );
+        let unexpected = world._root.path().join("state/foreign");
+        write(&unexpected, b"preserve", 0o600);
+        let refused = world
+            .next_cutover()
+            .err()
+            .expect("unrecognized state must block installation");
+        assert!(refused.contains("unrecognized state entry"), "{refused}");
+        assert_eq!(std::fs::read(&unexpected).unwrap(), b"preserve");
+        std::fs::remove_file(unexpected).unwrap();
+        world
+            .next_cutover()
+            .expect("the next cutover must accept the exact protected adoption proof");
         let runtime = active(&world.config, &world.new, &HostRunner).unwrap().0;
         let originals = [
             world.config.instance_env.clone(),
@@ -541,10 +554,9 @@ fn real_active_runtime_adoption_preserves_authority_and_retries_after_receipt() 
                 .pid,
             runtime.pid
         );
-        assert!(
-            world.next_cutover().is_ok(),
-            "legitimate content-identical restart/restore must retain the precise adoption"
-        );
+        world
+            .next_cutover()
+            .expect("legitimate content-identical restart must retain the precise adoption");
         assert_eq!(
             apply(&world.plan_path, &reviewed, &HostRunner).unwrap()["idempotent"],
             true
@@ -552,9 +564,13 @@ fn real_active_runtime_adoption_preserves_authority_and_retries_after_receipt() 
         let mut marker = world.marker();
         marker["activated_at_ms"] = 2.into();
         json(&world.config.authority_marker, &marker);
+        let refused = world
+            .next_cutover()
+            .err()
+            .expect("changed authority cannot borrow the adoption");
         assert!(
-            world.next_cutover().is_err(),
-            "changed authority cannot borrow the adoption"
+            refused.contains("preserved authority or prior finalization changed"),
+            "{refused}"
         );
     }
 }
