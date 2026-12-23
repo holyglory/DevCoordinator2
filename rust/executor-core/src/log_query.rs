@@ -1626,11 +1626,11 @@ pub fn retire_aged_run_payload(
     if !lock.is_file() || lock.len() != 0 || lock.nlink() != 1 || lock.uid() != target.owner_uid {
         return Ok(Payload(Outcome::Changed, 0));
     }
-    match unix_fs::flock(&run_lease, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
+    let run_lease = match ExclusiveLock::acquire(run_lease) {
+        Ok(lease) => lease,
         Err(rustix::io::Errno::WOULDBLOCK) => return Ok(Payload(Outcome::Active, 0)),
         Err(_) => return Err(LogQueryError::Unavailable),
-    }
+    };
     let metadata: RunLogMetadata = read_json(&run, "run.json", MAX_METADATA_BYTES)?;
     metadata
         .validate()
@@ -1777,15 +1777,15 @@ fn prune_logs_internal(
         Err(error) => return Err(error),
     };
     let maintenance = open_or_create_file(&inventory.logs_dir, "maintenance.lock")?;
-    match unix_fs::flock(&maintenance, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
+    let _maintenance = match ExclusiveLock::acquire(maintenance) {
+        Ok(guard) => guard,
         Err(error)
             if error == rustix::io::Errno::AGAIN || error == rustix::io::Errno::WOULDBLOCK =>
         {
             return Err(LogQueryError::MaintenanceBusy);
         }
         Err(_) => return Err(LogQueryError::Unavailable),
-    }
+    };
     let now_ms = epoch_ms();
     let protected_runs = protected_runs()?;
     let policy = RetentionPolicy {
@@ -1941,12 +1941,37 @@ pub struct RetentionRunInfo {
     pub payload_paths: Vec<PathBuf>,
 }
 
+// A child forked before exec can keep the open file description alive.
+// Explicitly unlock at the end of the owning operation, even on early return.
+struct ExclusiveLock(File);
+
+impl ExclusiveLock {
+    fn acquire(file: File) -> rustix::io::Result<Self> {
+        unix_fs::flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for ExclusiveLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) {
+        let _ = unix_fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 pub struct RetentionLock {
     _root: File,
     _dev: File,
     test: File,
     logs: File,
-    _file: File,
+    _file: ExclusiveLock,
 }
 
 fn validate_retention_binding(
@@ -2005,8 +2030,7 @@ fn retention_lock(worktree: &Path, create: bool) -> Result<RetentionLock, LogQue
     } else {
         open_file(&logs, "maintenance.lock")?
     };
-    unix_fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| LogQueryError::MaintenanceBusy)?;
+    let file = ExclusiveLock::acquire(file).map_err(|_| LogQueryError::MaintenanceBusy)?;
     validate_retention_binding(&root, &dev, &test, &logs, &file)?;
     Ok(RetentionLock {
         _root: root,
@@ -4772,8 +4796,8 @@ fn read_json<T: for<'de> Deserialize<'de>>(
 
 fn run_is_locked(run_dir: &File) -> Result<bool, LogQueryError> {
     let lock = open_file(run_dir, "active.lock")?;
-    match unix_fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(false),
+    match ExclusiveLock::acquire(lock) {
+        Ok(_guard) => Ok(false),
         Err(error)
             if error == rustix::io::Errno::AGAIN || error == rustix::io::Errno::WOULDBLOCK =>
         {
@@ -4787,7 +4811,7 @@ fn lock_and_revalidate_victim(
     runs: &File,
     location: &RetentionLocation,
     active_run_id: Option<&str>,
-) -> Result<Option<File>, LogQueryError> {
+) -> Result<Option<ExclusiveLock>, LogQueryError> {
     if active_run_id == Some(location.run_id.as_str()) {
         return Ok(None);
     }
@@ -4799,15 +4823,15 @@ fn lock_and_revalidate_victim(
         return Err(LogQueryError::StoreMalformed);
     }
     let lock = required_store_entry(open_file(&run, "active.lock"))?;
-    match unix_fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
+    let lock = match ExclusiveLock::acquire(lock) {
+        Ok(guard) => guard,
         Err(error)
             if error == rustix::io::Errno::AGAIN || error == rustix::io::Errno::WOULDBLOCK =>
         {
             return Ok(None);
         }
         Err(_) => return Err(LogQueryError::Unavailable),
-    }
+    };
     let leaf = required_store_entry(open_leaf_components(&run, &location.components[1..]))?;
     if file_identity(&leaf)? != location.leaf_identity {
         return Err(LogQueryError::StoreMalformed);
@@ -5765,6 +5789,20 @@ mod tests {
     fn retention_lock_rejects_an_unlinked_stale_descriptor() {
         let root = temporary("stale-lock");
         let guard = lock_retention(&root).expect("initial retention lock");
+        // A fork before exec keeps the same open file description alive.
+        // Only the owning guard determines how long maintenance is active.
+        let inherited = guard._file.try_clone().unwrap();
+        assert!(matches!(
+            lock_retention(&root),
+            Err(LogQueryError::MaintenanceBusy)
+        ));
+        drop(guard);
+        let guard = lock_retention(&root).expect("owner finished before the child exec");
+        drop(inherited);
+        assert!(matches!(
+            lock_retention(&root),
+            Err(LogQueryError::MaintenanceBusy)
+        ));
         let root_fd = open_directory_path(&root).expect("root fd");
         let dev = open_dir(&root_fd, ".devcoordinator").expect("dev fd");
         let test = open_dir(&dev, "test").expect("test fd");
@@ -5833,6 +5871,21 @@ mod tests {
             drop(lease);
             let (_, runs) = retention_roots(&root).unwrap();
             let directory = open_dir(&runs, &run).unwrap();
+            let identity = file_identity(&directory).unwrap();
+            let location = RetentionLocation {
+                run_id: run.clone(),
+                components: vec![run.clone()],
+                run_identity: identity,
+                leaf_identity: identity,
+            };
+            let victim = lock_and_revalidate_victim(&runs, &location, None)
+                .unwrap()
+                .unwrap();
+            let inherited = victim.try_clone().unwrap();
+            assert!(run_is_locked(&directory).unwrap());
+            drop(victim);
+            assert!(!run_is_locked(&directory).unwrap());
+            drop(inherited);
             let mut terminal = 0;
             while retention_next_name(&directory, &mut terminal)
                 .unwrap()

@@ -18,7 +18,7 @@ pub struct ReviewedLogTree {
     pub manifests: Vec<ReviewedRunManifest>,
     // Pins survive final verification until the reviewed checkout is removed.
     _maintenance: RetentionLock,
-    _leases: Vec<File>,
+    _leases: Vec<ExclusiveLock>,
 }
 
 impl ReviewedLogTree {
@@ -94,8 +94,7 @@ pub fn review_empty_interrupted_logs(
         let rel = base.join("runs").join(&id);
         result.record(rel.clone(), &run, uid, gid, 0o700, None)?;
         let lease = interrupted_run::entry(&run, "active.lock", false)?;
-        unix_fs::flock(&lease, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| LogQueryError::MaintenanceBusy)?;
+        let lease = ExclusiveLock::acquire(lease).map_err(|_| LogQueryError::MaintenanceBusy)?;
         result.record(rel.join("active.lock"), &lease, uid, gid, 0o600, Some(&[]))?;
         result._leases.push(lease);
         let mut manifest = interrupted_run::entry(&run, "run.json", false)?;
