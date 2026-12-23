@@ -50,11 +50,10 @@ fn request() -> removal::Plan {
     })).expect("the local review accepts an exact private copy identifier")
 }
 
+#[track_caller]
 fn preserved(f: &CheckoutFixture) -> removal::RemovalPlan {
     let status = f.review(request(), &caller());
-    let plan = status
-        .plan
-        .unwrap_or_else(|| panic!("review failed {:?}", status.job));
+    let plan = status.expect_plan("retained ignored files");
     let target = &plan.targets[0];
     assert!(target.blockers.is_empty(), "{:?}", target.blockers);
     assert!(
@@ -163,9 +162,11 @@ fn preserved_ignored_changed_copy_never_authorizes_loss_or_regeneration() {
     assert_unverified(&f);
 }
 
+#[track_caller]
 fn assert_unverified(f: &CheckoutFixture) {
     let review = f.review(request(), &caller());
-    let target = &review.plan.as_ref().unwrap().targets[0];
+    let public = serde_json::to_string(&review).unwrap();
+    let target = &review.expect_plan("unverified copy").targets[0];
     assert!(target.retained_ignored.is_none());
     assert!(
         target
@@ -182,7 +183,6 @@ fn assert_unverified(f: &CheckoutFixture) {
             .any(|v| v == "ignored_files")
     );
     assert!(f.checkout.join("source.txt").is_file());
-    let public = serde_json::to_string(&review).unwrap();
     assert!(!public.contains("compiler.identity"));
     assert!(!public.contains("compiler build 31"));
 }
@@ -350,7 +350,9 @@ fn preserved_ignored_proof_does_not_override_active_use_or_nested_git() {
         )
         .unwrap();
     f.assert_rejected(f.start(&plan, None));
-    let held = f.review(request(), &caller()).plan.unwrap();
+    let held = f
+        .review(request(), &caller())
+        .expect_plan("active use or nested Git");
     assert!(
         held.targets[0]
             .active_uses
@@ -485,13 +487,13 @@ async fn late_review_retry_advances_each_checkout_and_owned_output_once() {
     let prior = interrupted.expect("worker retried the late write");
     assert!(
         matches!(status.job.state, storage_api::JobState::Completed),
-        "{:?}",
-        status.job.error_code
+        "resumed pair: {}",
+        review_status(&status)
     );
     assert_eq!(status.progress.targets_done, 2);
     assert!(status.progress.entries_hashed > prior.entries_hashed);
     assert!(status.progress.bytes_hashed > prior.bytes_hashed);
-    let issued = status.plan.unwrap();
+    let issued = status.expect_plan("resumed pair");
     assert!(issued.ready && !issued.requires_approval);
     assert_eq!(issued.targets.len(), 2);
     let first = &issued.targets[0];
@@ -676,8 +678,13 @@ fn late_review_retry_rechecks_evidence_on_the_original_job() {
             assert_eq!(status.job.error_code.as_deref(), refusal);
             continue;
         }
-        let plan = status.plan.unwrap();
-        assert_eq!(status.progress.targets_done, 1);
+        assert_eq!(
+            status.progress.targets_done,
+            1,
+            "{case} after retry: {}",
+            review_status(&status)
+        );
+        let plan = status.expect_plan(format_args!("{case} after retry"));
         assert_eq!(plan.ready, case == "unchanged");
         assert_eq!(plan.requires_approval, case == "masked");
         let target = &plan.targets[0];

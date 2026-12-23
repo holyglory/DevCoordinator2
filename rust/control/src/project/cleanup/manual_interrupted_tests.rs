@@ -107,9 +107,7 @@ fn explicit_review_recovers_empty_interrupted_logs_before_checkout_disposal() {
         }
     }
     let review = fixture.review_checkout_with_current_owners();
-    let plan = review
-        .plan
-        .unwrap_or_else(|| panic!("manual plan unavailable: {:?}", review.job.error_code));
+    let plan = review.expect_plan("interrupted logs");
     assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
     assert!(plan.requires_approval && !plan.ready);
     assert!(
@@ -131,9 +129,7 @@ fn explicit_review_recovers_empty_interrupted_logs_before_checkout_disposal() {
     let original = fs::read(&manifest).unwrap();
     let review_plan = || {
         let reply = fixture.review_checkout_with_current_owners();
-        let reviewed = reply
-            .plan
-            .unwrap_or_else(|| panic!("fixture plan failed: {:?}", reply.job.error_code));
+        let reviewed = reply.expect_plan("recheck interrupted logs");
         assert!(reviewed.blockers.is_empty(), "{:?}", reviewed.blockers);
         reviewed
     };

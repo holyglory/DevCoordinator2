@@ -16,6 +16,90 @@ use std::{
 const FIXTURE_EDGE_UID: u32 = 31_415;
 static REVIEW_KEY: AtomicU64 = AtomicU64::new(0);
 
+// Report only bounded identifiers from the review protocol. A complete job may
+// contain private paths, operator details, and recovery instructions.
+fn review_status(review: &removal::ReviewJob) -> String {
+    fn code(value: Option<&str>) -> &str {
+        match value {
+            None => "none",
+            Some(s)
+                if !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') =>
+            {
+                s
+            }
+            Some(_) => "redacted",
+        }
+    }
+
+    let progress = &review.progress;
+    format!(
+        "state={:?} phase={} targets={}/{} error_code={}",
+        review.job.state,
+        code(progress.phase.as_deref()),
+        progress.targets_done,
+        progress.targets_total,
+        code(review.job.error_code.as_deref()),
+    )
+}
+
+trait FixtureReview {
+    #[track_caller]
+    fn expect_plan(self, stage: impl std::fmt::Display) -> removal::RemovalPlan;
+}
+
+impl FixtureReview for removal::ReviewJob {
+    fn expect_plan(self, stage: impl std::fmt::Display) -> removal::RemovalPlan {
+        let Some(plan) = self.plan else {
+            panic!("missing checkout plan ({stage}): {}", review_status(&self));
+        };
+        plan
+    }
+}
+
+#[test]
+fn missing_checkout_plan_reports_only_bounded_review_fields() {
+    let mut review = removal::ReviewJob {
+        project_id: "private-project".into(),
+        job: serde_json::from_value(serde_json::json!({
+            "job_id":"private-id", "actor":"private-actor", "kind":"checkout_review",
+            "created_at_ms":42, "state":"failed", "error_code":"checkout_snapshot_already_complete",
+            "receipts":[], "reclaimed_bytes":0
+        }))
+        .unwrap(),
+        progress: removal::ReviewProgress {
+            phase: Some("git_recheck".into()),
+            targets_done: 1,
+            targets_total: 2,
+            current_worktree_id: Some("private-checkout".into()),
+            ..Default::default()
+        },
+        plan: None,
+    };
+    let failed = std::panic::catch_unwind(|| review.clone().expect_plan("lease before binding"))
+        .expect_err("a failed review must never supply a plan");
+    assert_eq!(
+        failed.downcast_ref::<String>().unwrap(),
+        "missing checkout plan (lease before binding): state=Failed phase=git_recheck targets=1/2 error_code=checkout_snapshot_already_complete"
+    );
+    for unsafe_value in ["", "/private/path", "first\nsecond", &"x".repeat(65)] {
+        review.progress.phase = Some(unsafe_value.into());
+        review.job.error_code = Some(unsafe_value.into());
+        assert_eq!(
+            review_status(&review),
+            "state=Failed phase=redacted targets=1/2 error_code=redacted"
+        );
+    }
+    review.progress.phase = None;
+    review.job.error_code = None;
+    assert_eq!(
+        review_status(&review),
+        "state=Failed phase=none targets=1/2 error_code=none"
+    );
+}
+
 thread_local! {
     static FIXTURE_OWNERS:RefCell<Vec<PathBuf>>=const{RefCell::new(Vec::new())};
 }
@@ -374,10 +458,9 @@ impl CheckoutFixture {
             &caller(),
         )
     }
+    #[track_caller]
     fn plan(&self) -> removal::RemovalPlan {
-        self.reviewed_checkout()
-            .plan
-            .expect("complete real fixture review")
+        self.reviewed_checkout().expect_plan("single checkout")
     }
     fn assert_rejected(&self, start: removal::Start) {
         if let Ok(queued) = self.service.checkout_remove_start(start, &caller()) {
@@ -684,8 +767,8 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
         scan_result.is_ok()
             && matches!(scan.state, storage_api::JobState::Completed)
             && matches!(review.job.state, storage_api::JobState::Completed),
-        "scoped scan: {scan_result:?}, {scan:?}; checkout review: {:?}",
-        review.job
+        "scoped scan: {scan_result:?}, {scan:?}; checkout review: {}",
+        review_status(&review)
     );
     let other_rows = fixture
         .fixture
@@ -717,7 +800,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
         })
         .unwrap();
     assert_eq!(queued_items, ["selected-due"]);
-    let plan = review.plan.unwrap();
+    let plan = review.expect_plan("after scoped scan");
     let stored = fixture.storage.stored_plan(&plan.plan_id).unwrap();
     assert_eq!(stored.records[0].artifact.artifact_id, relocated_id);
     assert!(plan.targets[0].unpreserved_git_history.is_empty());
@@ -862,9 +945,7 @@ fn checkout_review_counts_root_owned_log_metadata_without_waiving_protection() {
     assert!(ordinary.status.success());
     assert!(String::from_utf8_lossy(&ordinary.stderr).contains(".devcoordinator/test/logs/"));
     let result = fixture.review_checkout_with_current_owners();
-    let plan = result
-        .plan
-        .unwrap_or_else(|| panic!("native plan did not return: {:?}", result.job.error_code));
+    let plan = result.expect_plan("root-owned log metadata");
     let visible_files = ordinary
         .stdout
         .split(|byte| *byte == 0)
@@ -922,7 +1003,9 @@ fn checkout_review_counts_root_owned_log_metadata_without_waiving_protection() {
     fs::remove_dir_all(&run).unwrap();
     devcoordinator2_executor_core::log_query::prune_empty_retention_containers(root).unwrap();
     assert!(!logs.exists());
-    let fresh = fixture.review_checkout_with_current_owners().plan.unwrap();
+    let fresh = fixture
+        .review_checkout_with_current_owners()
+        .expect_plan("after log pruning");
     assert!(fresh.blockers.is_empty());
     let result = fixture.execute(fixture.start(&fresh, None));
     assert!(result.targets[0].fully_removed && !root.exists());
@@ -2135,8 +2218,7 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
             &caller(),
         )
         .unwrap()
-        .plan
-        .unwrap();
+        .expect_plan("multi-root review");
     let target = &plan.targets[0];
     assert!(
         target
@@ -2388,10 +2470,12 @@ fn add_sibling(fixture: &CheckoutFixture, name: &str, branch: &str, id: &str) ->
     second
 }
 
+#[track_caller]
 fn review_siblings(fixture: &CheckoutFixture) -> removal::RemovalPlan {
     review_group(fixture, &["feature-checkout", "second-checkout"])
 }
 
+#[track_caller]
 fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan {
     fixture
         .review(
@@ -2415,8 +2499,7 @@ fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan
             },
             &caller(),
         )
-        .plan
-        .expect("completed fixture review")
+        .expect_plan("checkout group")
 }
 
 #[test]
@@ -3035,8 +3118,7 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                             &caller(),
                         )
                         .unwrap()
-                        .plan
-                        .unwrap();
+                        .expect_plan(format_args!("{scope} after main advanced"));
                     assert!(plan.ready);
                     // Revalidate the same preservation conditions again at removal.
                     if scope == "single_roster" {
@@ -3163,8 +3245,7 @@ fn disjoint_sibling_does_not_hide_late_private_or_recovery_changes() {
                 },
                 &caller(),
             )
-            .plan
-            .unwrap();
+            .expect_plan(format_args!("{change} before sibling mutation"));
         assert_eq!(plan.requires_approval, change == "loss");
         let approval = plan
             .requires_approval
@@ -4145,7 +4226,7 @@ fn pending_review_exact_project_and_source_authorization_precedes_status_and_can
             matches!(observed.job.state, storage_api::JobState::Queued)
         });
         if completed {
-            assert!(observed.plan.unwrap().targets[0].path_is_absolute);
+            assert!(observed.expect_plan("authorized absolute paths").targets[0].path_is_absolute);
         }
     }
 }
@@ -4320,7 +4401,7 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
     assert_eq!(completed.progress.targets_done, 1);
     assert!(completed.progress.bytes_hashed >= 3 * 1024 * 1024);
     assert!(completed.progress.entries_hashed > 0);
-    let plan = completed.plan.unwrap();
+    let plan = completed.expect_plan("after review restart");
     assert!(plan.targets[0].dirty);
     assert!(plan.requires_approval);
     let actor = fixture
@@ -4401,6 +4482,7 @@ fn assert_incomplete_listing_refused(fixture: &CheckoutFixture, key: &str, retai
         Some("git_baseline_unverified")
     );
     assert!(rejected.plan.is_none());
+    assert!(review_status(&rejected).ends_with("error_code=git_baseline_unverified"));
     assert!(rejected.job.plan_id.is_none());
     assert!(retained.is_file());
     let plans = fixture
@@ -5076,7 +5158,9 @@ fn exact_cleanup_rechecks_exclusive_outputs_before_and_after_the_first_receipt()
         "retry",
     ] {
         let fixture = CheckoutFixture::new();
-        let initial = fixture.plan();
+        let initial = fixture
+            .reviewed_checkout()
+            .expect_plan(format_args!("{mode} before binding output"));
         let template = fixture
             .storage
             .stored_plan(&initial.plan_id)
@@ -5086,7 +5170,9 @@ fn exact_cleanup_rechecks_exclusive_outputs_before_and_after_the_first_receipt()
         let path = checkout_build_root(&fixture).join("owned");
         let record = checkout_build_record(&fixture, &template, &path, "owned-build");
         bind_checkout_build(&fixture, &record, "feature-checkout", "exclusive");
-        let plan = fixture.plan();
+        let plan = fixture
+            .reviewed_checkout()
+            .expect_plan(format_args!("{mode} after binding output"));
         assert!(plan.ready && !plan.requires_approval, "{plan:?}");
         let start = fixture.start(&plan, None);
         let queued = fixture
@@ -5389,9 +5475,7 @@ fn check_retirement_after_refresh(recreate_git_entry: bool) {
         target.revision
     );
     let reviewed = fixture.review(request.clone(), &caller());
-    let plan = reviewed
-        .plan
-        .expect("unchanged refresh must permit a complete real native review");
+    let plan = reviewed.expect_plan("after unchanged refresh");
     assert!(plan.ready, "{plan:?}");
     let edited = fixture
         .service
@@ -5438,7 +5522,7 @@ fn check_retirement_after_refresh(recreate_git_entry: bool) {
         },
         &caller(),
     );
-    let plan = reviewed.plan.unwrap();
+    let plan = reviewed.expect_plan("after metadata edit");
     assert!(plan.ready && !plan.requires_approval, "{plan:?}");
     let result = fixture.execute(removal::Start {
         project_id: project.clone(),
@@ -5767,8 +5851,7 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     assert!(
         fixture
             .review_checkout_with_current_owners()
-            .plan
-            .unwrap()
+            .expect_plan("aged terminal directories")
             .targets[0]
             .blockers
             .is_empty()
@@ -5837,7 +5920,9 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
 
     let measured = fixture.review_checkout_with_current_owners();
     assert!(
-        measured.plan.unwrap().targets[0].blockers.is_empty(),
+        measured.expect_plan("after committed moves").targets[0]
+            .blockers
+            .is_empty(),
         "two committed moves must preserve the bound terminal plan"
     );
     let plan = fixture.plan();
