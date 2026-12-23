@@ -156,15 +156,62 @@ async fn attempt(
 /// After submission a transport error cannot rule out an accepted write.
 /// Connection failures and real daemon replies keep their own diagnostics.
 pub(crate) fn missing_response(request: &RequestEnvelope, error: ProtocolError) -> ProtocolError {
-    if devcoordinator2_api::operation(&request.operation)
-        .is_some_and(|op| op.execution == devcoordinator2_api::ExecutionProfile::CheckoutReceipt)
-    {
+    let Some(definition) = devcoordinator2_api::operation(&request.operation) else {
+        return error;
+    };
+    if definition.execution == devcoordinator2_api::ExecutionProfile::CheckoutReceipt {
         return crate::project::cleanup::unconfirmed_receipt(
             error,
             request.params["job_id"].as_str(),
         );
     }
-    error
+    // The default daemon_unavailable guidance permits a retry. Once a write
+    // has been submitted, even an idempotent operation needs reconciliation.
+    if error.code != ErrorCode::DaemonUnavailable
+        || error.recovery.is_some()
+        || definition.policy.read_only()
+    {
+        return error;
+    }
+    if matches!(definition.name, "test.start" | "test.retry") {
+        return start::uncertain_outcome(error);
+    }
+    response_recovery(error, None)
+}
+
+fn response_recovery(error: ProtocolError, retry_read: Option<&str>) -> ProtocolError {
+    use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
+    let (state, id, action, effect) = if retry_read.is_some() {
+        (
+            "read_response_missing",
+            "retry-read",
+            Action::Retry,
+            "Retry only the same read with the original parameters when the Coordinator is available.",
+        )
+    } else {
+        (
+            "operation_outcome_unknown",
+            "inspect-outcome",
+            Action::Inspect,
+            "The request may have taken effect. Check its status before taking further action. Do not repeat the request.",
+        )
+    };
+    let mut guidance = Guidance::transient(effect, state);
+    guidance.retryable = retry_read.is_some();
+    guidance.waitable = false;
+    guidance.options.push(RecoveryOption {
+        id: id.into(),
+        action,
+        operation: retry_read.map(str::to_owned),
+        effect: effect.into(),
+        target: None,
+        cost: None,
+        risk: None,
+        prerequisites: vec![],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    error.with_recovery(guidance)
 }
 
 async fn exchange(
@@ -219,19 +266,7 @@ async fn exchange(
     } else {
         read.await.map_err(transport_error)?;
     }
-    if blocking_wait && response.iter().all(u8::is_ascii_whitespace) {
-        return Err(reconnectable_wait_error(
-            request,
-            "Coordinator closed the wait connection before returning a result; reconnect the same wait using its original identity",
-        ));
-    }
-    if response.len() > MAX_RESPONSE_BYTES {
-        return Err(ProtocolError::new(
-            ErrorCode::ProtocolInvalid,
-            "daemon response exceeds size cap",
-        ));
-    }
-    decode_bridge_response(&response, &request.id)
+    decode_response(&response, request, definition)
 }
 
 fn response_timeout_error(request: &RequestEnvelope, message: &str) -> ProtocolError {
@@ -358,13 +393,7 @@ async fn wait_for_bridge_response(
         match read_bridge_response(response_path) {
             Ok(bytes) => {
                 let _ = tokio::fs::remove_file(response_path).await;
-                if definition.passive_wait() && bytes.iter().all(u8::is_ascii_whitespace) {
-                    return Err(reconnectable_wait_error(
-                        request,
-                        "Coordinator returned an empty wait response; reconnect the same wait using its original identity",
-                    ));
-                }
-                return decode_bridge_response(&bytes, &request.id);
+                return decode_response(&bytes, request, definition);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -405,15 +434,33 @@ fn read_bridge_response(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_bridge_response(
+fn decode_response(
     bytes: &[u8],
-    expected_id: &str,
+    request: &RequestEnvelope,
+    definition: &devcoordinator2_api::OperationDefinition,
 ) -> Result<ResponseEnvelope, ProtocolError> {
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(ProtocolError::new(
             ErrorCode::ProtocolInvalid,
             "daemon response exceeds size cap",
         ));
+    }
+    if definition.passive_wait() && bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(reconnectable_wait_error(
+            request,
+            "The Coordinator returned no wait result. Reconnect the same wait using its original identity.",
+        ));
+    }
+    if bytes.is_empty() {
+        let error = ProtocolError::new(
+            ErrorCode::DaemonUnavailable,
+            "The Coordinator returned no response.",
+        );
+        return Err(if definition.policy.read_only() {
+            response_recovery(error, Some(definition.name))
+        } else {
+            error
+        });
     }
     let response: ResponseEnvelope = serde_json::from_slice(bytes).map_err(|error| {
         ProtocolError::new(ErrorCode::ProtocolInvalid, "daemon response is invalid")
@@ -429,7 +476,7 @@ fn decode_bridge_response(
             "daemon response must use protocol 3",
         ));
     }
-    if id != expected_id {
+    if id != &request.id {
         return Err(ProtocolError::new(
             ErrorCode::ProtocolInvalid,
             "daemon response id does not match request",
@@ -637,16 +684,63 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_bridge_keeps_waiting_for_the_same_accepted_request() {
-        delayed_bridge_reply("deployment.recovery", serde_json::json!({}), 11).await;
-        delayed_bridge_reply(
-            "project.checkout.remove.cancel",
-            serde_json::json!({"project_id":"product","job_id":"sj0123456789abcdef01234567"}),
-            61,
-        )
-        .await;
+        let response =
+            ResponseEnvelope::success("recovery1234", serde_json::json!({"status":"prepared"}))
+                .unwrap();
+        let bytes = serde_json::to_vec(&response).unwrap();
+        for (operation, params, seconds) in [
+            ("deployment.recovery", serde_json::json!({}), 11),
+            (
+                "project.checkout.remove.cancel",
+                serde_json::json!({"project_id":"product","job_id":"sj0123456789abcdef01234567"}),
+                61,
+            ),
+        ] {
+            let reply = delayed_bridge_reply(operation, params, seconds, &bytes).await;
+            assert!(reply.unwrap().is_ok());
+        }
     }
 
-    async fn delayed_bridge_reply(operation: &str, params: Value, seconds: u64) {
+    #[tokio::test]
+    async fn missing_bridge_reply_preserves_read_wait_and_write_recovery() {
+        use serde_json::json;
+        let target = json!({"deployment_id":"fixture"});
+        for (operation, params, retryable, waitable) in [
+            ("deployment.status", target.clone(), true, false),
+            ("deployment.stop", target.clone(), false, false),
+            (
+                "deployment.wait",
+                json!({"deployment_id":"fixture","state":"ready","deadline_at":"2099-01-01T00:00:00Z"}),
+                true,
+                true,
+            ),
+        ] {
+            let error = delayed_bridge_reply(operation, params, 1, b"")
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+            let guidance = error.recovery.unwrap();
+            assert_eq!(
+                (guidance.retryable, guidance.waitable),
+                (retryable, waitable)
+            );
+            if waitable {
+                assert_eq!(guidance.deployment_id.as_deref(), Some("fixture"));
+                assert_eq!(guidance.state.as_deref(), Some("reconnect_required"));
+            }
+        }
+        let malformed = delayed_bridge_reply("deployment.status", target, 1, b"{")
+            .await
+            .unwrap_err();
+        assert_eq!(malformed.code, ErrorCode::ProtocolInvalid);
+    }
+
+    async fn delayed_bridge_reply(
+        operation: &str,
+        params: Value,
+        seconds: u64,
+        bytes: &[u8],
+    ) -> Result<ResponseEnvelope, ProtocolError> {
         let temporary = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o1777))
             .unwrap();
@@ -674,16 +768,15 @@ mod tests {
         tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::task::yield_now().await;
         assert!(!pending.is_finished());
-        let response =
-            ResponseEnvelope::success("recovery1234", serde_json::json!({"status":"prepared"}))
-                .unwrap();
-        std::fs::write(
-            directory.join("recovery1234.response"),
-            serde_json::to_vec(&response).unwrap(),
-        )
-        .unwrap();
+        let response_path = directory.join("recovery1234.response");
+        std::fs::write(&response_path, bytes).unwrap();
         tokio::time::resume();
-        assert!(pending.await.unwrap().unwrap().is_ok());
+        let result = timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!response_path.exists());
+        result
     }
 
     #[tokio::test]

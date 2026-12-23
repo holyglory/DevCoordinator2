@@ -453,24 +453,22 @@ mod tests {
         assert_eq!(client_kind("unknown host"), ClientKind::Other);
     }
 
-    #[tokio::test]
-    async fn lost_checkout_receipt_keeps_inspection_guidance_in_mcp() {
+    async fn missing_mcp_reply(operation: &str, arguments: Value) -> Value {
         let temporary = tempfile::tempdir().unwrap();
         let socket = temporary.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let adapter = McpAdapter::new(&socket);
-        let job = "sj0123456789abcdef01234567";
-        let arguments = serde_json::json!({"project_id":"fixture", "job_id":job});
+        let tool = mcp_tool(&operation.replace('.', "_")).unwrap();
         let disconnect = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw).await.unwrap();
             let request = devcoordinator2_api::parse_request(&raw).unwrap();
-            assert_eq!(request.operation, "project.checkout.remove.cancel");
+            assert_eq!(request.operation, operation);
             assert_eq!(request.params, arguments);
         };
         let call = adapter.execute(
-            mcp_tool("project_checkout_remove_cancel").unwrap(),
+            tool,
             arguments.as_object().unwrap().clone(),
             ClientKind::Other,
             None,
@@ -484,8 +482,28 @@ mod tests {
         .unwrap();
         let encoded = serde_json::to_value(result).unwrap();
         assert_eq!(encoded["isError"], true);
-        let error: Value =
-            serde_json::from_str(encoded["content"][0]["text"].as_str().unwrap()).unwrap();
+        serde_json::from_str(encoded["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_status_reply_keeps_transient_read_guidance_in_mcp() {
+        let arguments = serde_json::json!({"deployment_id":"fixture","runtime_only":true});
+        let error = missing_mcp_reply("deployment.status", arguments).await;
+        assert_eq!(error["code"], "daemon_unavailable");
+        assert_eq!(error["recovery"]["class"], "transient");
+        assert_eq!(error["recovery"]["retryable"], true);
+        assert_eq!(
+            error["recovery"]["options"][0]["operation"],
+            "deployment.status"
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_checkout_receipt_keeps_inspection_guidance_in_mcp() {
+        let job = "sj0123456789abcdef01234567";
+        let arguments = serde_json::json!({"project_id":"fixture", "job_id":job});
+        let error = missing_mcp_reply("project.checkout.remove.cancel", arguments).await;
+        assert_eq!(error["code"], "daemon_unavailable");
         assert_eq!(error["recovery"]["retryable"], false);
         assert_eq!(
             error["recovery"]["options"][0]["operation"],
