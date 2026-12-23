@@ -39,6 +39,13 @@ metadata from that same Rust catalog. No v2 fallback is retained.
   response does not cancel it. The daemon completes the observable operation;
   the client re-queries status. Deployment mutations remain mutually exclusive
   and conflicting actions return `busy` while the original operation runs.
+- If the socket closes with zero response bytes or the bridge publishes an
+  empty response file, the CLI and MCP report `daemon_unavailable`. For an
+  ordinary read, retry the same query after recovery. Reconnect passive
+  waits with the original identity. For a submitted write or a checkout
+  receipt, inspect the outcome before taking further action. The client
+  never repeats a request because its response is missing. Nonempty malformed,
+  oversized, mismatched and unsupported replies remain protocol errors.
 - Limits: request ≤ 65536 bytes, response ≤ 262144 bytes. Server request-read
   timeout is 5 s and response-write timeout is 10 s. Ordinary clients use a
   10-second response deadline. `event.wait` has no client response deadline

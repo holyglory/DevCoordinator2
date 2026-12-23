@@ -677,8 +677,15 @@ mod tests {
         let response: ResponseEnvelope =
             serde_json::from_slice(&fs::read(temporary.path().join("aabbcc.response")).unwrap())
                 .unwrap();
-        assert!(
-            matches!(response, ResponseEnvelope::Failure { error, .. } if error.code == ErrorCode::DaemonUnavailable)
+        let ResponseEnvelope::Failure { error, .. } = response else {
+            panic!("restart cannot confirm the accepted write");
+        };
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+        let guidance = error.recovery.unwrap();
+        assert!(!guidance.retryable && !guidance.waitable);
+        assert_eq!(
+            guidance.options[0].action,
+            devcoordinator2_api::recovery::Action::Inspect
         );
     }
 

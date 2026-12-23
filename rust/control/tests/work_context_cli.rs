@@ -1,12 +1,115 @@
 use devcoordinator2_api::work_context::WorkDiagnostic;
 use devcoordinator2_api::{RequestEnvelope, ResponseEnvelope};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[path = "work_context_cli/telegram.rs"]
 mod telegram;
 #[path = "work_context_cli/telegram_process.rs"]
 mod telegram_process;
+
+fn fixture_command(root: &Path, socket: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_devcoordinator2"));
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("DEVCOORDINATOR2_INSTANCE_ENV", root.join("absent.env"))
+        .env("DEVCOORDINATOR2_SOCKET", socket)
+        .kill_on_drop(true);
+    command
+}
+
+async fn client_error(operation: &str, params: Value, reply: &[u8]) -> Value {
+    let temporary = tempfile::tempdir().unwrap();
+    let socket = temporary.path().join("fixture.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let child = fixture_command(temporary.path(), &socket)
+        .args(["call", operation, "--params", &params.to_string()])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut raw = Vec::new();
+        stream.read_until(b'\n', &mut raw).await.unwrap();
+        let request = devcoordinator2_api::parse_request(&raw).unwrap();
+        assert_eq!(request.operation, operation);
+        assert_eq!(request.params, params);
+        stream.get_mut().write_all(reply).await.unwrap();
+        drop(stream);
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("client replayed {operation}"),
+            output = child.wait_with_output() => output.unwrap(),
+        }
+    })
+    .await
+    .expect("client did not finish one request");
+    assert_eq!(output.status.code(), Some(2));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["ok"], false);
+    response["error"].clone()
+}
+
+#[tokio::test]
+async fn missing_reply_allows_only_the_same_read_to_be_retried() {
+    for (operation, params) in [
+        (
+            "deployment.status",
+            json!({"deployment_id":"fixture","runtime_only":true}),
+        ),
+        ("deployment.status", json!({"deployment_id":"fixture"})),
+        ("ping", json!({})),
+    ] {
+        let error = client_error(operation, params, b"").await;
+        assert_eq!(error["code"], "daemon_unavailable");
+        let recovery = &error["recovery"];
+        assert_eq!(recovery["class"], "transient");
+        assert_eq!(recovery["retryable"], true);
+        assert_eq!(recovery["waitable"], false);
+        assert_eq!(recovery["options"][0]["action"], "retry");
+        assert_eq!(recovery["options"][0]["operation"], operation);
+    }
+
+    // Even an idempotent write can already have taken effect.
+    let error = client_error("deployment.stop", json!({"deployment_id":"fixture"}), b"").await;
+    assert_eq!(error["code"], "daemon_unavailable");
+    assert_eq!(error["recovery"]["retryable"], false);
+    assert_eq!(error["recovery"]["waitable"], false);
+    assert_eq!(error["recovery"]["options"][0]["action"], "inspect");
+
+    // This read verifies receipts for a removal that may already be complete.
+    let job = "sj0123456789abcdef01234567";
+    let params = json!({"project_id":"fixture","job_id":job});
+    let error = client_error("project.checkout.remove.job", params, b"").await;
+    let recovery = &error["recovery"];
+    assert_eq!(recovery["state"], "checkout_removal_unconfirmed");
+    assert_eq!(recovery["retryable"], false);
+    assert_eq!(recovery["options"][0]["target"], job);
+}
+
+#[tokio::test]
+async fn nonempty_invalid_replies_are_protocol_errors() {
+    let oversized = vec![b' '; devcoordinator2_api::MAX_RESPONSE_BYTES + 1];
+    for reply in [
+        b" \n".as_slice(),
+        b"not-json\n",
+        br#"{"protocol":3,"id":"#,
+        br#"{"protocol":3,"id":"wrong","ok":true,"data":{}}"#,
+        &oversized,
+    ] {
+        let error = client_error("deployment.status", json!({}), reply).await;
+        assert_eq!(error["code"], "protocol_invalid");
+        assert_eq!(error["recovery"]["retryable"], false);
+    }
+    let old = br#"{"protocol":2,"id":"old","ok":true,"data":{}}"#;
+    let error = client_error("deployment.status", json!({}), old).await;
+    assert_eq!(error["code"], "protocol_unsupported");
+}
 
 #[tokio::test]
 async fn work_context_real_cli_environment_is_bounded_nonfatal_and_session_aware() {
@@ -48,16 +151,8 @@ async fn work_context_real_cli_environment_is_bounded_nonfatal_and_session_aware
                 .unwrap();
             request
         });
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_devcoordinator2"));
+        let mut command = fixture_command(temporary.path(), &socket);
         command
-            .current_dir(temporary.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env(
-                "DEVCOORDINATOR2_INSTANCE_ENV",
-                temporary.path().join("absent.env"),
-            )
-            .env("DEVCOORDINATOR2_SOCKET", &socket)
             .env("DEVCOORDINATOR_WORK_CONTEXT", environment)
             .args(["call", "ping", "--client", "human", "--format", "json"]);
         if let Some(session) = session {
