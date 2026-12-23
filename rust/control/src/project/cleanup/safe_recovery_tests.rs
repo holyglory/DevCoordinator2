@@ -115,7 +115,7 @@ fn changed_membership_during_review_and_after_admission_requires_a_new_review() 
             let fresh = fixture.reviewed_checkout();
             assert_ne!(fresh.job.job_id, status.job.job_id);
             assert_eq!(
-                fresh.plan.unwrap().targets[0].worktree_id,
+                fresh.expect_plan("after membership change").targets[0].worktree_id,
                 "feature-checkout"
             );
         } else {
@@ -174,6 +174,7 @@ fn changed_membership_during_review_and_after_admission_requires_a_new_review() 
     }
 }
 
+#[track_caller]
 fn review_pair(
     fixture: &CheckoutFixture,
     atomic: Option<bool>,
@@ -198,8 +199,7 @@ fn review_pair(
             },
             actor,
         )
-        .plan
-        .expect("complete review")
+        .expect_plan("checkout pair")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

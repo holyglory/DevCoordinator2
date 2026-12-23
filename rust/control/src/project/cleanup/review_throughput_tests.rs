@@ -124,10 +124,14 @@ async fn measure_review(
         if current.plan.is_some() {
             break current;
         }
-        assert!(matches!(
-            current.job.state,
-            storage_api::JobState::Queued | storage_api::JobState::Running
-        ));
+        assert!(
+            matches!(
+                current.job.state,
+                storage_api::JobState::Queued | storage_api::JobState::Running
+            ),
+            "throughput review: {}",
+            review_status(&current)
+        );
         tokio::time::sleep(Duration::from_millis(12)).await;
     };
     let elapsed = started.elapsed();
@@ -136,7 +140,7 @@ async fn measure_review(
     assert!(final_result.progress.wait.is_none());
     assert!(final_result.progress.last_progress_at_ms.is_some());
     assert!(final_result.progress.bytes_hashed >= total_bytes);
-    let plan = final_result.plan.unwrap();
+    let plan = final_result.expect_plan("throughput review");
     assert!(plan.blockers.is_empty() && plan.requires_approval);
     assert!(competitor_ran_during_review);
     let latency = competing_latency.unwrap();
@@ -456,6 +460,7 @@ fn update_intent(service: &ProjectService, name: &str, expected_revision: u32) {
 
 // Let the real worker finish its filesystem and Git walk. Interleave an editor
 // before the final maintenance turn, while there is still no plan to approve.
+#[track_caller]
 fn finish_observed_review(
     fixture: &CheckoutFixture,
     id: &str,
@@ -490,7 +495,7 @@ fn finish_observed_review(
                     &caller(),
                 )
             };
-            let issued = status()?.plan.unwrap();
+            let issued = status()?.expect_plan("after original review resumed");
             assert_eq!(status()?.plan.as_ref(), Some(&issued));
             return Ok(issued);
         }

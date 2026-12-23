@@ -309,8 +309,7 @@ fn exercise_disposal(interrupted: bool) {
     let review = || {
         fixture
             .review_checkout_with_current_owners()
-            .plan
-            .expect("native source inventory")
+            .expect_plan("native source inventory")
     };
     let protected = |p: &removal::RemovalPlan| {
         p.targets[0]
