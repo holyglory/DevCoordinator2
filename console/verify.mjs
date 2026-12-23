@@ -554,7 +554,7 @@ function storageFixture(operation, params, populated = false) {
 // Match the native registry's explicit project/source/physical relationships.
 // A test that requests an arbitrary or unassigned ID cannot acquire membership.
 function projectFixture(operation, params, scenario) {
-  const primaryName = scenario.pickerReview ? 'Atlas' : scenario.projectContextFixture ? 'Console test project' : 'repo-one';
+  const primaryName = scenario.unnamedUsage ? '' : scenario.pickerReview ? 'Atlas' : scenario.projectContextFixture ? 'Console test project' : 'repo-one';
   const known = [
     { project_id:'project-repo-one',name:primaryName,source:REPO,physical:[REPO,'release-clone'] },
     { project_id:'project-long-name',name:LONG,source:'r2',physical:['r2'] },
@@ -1142,6 +1142,7 @@ async function startFakeDaemon(dir) {
       }
       if (cmd === 'repository.list') {
         const repository = { repository_id: REPO, root_path: '/repo-one', display_name: 'repo-one', registered_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-01T00:00:00Z', archived_at: null, archived_by_uid: null, archive_note: null, merged_into_repository_id: null, worktrees: [{ worktree_id: 'wmain', worktree_path: '/repo-one' }, { worktree_id: 'wfeature', worktree_path: '/repo-one/.worktrees/feature-ux' }, { worktree_id: 'wrelease', worktree_path: '/repo-one/.worktrees/release-candidate' }] };
+        if (scenario.unnamedUsage) repository.display_name = '';
         if (scenario.treePaging) repository.worktrees = [
           { worktree_id: 'w1', worktree_path: '/repo-one' }, { worktree_id: 'w3', worktree_path: '/copies/export' },
         ];
@@ -1170,16 +1171,28 @@ async function startFakeDaemon(dir) {
       if (cmd === 'progress.repositories') return reply({ ok: true, data: fixtures(scenario)['progress.repositories'] });
       if (cmd === 'usage.repository') {
         if (scenario.dashboardUsagePending) await new Promise((resolve) => delayedReplies.add(resolve));
+        const selected = req.params.worktree_ids;
+        const attributed = scenario.usageAttribution && selected?.length > 0;
         const result = structuredClone(fixtures({ ...scenario, stopped: mutable.stopped,
+          empty: attributed || scenario.empty,
           usageUnavailable: scenario.usageUnavailable && !(scenario.usageReason && req.params.wait_for_refresh),
           serviceStopped: mutable.serviceStopped })['usage.repository']);
-        const selected = req.params.worktree_ids;
+        if (scenario.unnamedUsage) result.display_name = '';
         result.worktree_scope = {
           worktrees: (scenario.treePaging ? ['w1', 'w3'] : ['wmain', 'wfeature', 'wrelease']).map(id => ({ worktree_id: id, label: id, available: false })),
           selected_worktree_ids: selected ?? null, include_unassigned: req.params.include_unassigned ?? true,
           attribution_available: false,
         };
-        if (selected) {
+        if (attributed) {
+          // A provider can resolve a checkout even before it has recorded usage there.
+          result.worktree_scope.attribution_available = true;
+          for (const row of result.worktree_scope.worktrees) row.available = selected.includes(row.worktree_id);
+          if (selected.includes('wfeature')) {
+            Object.assign(result.coverage, {state:'partial', contributing_collectors:1,
+              unavailable_reasons:{detail_unavailable:result.coverage.available_collectors}});
+            result.totals.total_tokens = 12345;
+          }
+        } else if (selected) {
           const empty = !selected.length && !req.params.include_unassigned;
           const missing = { worktree_mapping_unavailable: 1 };
           if (scenario.usageScopeReadFailure) missing.api_source_unavailable = 1;
@@ -1802,11 +1815,20 @@ async function run(tmp, cleanup) {
       await page.reload();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: narrow phase chart also fits without horizontal scrolling', await page.locator('.usage-chart-scroll').evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
-      await isolateScenario(page, daemon, {...SCENARIOS.populated, sourceWarning:true, measuredIntervals:true});
-      await page.setViewportSize({width:832, height:925});
-      await verifyProjectUsageJourney({
-        page, base:new URL(`http://${HOST}:${port}/`), check, project:'project-repo-one', repository:REPO, timeout:10000,
-      });
+      await isolateScenario(page, daemon, {...SCENARIOS.populated, unnamedUsage:true});
+      await page.goto(`http://${HOST}:${port}/#/projects/project-repo-one?view=usage&repository=${REPO}`);
+      await page.locator('[data-usage-worktree-scope-toggle]').click();
+      check('An unnamed primary uses its registered identity',
+        await page.locator('[data-usage-worktree-id="wmain"] + span strong').innerText() === 'wmain');
+      for (const usageAttribution of [false, true]) {
+        await isolateScenario(page, daemon, {...SCENARIOS.populated, sourceWarning:true, measuredIntervals:true, usageAttribution});
+        await page.setViewportSize({width:832, height:925});
+        const provider = usageAttribution ? 'With checkout attribution' : 'Without checkout attribution';
+        await verifyProjectUsageJourney({
+          page, base:new URL(`http://${HOST}:${port}/`), project:'project-repo-one', repository:REPO, timeout:10000,
+          check: (name, ok) => check(`${provider} · ${name}`, ok),
+        });
+      }
       await context.close();
     } catch (error) { check('usage-only journey', false, error.message); }
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
