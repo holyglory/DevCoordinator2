@@ -3179,7 +3179,7 @@ function usageRefreshContext(waiting) {
 }
 
 function usageWorktreeLabel(worktree, rootPath, repositoryName) {
-  if (worktree.worktree_path === rootPath) return repositoryName || 'codex';
+  if (worktree.worktree_path === rootPath) return repositoryName || worktree.worktree_id;
   const relative = rootPath && worktree.worktree_path?.startsWith(`${rootPath}/`)
     ? worktree.worktree_path.slice(rootPath.length + 1)
     : worktree.worktree_path;
@@ -3194,7 +3194,7 @@ function usageWorktreeScope(repositoryId, repositoryList, repositoryName) {
   const repository = (repositoryList?.repositories || []).find((row) => row.repository_id === repositoryId);
   const worktrees = (repository?.worktrees || []).map((worktree) => ({
     ...worktree,
-    label: usageWorktreeLabel(worktree, repository.root_path, repositoryName),
+    label: usageWorktreeLabel(worktree, repository.root_path, repositoryName || repository.display_name),
   }));
   if (!worktrees.length) return null;
   let selectedIds = state.usageWorktreeSelection.get(repositoryId);
