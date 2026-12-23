@@ -4692,7 +4692,7 @@ impl Deployments {
         let remaining = || deadline.saturating_duration_since(Instant::now());
         for attempt in 0..2 {
             if attempt != 0 {
-                thread::sleep(Duration::from_millis(100).min(remaining()));
+                thread::sleep(remaining().min(Duration::from_millis(100)));
             }
             let budget = remaining();
             if budget.is_zero() {
@@ -6818,7 +6818,15 @@ mod tests {
             let Some((delay, success)) = reply else {
                 return Some(true);
             };
-            thread::sleep(delay.min(timeout));
+            let started = Instant::now();
+            let duration = delay.min(timeout);
+            loop {
+                let remaining = duration.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(100)));
+            }
             success.map(|ready| delay <= timeout && ready)
         }
 
@@ -9419,9 +9427,11 @@ depends_on=["db","audit"]
         assert_eq!(docker.exec_probes.lock().unwrap().len(), 2);
         docker.exec_probes.lock().unwrap().clear();
         docker.probe_ports.lock().unwrap().clear();
-        *docker.probe_replies.lock().unwrap() =
-            [(Duration::from_millis(800), Some(true)); 4].into();
+        let response_time = Duration::from_millis(800);
+        *docker.probe_replies.lock().unwrap() = [(response_time, Some(true)); 4].into();
+        let started = Instant::now();
         service.reconcile_routes().unwrap();
+        assert!(started.elapsed() >= response_time * 4);
         assert!(docker.exec_probes.lock().unwrap().is_empty());
         let audit_port = review
             .components
