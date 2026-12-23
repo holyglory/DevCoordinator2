@@ -795,6 +795,9 @@ not contradict them.
   finite receipts and independent stops. Never recreate missing inputs,
   revive expired previews or hide failed updates. Recover an unexpectedly
   stopped database even when its web process still accepts connections.
+  Allow a complete application health request within the recovery budget.
+  Require two consecutive PostgreSQL readiness checks on the same saved
+  instance and retry incomplete checks even after the container starts.
 
 ## Accountability and health (REQ-HEALTH, P3/P4)
 

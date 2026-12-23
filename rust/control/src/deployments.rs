@@ -4731,31 +4731,66 @@ impl Deployments {
         timeout: Duration,
     ) -> Readiness {
         let deadline = Instant::now() + timeout;
-        let arguments = vec![
-            "pg_isready".into(),
-            "-h".into(),
-            "127.0.0.1".into(),
-            "-U".into(),
-            credentials.user.clone(),
-            "-d".into(),
-            credentials.database.clone(),
-        ];
-        let mut consecutive = 0;
         while Instant::now() < deadline {
-            if self
-                .docker
-                .exec_ok(identity, &arguments, Duration::from_secs(30))
-            {
-                consecutive += 1;
-                if consecutive >= 2 {
-                    return Readiness::ready("accepting connections");
-                }
-            } else {
-                consecutive = 0;
+            if self.postgres_accepting(identity, credentials, None, deadline) {
+                return Readiness::ready("accepting connections");
             }
             thread::sleep(Duration::from_millis(100));
         }
         Readiness::failed("pg_isready never succeeded")
+    }
+
+    /// One pair of fresh successes. Apply polls while a new database starts.
+    /// Recovery leaves a failed pair to the next maintenance pass.
+    fn postgres_accepting(
+        &self,
+        identity: &ExactContainerId,
+        credentials: &PostgresCredentials,
+        mut published_port: Option<u16>,
+        deadline: Instant,
+    ) -> bool {
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        for attempt in 0..2 {
+            if attempt != 0 {
+                thread::sleep(Duration::from_millis(100).min(remaining()));
+            }
+            let budget = remaining();
+            if budget.is_zero() {
+                return false;
+            }
+            if let Some(port) = published_port {
+                match self.docker.published_postgres_probe(
+                    port,
+                    &credentials.user,
+                    &credentials.database,
+                    budget,
+                ) {
+                    Some(true) => continue,
+                    // Choose one probe location for the entire pair.
+                    None if attempt == 0 => published_port = None,
+                    _ => return false,
+                }
+            }
+            let timeout = remaining().min(Duration::from_secs(30));
+            if timeout.is_zero()
+                || !self.docker.exec_ok(
+                    identity,
+                    &[
+                        "pg_isready".into(),
+                        "-h".into(),
+                        "127.0.0.1".into(),
+                        "-U".into(),
+                        credentials.user.clone(),
+                        "-d".into(),
+                        credentials.database.clone(),
+                    ],
+                    timeout,
+                )
+            {
+                return false;
+            }
+        }
+        Instant::now() < deadline
     }
 
     fn terminal_binding(&self, kind: &str, identity: &str, launched: Instant) -> Option<String> {
@@ -6219,7 +6254,7 @@ mod tests {
     use crate::systemd::{
         PersistentUnitSpec, ProcessState, SystemdError, TransientUnitSpec, UnitProcess,
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tempfile::tempdir;
@@ -6609,7 +6644,10 @@ mod tests {
         states: Mutex<HashMap<String, ContainerState>>,
         inspections: Mutex<HashMap<String, serde_json::Value>>,
         state_checks: Mutex<Vec<String>>,
-        exec_count: AtomicU64,
+        exec_probes: Mutex<Vec<(String, Duration)>>,
+        probe_replies: Mutex<VecDeque<(Duration, Option<bool>)>>,
+        probe_ports: Mutex<Vec<u16>>,
+        probe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         actions: Mutex<Vec<String>>,
         next: AtomicU64,
         fail_create: std::sync::atomic::AtomicBool,
@@ -6627,7 +6665,10 @@ mod tests {
                 states: Mutex::new(HashMap::new()),
                 inspections: Mutex::new(HashMap::new()),
                 state_checks: Mutex::new(Vec::new()),
-                exec_count: AtomicU64::new(0),
+                exec_probes: Mutex::new(Vec::new()),
+                probe_replies: Mutex::new(VecDeque::new()),
+                probe_ports: Mutex::new(Vec::new()),
+                probe_hook: Mutex::new(None),
                 actions: Mutex::new(Vec::new()),
                 next: AtomicU64::new(1),
                 fail_create: std::sync::atomic::AtomicBool::new(false),
@@ -6654,7 +6695,7 @@ mod tests {
                     restarts: 0,
                     exit_code: Some(0),
                     health,
-                    started_at: None,
+                    started_at: Some("started".into()),
                     finished_at: None,
                     image_id: Some("sha256:fixture".into()),
                     compose_service: None,
@@ -6766,8 +6807,10 @@ mod tests {
                 .ok_or_else(|| DockerError::InvalidRequest("unknown fixture container".into()))?;
             record["State"] = serde_json::json!({
                 "Status":state.status, "Running":state.state == RuntimeState::Running,
+                "StartedAt":state.started_at, "Health":{"Status":state.health},
                 "Paused":false, "Restarting":false
             });
+            record["RestartCount"] = serde_json::json!(state.restarts);
             if state.state != RuntimeState::Running {
                 record["NetworkSettings"]["Ports"] = serde_json::json!({});
             }
@@ -6842,13 +6885,36 @@ mod tests {
             Ok(format!("managed log {identity}"))
         }
 
+        fn published_postgres_probe(
+            &self,
+            port: u16,
+            _user: &str,
+            _database: &str,
+            timeout: Duration,
+        ) -> Option<bool> {
+            self.probe_ports.lock().unwrap().push(port);
+            if let Some(hook) = self.probe_hook.lock().unwrap().take() {
+                hook();
+            }
+            let reply = self.probe_replies.lock().unwrap().pop_front();
+            let Some((delay, success)) = reply else {
+                return Some(true);
+            };
+            thread::sleep(delay.min(timeout));
+            success.map(|ready| delay <= timeout && ready)
+        }
+
         fn exec_ok(
             &self,
-            _container_id: &ExactContainerId,
-            _argv: &[String],
-            _timeout: Duration,
+            container_id: &ExactContainerId,
+            argv: &[String],
+            timeout: Duration,
         ) -> bool {
-            self.exec_count.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(argv[0], "pg_isready");
+            self.exec_probes
+                .lock()
+                .unwrap()
+                .push((container_id.to_string(), timeout));
             true
         }
 
@@ -9229,15 +9295,21 @@ shared_from="{owner_id}/db"
 [deployment.review]
 source="worktree"
 domain="review"
-components=["db","api"]
+components=["db","audit","api"]
 [deployment.review.component.db]
 type="postgres"
 shared_from="{owner_id}/db"
+[deployment.review.component.audit]
+type="postgres"
+image="postgres:18"
+user="audit"
+database="audit"
+depends_on=["db"]
 [deployment.review.component.api]
 type="docker"
 image="example/site:1"
 port=8080
-depends_on=["db"]
+depends_on=["db","audit"]
 "#
             ),
         )
@@ -9332,6 +9404,7 @@ depends_on=["db"]
             ExactContainerId::parse(component.binding.identity.clone().unwrap()).unwrap()
         };
         let db = container(&owner, "db");
+        let audit = container(&review, "audit");
         let api = container(&review, "api");
         let id = review.deployment_id.as_str();
         let reboot = || {
@@ -9342,6 +9415,7 @@ depends_on=["db"]
         };
         let status = || deployments.status(None, None, Some(id), &caller).unwrap();
         docker.set_state(&db, RuntimeState::Stopped);
+        docker.set_state(&audit, RuntimeState::Stopped);
         docker.set_state(&api, RuntimeState::Stopped);
         docker.actions.lock().unwrap().clear();
         let service = reboot();
@@ -9351,10 +9425,90 @@ depends_on=["db"]
             assert!(docker.actions.lock().unwrap().is_empty());
             assert!(status().route_port.is_none());
         }
+        // On a cold host even a successful probe can take longer
+        // than the former 650 ms budget for the entire pair. A running
+        // container and one successful probe must not start the site.
+        docker.exec_probes.lock().unwrap().clear();
+        *docker.probe_replies.lock().unwrap() = [
+            (Duration::from_millis(800), Some(true)),
+            (Duration::ZERO, Some(false)),
+        ]
+        .into();
         service.reconcile_routes().unwrap();
+        assert_eq!(*docker.actions.lock().unwrap(), [format!("start:{db}")]);
+        assert!(status().route_port.is_none());
+        assert_eq!(*docker.probe_ports.lock().unwrap(), [41000, 41000]);
+
+        // A mapping to a different address must stop recovery before probing.
+        let mapping = |ip: &str| {
+            docker
+                .inspections
+                .lock()
+                .unwrap()
+                .get_mut(db.as_str())
+                .unwrap()["NetworkSettings"]["Ports"]["5432/tcp"][0]["HostIp"] = ip.into();
+        };
+        mapping("0.0.0.0");
+        service.reconcile_routes().unwrap();
+        assert_eq!(*docker.probe_ports.lock().unwrap(), [41000, 41000]);
+        assert!(status().route_port.is_none());
+        mapping("127.0.0.1");
+
+        // A disappearing host tool must not turn a single host success
+        // into a mixed pair by trying a different probe for the second.
+        *docker.probe_replies.lock().unwrap() =
+            [(Duration::ZERO, Some(true)), (Duration::ZERO, None)].into();
+        service.reconcile_routes().unwrap();
+        assert!(docker.exec_probes.lock().unwrap().is_empty());
+        assert!(status().route_port.is_none());
+        assert_eq!(*docker.actions.lock().unwrap(), [format!("start:{db}")]);
+
+        // Fall back to the exact container only before the first probe.
+        // Its start time must still match after the successful pair.
+        *docker.probe_replies.lock().unwrap() = [(Duration::ZERO, None)].into();
+        *docker.probe_hook.lock().unwrap() = Some(Box::new({
+            let docker = docker.clone();
+            let id = db.to_string();
+            move || {
+                docker
+                    .states
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .unwrap()
+                    .started_at = Some("restarted".into());
+            }
+        }));
+        service.reconcile_routes().unwrap();
+        assert!(status().route_port.is_none());
+        assert_eq!(*docker.actions.lock().unwrap(), [format!("start:{db}")]);
+
+        // Require two new successes on each database, in dependency order.
+        assert_eq!(docker.exec_probes.lock().unwrap().len(), 2);
+        docker.exec_probes.lock().unwrap().clear();
+        docker.probe_ports.lock().unwrap().clear();
+        *docker.probe_replies.lock().unwrap() =
+            [(Duration::from_millis(800), Some(true)); 4].into();
+        service.reconcile_routes().unwrap();
+        assert!(docker.exec_probes.lock().unwrap().is_empty());
+        let audit_port = review
+            .components
+            .iter()
+            .find(|c| c.name == "audit")
+            .unwrap()
+            .port
+            .unwrap();
+        assert_eq!(
+            *docker.probe_ports.lock().unwrap(),
+            [41000, 41000, audit_port, audit_port]
+        );
         assert_eq!(
             *docker.actions.lock().unwrap(),
-            [format!("start:{db}"), format!("start:{api}")]
+            [
+                format!("start:{db}"),
+                format!("start:{audit}"),
+                format!("start:{api}")
+            ]
         );
         assert!(status().readiness.unwrap().ready);
         assert!(
@@ -9374,7 +9528,7 @@ depends_on=["db"]
         // A periodic pass over a healthy owner needs one status lookup.
         // Full readiness commands belong to startup and actual recovery.
         docker.state_checks.lock().unwrap().clear();
-        docker.exec_count.store(0, Ordering::Relaxed);
+        docker.probe_ports.lock().unwrap().clear();
         service.reconcile_routes().unwrap();
         let checks = docker
             .state_checks
@@ -9383,13 +9537,39 @@ depends_on=["db"]
             .iter()
             .filter(|id| *id == db.as_str())
             .count();
-        assert_eq!((checks, docker.exec_count.load(Ordering::Relaxed)), (1, 0));
+        assert_eq!(checks, 1);
+        assert!(docker.exec_probes.lock().unwrap().is_empty());
+        assert!(docker.probe_ports.lock().unwrap().is_empty());
 
         // A web listener may stay up when its database has gone away.
         // A healthy TCP port alone must not strand that dependency.
         docker.set_state(&db, RuntimeState::Stopped);
         docker.actions.lock().unwrap().clear();
+        *docker.probe_replies.lock().unwrap() = [(Duration::ZERO, Some(false))].into();
         service.reconcile_routes().unwrap();
+        let owner_health = || {
+            deployments
+                .status(None, None, Some(&owner_id), &caller)
+                .unwrap()
+                .components[0]
+                .health
+                .clone()
+        };
+        assert_eq!(owner_health(), "unknown");
+        assert_eq!(status().route_port, review.route_port);
+        // The owner now runs but is unproven. Retry without starting it
+        // again, and keep both fallback probes within this pass.
+        docker.probe_ports.lock().unwrap().clear();
+        *docker.probe_replies.lock().unwrap() = [(Duration::ZERO, None)].into();
+        service.reconcile_routes().unwrap();
+        assert_eq!(owner_health(), "healthy");
+        assert_eq!(*docker.probe_ports.lock().unwrap(), [41000]);
+        {
+            let calls = docker.exec_probes.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|(id, _)| id == db.as_str()));
+            assert!(calls[1].1 < calls[0].1 && calls[0].1 <= Duration::from_secs(5));
+        }
         assert_eq!(
             *docker.actions.lock().unwrap(),
             [format!("start:{db}")],

@@ -6,6 +6,11 @@ use crate::docker::DockerDeadlineScope;
 
 mod containers;
 
+// Match the route maintenance step. Leave room for other dependencies
+// and the final route checks even when one database is unavailable.
+const SITE_ATTEMPT: Duration = Duration::from_secs(10);
+const DATABASE_ATTEMPT: Duration = Duration::from_secs(5);
+
 /// Only sites that existed at startup receive automatic container recovery.
 /// Ordinary Compose outages retain the guarded, explicit recovery action.
 /// A maintenance pass consumes one site per step, including across a fence.
@@ -89,7 +94,8 @@ impl Deployments {
     /// The caller holds the deployment mutation guard. Return false to keep
     /// the startup assignment pending for the next bounded maintenance pass.
     pub(super) fn reconcile_site(&self, id: &str) -> Result<bool, ProtocolError> {
-        let _deadline = DockerDeadlineScope::enter(Instant::now() + Duration::from_secs(5));
+        let deadline = Instant::now() + SITE_ATTEMPT;
+        let _deadline = DockerDeadlineScope::enter(deadline);
         let Some(row) = self.store.get(id)? else {
             return Ok(true);
         };
@@ -104,7 +110,7 @@ impl Deployments {
         let databases = if let Some((route, runtime)) = &serving
             && !self.startup_site(id, route)?
         {
-            let exited = self.exited_databases(runtime)?;
+            let exited = self.databases_needing_recovery(runtime)?;
             if exited.is_empty() {
                 return Ok(true);
             }
@@ -112,7 +118,7 @@ impl Deployments {
         } else {
             None
         };
-        let result = self.resume_site(id, serving.is_some(), databases.as_ref());
+        let result = self.resume_site(id, serving.is_some(), databases.as_ref(), deadline);
         // The edge must stop routing immediately, but waiters need only the
         // final outcome of this guarded attempt. Avoid notifying a transient
         // withdrawal followed by recovery in the same step.
@@ -130,9 +136,9 @@ impl Deployments {
     }
 
     /// A working listener can hide an exited database. Inspect just the
-    /// saved, exact container on routine passes. Only an exit warrants
-    /// opening the checkout, proving ownership and testing readiness.
-    fn exited_databases(
+    /// saved, exact container on routine passes. Retry an incomplete start
+    /// even if Docker now reports that the container is running.
+    fn databases_needing_recovery(
         &self,
         runtime: &ServingRuntime,
     ) -> Result<BTreeSet<String>, ProtocolError> {
@@ -146,7 +152,7 @@ impl Deployments {
             }) else {
                 continue;
             };
-            let identity = if let Some(shared) = &component.shared_from {
+            let binding = if let Some(shared) = &component.shared_from {
                 let Some((owner, name)) = shared.split_once('/') else {
                     continue;
                 };
@@ -154,23 +160,28 @@ impl Deployments {
                     .read(|db| {
                         Ok(db
                             .query_row(
-                                "SELECT binding_identity FROM components
+                                "SELECT binding_identity,health='unknown' FROM components
                              WHERE deployment_id=$1 AND name=$2 AND type='postgres'
                                AND desired_state='running' AND binding_kind='container'
                                AND binding_identity IS NOT NULL",
                                 [owner, name],
-                                |row| row.get::<_, String>(0),
+                                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
                             )
                             .optional()?)
                     })
                     .map_err(database_error)?
             } else if saved.binding_kind.as_deref() == Some("container") {
-                saved.binding_identity.clone()
+                saved
+                    .binding_identity
+                    .clone()
+                    .map(|id| (id, saved.health == "unknown"))
             } else {
                 None
             };
-            if let Some(id) = identity.and_then(|id| ExactContainerId::parse(id).ok())
-                && self.docker.container_state(&id).status.as_deref() == Some("exited")
+            if let Some((id, unproven)) = binding
+                && let Ok(id) = ExactContainerId::parse(id)
+                && (unproven
+                    || self.docker.container_state(&id).status.as_deref() == Some("exited"))
             {
                 exited.insert(component.name.clone());
             }
@@ -183,6 +194,7 @@ impl Deployments {
         id: &str,
         published: bool,
         databases: Option<&BTreeSet<String>>,
+        deadline: Instant,
     ) -> Result<bool, ProtocolError> {
         let (route, withdrawal) = self
             .database
@@ -326,6 +338,7 @@ impl Deployments {
             target: &target,
             generation: &generation,
             ports: &ports,
+            deadline,
         };
         if let Some(databases) = databases {
             // A live listener can mask an exited database. Inspect only
@@ -499,10 +512,14 @@ struct SavedSite<'a> {
     target: &'a DeploymentTarget,
     generation: &'a GenerationRow,
     ports: &'a BTreeMap<String, u16>,
+    deadline: Instant,
 }
 
 impl SavedSite<'_> {
     fn resume(&self, spec: &ComponentSpec, saved: &ComponentRow) -> Result<bool, ProtocolError> {
+        if Instant::now() >= self.deadline {
+            return Ok(false);
+        }
         let port = self.ports.get(&spec.name).copied();
         if spec.wants_port && DeploymentStore::is_owned(spec) && port.is_none() {
             return Ok(false);
@@ -614,20 +631,18 @@ impl SavedSite<'_> {
         if !self.service.binding_owns_port(spec, binding, port) {
             return false;
         }
-        let timeout = Duration::from_millis(400);
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         if let Some(health) = &spec.health
             && health.kind == crate::repository_config::HealthKind::Http
         {
+            // Allow one full request at normal apply latency. The scheduler
+            // supplies retries without holding maintenance for the full apply.
+            let timeout = Duration::from_secs(health.timeout_seconds).min(remaining);
             self.service
                 .health
-                .http_ready(
-                    port,
-                    health.path.as_deref().unwrap_or("/"),
-                    timeout,
-                    &|| None,
-                )
-                .ready
+                .http_probe(port, health.path.as_deref().unwrap_or("/"), timeout)
         } else {
+            let timeout = Duration::from_millis(400).min(remaining);
             self.service
                 .health
                 .tcp_ready("127.0.0.1", port, timeout, &|| None)

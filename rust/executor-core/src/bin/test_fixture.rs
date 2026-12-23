@@ -108,6 +108,7 @@ fn saved_fixture_row() -> Option<i32> {
 
 fn serve_http(version: &str) -> Result<i32, String> {
     let dependencies_ready_at_start = dependencies_at_start();
+    let mut first_health_response_ns: Option<u64> = None;
     let port = environment("PORT")?
         .parse::<u16>()
         .map_err(|_| "invalid PORT".to_owned())?;
@@ -126,6 +127,10 @@ fn serve_http(version: &str) -> Result<i32, String> {
         if count == 0 {
             continue;
         }
+        let slow_health = request[..count].starts_with(b"GET /cold-restart-ready ");
+        if slow_health {
+            thread::sleep(Duration::from_millis(840));
+        }
         // Only the test-specific route queries the disposable database.
         // Keep health probes and all other fixtures independent of psql.
         let saved_row = if request[..count].starts_with(b"GET /saved-row ")
@@ -135,7 +140,7 @@ fn serve_http(version: &str) -> Result<i32, String> {
         } else {
             None
         };
-        let body = serde_json::to_vec(&json!({
+        let mut response = json!({
             "version": version,
             "generation": env::var("DC2_GENERATION").ok(),
             "has_db": env::var_os("DATABASE_URL").is_some(),
@@ -145,14 +150,26 @@ fn serve_http(version: &str) -> Result<i32, String> {
             "review_enabled": env::var("FIXTURE_REVIEW_MODE").is_ok_and(|value| value == "v1"),
             "cache_port": env::var("DC2_PORT_CACHE").ok(),
             "port": env::var("PORT").ok(),
-        }))
-        .map_err(|error| error.to_string())?;
-        let _ = write!(
+        });
+        if let Some(at) = first_health_response_ns {
+            response["first_health_response_ns"] = json!(at);
+        }
+        let body = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+        // A later GET can queue behind a delayed probe. Record when we
+        // answered, so a premature readiness notification fails the check.
+        let sent_at = std::time::SystemTime::now();
+        let sent = write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .and_then(|()| stream.write_all(&body));
+        if slow_health && sent.is_ok() && first_health_response_ns.is_none() {
+            first_health_response_ns = sent_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| elapsed.as_nanos().try_into().ok());
+        }
     }
     Ok(0)
 }

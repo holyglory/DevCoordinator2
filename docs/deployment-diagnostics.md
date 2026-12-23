@@ -77,6 +77,26 @@ to keep using its data. To use frozen releases, first migrate the data to
 storage independent of the checkout and verify an ordinary apply with that
 configuration. Managed PostgreSQL and named Docker volumes remain eligible.
 
+## A saved site takes time to respond after restart
+
+Check `deployment status` and use `deployment wait` for `ready`. A process
+can accept connections before its HTTP endpoint or database is ready.
+Recovery allows one HTTP request per pass, up to five seconds or the
+configured timeout, whichever is shorter. A pass has ten seconds per site.
+The next pass can retry without changing the domain, port or saved data.
+
+PostgreSQL must answer two fresh checks in succession within five seconds.
+The Coordinator checks the owner's original container, loopback mapping
+and lease before and after the probes. It uses the host PostgreSQL client
+without a password. If that client is missing at the first check, both
+checks run in the same saved container. A restart during the checks
+invalidates the pair. A running database with an unfinished check is
+checked again even if the web process stayed up.
+
+If recovery stalls, inspect the declared health path, database startup
+and the recorded route withdrawal reason. Verify the original URL after
+the route is acknowledged. Preserve a stopped component's saved intent.
+
 ## Docker and PostgreSQL bridge failures
 
 Before retrying a Docker or PostgreSQL deployment, run `deployment preflight`.
