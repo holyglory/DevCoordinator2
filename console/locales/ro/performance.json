@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Tokenii din perioada prezentării generale",
   "all_reviews_ab84bf": "Toate evaluările",
   "repository_totals_3058a4": "Totaluri pentru depozitul de cod",
+  "worktreeScope": "Rapoartele de performanță acoperă întregul depozit de cod. Selectează „Toate copiile de lucru” pentru a le vedea.",
   "loading_measurements_baea02": "Se încarcă măsurătorile…",
   "loading_token_breakdowns_b62cda": "Se încarcă distribuția tokenilor…",
   "tokens_by_outcome_860e7c": "Tokeni după rezultat",

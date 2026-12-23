@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Token περιόδου σύνοψης",
   "all_reviews_ab84bf": "Όλοι οι έλεγχοι",
   "repository_totals_3058a4": "Σύνολα αποθετηρίου",
+  "worktreeScope": "Οι αναφορές απόδοσης καλύπτουν ολόκληρο το αποθετήριο. Επιλέξτε «Όλα τα αντίγραφα εργασίας» για να τις δείτε.",
   "loading_measurements_baea02": "Φόρτωση μετρήσεων…",
   "loading_token_breakdowns_b62cda": "Φόρτωση αναλύσεων token…",
   "tokens_by_outcome_860e7c": "Token ανά αποτέλεσμα",

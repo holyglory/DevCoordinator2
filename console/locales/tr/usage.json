@@ -91,7 +91,7 @@
   "treeApply": "Uygula",
   "treeNone": "Çalışma kopyası seçilmedi",
   "treeChoose": "Kullanımı görmek için bir çalışma kopyası seçin.",
-  "treeWhy": "Codex kullanımı ortak Git kökünde kaydettiği için her kopyanın toplamını ayrı ayrı doğrulayamaz. Depo toplamı için tüm kopyaları seçin.",
+  "treeWhy": "Bu seçimin toplam kullanımı doğrulanamadı. Depo toplamını görmek için tüm çalışma kopyalarını seçin.",
   "dataCurrent": "Veriler {time} güncellendi",
   "rebuildingCache": "Kullanım önbelleği yeniden oluşturuluyor",
   "readingSource": "Kaynak veriler okunuyor",

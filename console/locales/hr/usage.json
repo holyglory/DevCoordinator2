@@ -91,7 +91,7 @@
   "treeApply": "Primijeni",
   "treeNone": "Nema odabranih radnih kopija",
   "treeChoose": "Odaberite radnu kopiju da vidite njezinu upotrebu.",
-  "treeWhy": "Codex bilježi upotrebu u zajedničkom korijenu Git repozitorija pa ne može potvrditi zasebne zbrojeve za ove kopije. Za ukupan zbroj odaberite sve kopije.",
+  "treeWhy": "Ukupna upotreba za ovaj odabir nije potvrđena. Odaberite sve radne kopije za prikaz ukupne upotrebe za repozitorij.",
   "dataCurrent": "Podaci ažurirani {time}",
   "rebuildingCache": "Obnova predmemorije upotrebe",
   "readingSource": "Čitanje izvornih podataka",

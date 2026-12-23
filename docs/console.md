@@ -39,8 +39,9 @@ switch the page to another checkout.
 
 Tests shows the selected checkout's run. Deployments shows sites owned by
 that checkout, even when a different checkout supplied the running version.
-Usage and Performance explain any missing worktree measurements. Choose
-**All worktrees** for available repository totals. The [project registry
+Usage shows a separate total when it can verify the selected worktrees.
+Performance reports cover the whole repository. Choose **All worktrees**
+to see those reports or the repository's usage total. The [project registry
 contract](project-explorer.md) describes the identities used for each lookup.
 
 ```mermaid
@@ -75,9 +76,9 @@ uses its worktree ID. Escape returns focus to the button.
 
 The selection follows you among those four pages. Tests uses that checkout's
 run. Deployments shows sites owned by the checkout even when another checkout
-supplied the current build. Usage and Performance explain when the collector
-can only report repository totals. Choose **All worktrees** to see those
-totals and return to the whole repository. An unavailable or mismatched
+supplied the current build. Usage explains when the selected total cannot be
+verified. Performance requires **All worktrees** even when Usage can report
+the selected checkout separately. An unavailable or mismatched
 selection stops on that page so it cannot silently show someone else's work.
 
 Project URLs use `#/projects/<project_id>?view=<view>`. Optional `repository`,

@@ -90,7 +90,7 @@
   "treeApply": "Applitgar",
   "treeNone": "Nagina copia da lavur tschernida",
   "treeChoose": "Tscherni ina copia per vesair sia utilisaziun.",
-  "treeWhy": "Codex registrescha l’utilisaziun en la ragisch cuminaivla da Git e na po betg verifitgar ils totals da las singulas copias. Tscherni tut las copias per il total dal deposit.",
+  "treeWhy": "L’utilisaziun totala per questa selecziun n’è betg confermada. Tscherni tut las copias da lavur per vesair il total dal deposit.",
   "dataCurrent": "Datas actualisadas {time}",
   "rebuildingCache": "Reconstrucziun da la memoria temporara d’utilisaziun",
   "readingSource": "Lecziun da las datas da funtauna",

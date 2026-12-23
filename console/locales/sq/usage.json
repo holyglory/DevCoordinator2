@@ -90,7 +90,7 @@
   "treeApply": "Zbato",
   "treeNone": "Nuk është zgjedhur asnjë kopje pune",
   "treeChoose": "Zgjidhni një kopje për të parë përdorimin e saj.",
-  "treeWhy": "Codex regjistron përdorimin në rrënjën e përbashkët të Git dhe nuk mund të verifikojë shumat e veçanta. Zgjidhni të gjitha kopjet për shumën e depos.",
+  "treeWhy": "Përdorimi i përgjithshëm për këtë përzgjedhje nuk është verifikuar. Zgjidhni të gjitha kopjet e punës për të parë shumën e depos.",
   "dataCurrent": "Të dhënat u përditësuan {time}",
   "rebuildingCache": "Po rindërtohet kujtesa e përkohshme e përdorimit",
   "readingSource": "Po lexohen të dhënat burimore",

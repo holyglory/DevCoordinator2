@@ -92,7 +92,7 @@
   "treeApply": "Použiť",
   "treeNone": "Nie je vybraná žiadna pracovná kópia",
   "treeChoose": "Vyberte kópiu a zobrazí sa jej využitie.",
-  "treeWhy": "Codex zaznamenáva využitie v spoločnom koreňovom priečinku systému Git a nemôže overiť súčty jednotlivých kópií. Pre súčet za repozitár vyberte všetky kópie.",
+  "treeWhy": "Pre tento výber nie je k dispozícii overený súčet využitia. Ak chcete zobraziť súčet za repozitár, vyberte všetky pracovné kópie.",
   "dataCurrent": "Údaje aktualizované {time}",
   "rebuildingCache": "Obnova vyrovnávacej pamäte využitia",
   "readingSource": "Čítanie zdrojových údajov",

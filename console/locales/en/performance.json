@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Overview period tokens",
   "all_reviews_ab84bf": "All reviews",
   "repository_totals_3058a4": "Repository totals",
+  "worktreeScope": "Performance reports cover the whole repository. Choose “All worktrees” to view them.",
   "loading_measurements_baea02": "Loading measurements…",
   "loading_token_breakdowns_b62cda": "Loading token breakdowns…",
   "tokens_by_outcome_860e7c": "Tokens by outcome",

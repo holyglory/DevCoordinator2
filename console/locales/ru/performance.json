@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Токены за период обзора",
   "all_reviews_ab84bf": "Все обзоры",
   "repository_totals_3058a4": "Итоги по репозиторию",
+  "worktreeScope": "Отчёты о производительности охватывают весь репозиторий. Чтобы их посмотреть, выберите «Все рабочие копии».",
   "loading_measurements_baea02": "Загрузка измерений…",
   "loading_token_breakdowns_b62cda": "Загрузка распределения токенов…",
   "tokens_by_outcome_860e7c": "Токены по результатам работы",

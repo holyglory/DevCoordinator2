@@ -90,7 +90,7 @@
   "treeApply": "套用",
   "treeNone": "未選取工作複本",
   "treeChoose": "請選取工作複本以查看用量。",
-  "treeWhy": "Codex 在共用的 Git 根目錄記錄用量，無法核實各複本的用量。請選取所有複本以查看倉庫總用量。",
+  "treeWhy": "無法核實所選範圍的總用量。請選取所有工作複本以查看倉庫總用量。",
   "dataCurrent": "資料更新於{time}",
   "rebuildingCache": "正在重建用量快取",
   "readingSource": "正在讀取來源資料",

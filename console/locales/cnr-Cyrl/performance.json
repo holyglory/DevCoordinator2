@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Токени у периоду прегледа",
   "all_reviews_ab84bf": "Сви прегледи",
   "repository_totals_3058a4": "Укупно за репозиторијум",
+  "worktreeScope": "Извјештаји о учинку обухватају цио репозиторијум. Да бисте их прегледали, изаберите „Све радне копије“.",
   "loading_measurements_baea02": "Учитавање мјерења…",
   "loading_token_breakdowns_b62cda": "Учитавање прегледа токена…",
   "tokens_by_outcome_860e7c": "Токени према исходу рада",

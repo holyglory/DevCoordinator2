@@ -91,7 +91,7 @@
   "treeApply": "Aplica",
   "treeNone": "No s’ha triat cap còpia de treball",
   "treeChoose": "Trieu una còpia per veure’n l’ús.",
-  "treeWhy": "Codex registra l’ús a l’arrel comuna de Git i no pot verificar el total de cada còpia. Trieu totes les còpies per veure el total del repositori.",
+  "treeWhy": "No s’ha pogut verificar l’ús total d’aquesta selecció. Trieu totes les còpies de treball per veure el total del repositori.",
   "dataCurrent": "Dades actualitzades {time}",
   "rebuildingCache": "S’està reconstruint la memòria cau d’ús",
   "readingSource": "S’estan llegint les dades d’origen",

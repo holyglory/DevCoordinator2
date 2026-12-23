@@ -93,7 +93,7 @@
   "treeApply": "Cuir i bhfeidhm",
   "treeNone": "Níl aon chóip oibre roghnaithe",
   "treeChoose": "Roghnaigh cóip oibre chun a húsáid a fheiceáil.",
-  "treeWhy": "Taifeadann Codex an úsáid ag fréamh choiteann Git agus ní féidir leis iomlán gach cóipe a dheimhniú. Roghnaigh gach cóip chun iomlán an stóir a fheiceáil.",
+  "treeWhy": "Níorbh fhéidir an úsáid iomlán don roghnú seo a dheimhniú. Roghnaigh gach cóip oibre chun iomlán an stóir a fheiceáil.",
   "dataCurrent": "Nuashonraíodh na sonraí {time}",
   "rebuildingCache": "Taisce úsáide á hatógáil",
   "readingSource": "Sonraí foinse á léamh",

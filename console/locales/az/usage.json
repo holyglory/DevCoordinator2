@@ -91,7 +91,7 @@
   "treeApply": "Tətbiq et",
   "treeNone": "İş nüsxəsi seçilməyib",
   "treeChoose": "İstifadəyə baxmaq üçün iş nüsxəsi seçin.",
-  "treeWhy": "Codex istifadəni ortaq Git kökündə qeyd edir və bu nüsxələrin ayrı cəmlərini təsdiqləyə bilmir. Reponun cəmi üçün bütün nüsxələri seçin.",
+  "treeWhy": "Bu seçim üzrə istifadə cəmi təsdiqlənməyib. Reponun cəmini görmək üçün bütün iş nüsxələrini seçin.",
   "dataCurrent": "Məlumat {time} yenilənib",
   "rebuildingCache": "İstifadə keşi yenidən qurulur",
   "readingSource": "Mənbə məlumatları oxunur",

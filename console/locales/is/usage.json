@@ -90,7 +90,7 @@
   "treeApply": "Nota",
   "treeNone": "Engin vinnueintök valin",
   "treeChoose": "Veldu vinnueintak til að sjá notkun þess.",
-  "treeWhy": "Codex skráir notkun í sameiginlegri Git-rót og getur ekki staðfest samtölur fyrir hvert eintak. Veldu öll eintök til að sjá samtölu geymslunnar.",
+  "treeWhy": "Ekki hefur tekist að staðfesta heildarnotkun fyrir þetta val. Veldu öll vinnueintök til að sjá heildarnotkun geymslunnar.",
   "dataCurrent": "Gögn uppfærð {time}",
   "rebuildingCache": "Endurbyggi skyndiminni notkunar",
   "readingSource": "Les frumgögn",

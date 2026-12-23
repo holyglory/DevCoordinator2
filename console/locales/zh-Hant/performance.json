@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "概覽時間段的詞元",
   "all_reviews_ab84bf": "所有評估",
   "repository_totals_3058a4": "倉庫總計",
+  "worktreeScope": "效能報告涵蓋整個倉庫。請選取「所有工作複本」以查看報告。",
   "loading_measurements_baea02": "正在載入測量資料…",
   "loading_token_breakdowns_b62cda": "正在載入詞元分佈…",
   "tokens_by_outcome_860e7c": "按工作成果統計的詞元",

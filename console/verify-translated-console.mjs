@@ -54,6 +54,17 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
   await page.addInitScript(tag => localStorage.setItem('dc2-locale', tag), locale);
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   const repository = 'r0123456789abcdef';
+  // A startup failure can precede every translated assertion. Record only
+  // the static asset category and failure, never a request URL or headers.
+  const startupFailures = [];
+  const recordFailure = (request, problem) => {
+    const file = new URL(request.url()).pathname;
+    const kind = file === '/locales/manifest.json' ? 'manifest' : file.startsWith('/locales/') ? 'catalog'
+      : request.resourceType() === 'script' ? 'script' : null;
+    if (kind && startupFailures.length < 16) startupFailures.push({ kind, problem });
+  };
+  page.on('requestfailed', request => recordFailure(request, request.failure()?.errorText?.match(/^net::ERR_[A-Z_]+$/)?.[0] || 'transport'));
+  page.on('response', response => { if (response.status() >= 400) recordFailure(response.request(), response.status()); });
   // Loading Usage first would hide a missing shared translation on a
   // bookmarked Progress page. Hold its first read until we see the label.
   daemon.setScenario({ ...scenario, cacheState:'loading' });
@@ -61,7 +72,9 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
   const live = lane.locator('[role="status"][aria-live="polite"]');
   try {
     await page.goto(`${baseUrl}?entry=progress#/progress/${repository}`);
-    await lane.waitFor();
+    await lane.waitFor().catch(error => {
+      throw new Error(`Progress did not load (${error.name}). Static failures ${JSON.stringify(startupFailures)}. Browser errors ${errors.length}`, {cause:error});
+    });
     verify('Opening Progress directly announces indexing in the selected language',
       !!catalogs.common.usageIndexingCache && await live.count() === 1
       && (await live.innerText()).includes(catalogs.common.usageIndexingCache)
@@ -143,6 +156,19 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
     daemon.releaseDelayed();
     daemon.setScenario(scenario);
   }
+  await page.goto(`${baseUrl}?entry=performance#/projects/project-repo-one?view=performance&repository=${repository}&tree=w1`);
+  const notice = page.locator('[data-worktree-unavailable]');
+  await notice.waitFor();
+  const noticeFits = section => section.scrollWidth <= section.clientWidth + 1
+    && section.getBoundingClientRect().right <= document.documentElement.clientWidth + 1;
+  verify('Direct Performance links explain repository coverage in the selected language',
+    await notice.locator('strong').innerText() === catalogs.performance.repository_totals_3058a4
+    && await notice.locator('p').innerText() === catalogs.performance.worktreeScope
+    && catalogs.performance.worktreeScope.includes(catalogs.shell.allTrees)
+    && await notice.evaluate(noticeFits)
+    && !await page.locator('[data-performance-page]').count()
+    && !await page.evaluate(() => performance.getEntriesByType('resource')
+      .some(entry => new URL(entry.name).pathname.endsWith('/usage.json'))));
   const routes = ['deployments',`deployments?repository=${repository}`,'deployments/d0123456789abcdef',`plan/${repository}`,`progress/${repository}`,`usage/${repository}`,`performance/${repository}`,`decisions/${repository}`,`tests?repository=${repository}`,'health','health/containers','bugs','admin',`sketches/${repository}`,'storage'];
   for (const route of routes) {
     await page.goto(`${baseUrl}#/${route}`);
@@ -323,7 +349,8 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
       await held.waitFor();
       verify('Selecting a subset explains why totals cannot be attributed',
         (await toggle.innerText()).includes(formatMessage(scope.treeSelected, { count: 2 }, locale))
-        && (await held.innerText()).includes(scope.treeWhy) && !(await page.locator('.usage-metrics').count()));
+        && (await held.innerText()).includes(scope.treeWhy) && await held.evaluate(noticeFits)
+        && !(await page.locator('.usage-metrics').count()));
       await toggle.click();
       await selection.locator('[data-usage-worktree-clear]').click();
       await apply.click();

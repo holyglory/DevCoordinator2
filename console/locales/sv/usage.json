@@ -90,7 +90,7 @@
   "treeApply": "Tillämpa",
   "treeNone": "Inga arbetskopior valda",
   "treeChoose": "Välj en arbetskopia för att se användningen.",
-  "treeWhy": "Codex registrerar användningen i den gemensamma Git-roten och kan inte bekräfta summorna för enskilda kopior. Välj alla för att se summan för kodarkivet.",
+  "treeWhy": "Det går inte att bekräfta den totala användningen för det här urvalet. Välj alla arbetskopior för att se den totala användningen för kodarkivet.",
   "dataCurrent": "Data uppdaterades {time}",
   "rebuildingCache": "Bygger om cachen för användning",
   "readingSource": "Läser källdata",

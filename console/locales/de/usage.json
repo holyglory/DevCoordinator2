@@ -90,7 +90,7 @@
   "treeApply": "Anwenden",
   "treeNone": "Keine Arbeitskopie ausgewählt",
   "treeChoose": "Wählen Sie eine Arbeitskopie aus, um deren Nutzung anzuzeigen.",
-  "treeWhy": "Codex erfasst die Nutzung am gemeinsamen Git-Stamm und kann keine Einzelwerte für diese Kopien bestätigen. Wählen Sie für die Gesamtsumme des Repositorys alle Kopien aus.",
+  "treeWhy": "Für diese Auswahl liegt kein bestätigter Gesamtverbrauch vor. Wählen Sie alle Arbeitskopien aus, um den Gesamtverbrauch des Repositorys zu sehen.",
   "dataCurrent": "Daten aktualisiert {time}",
   "rebuildingCache": "Nutzungscache wird neu erstellt",
   "readingSource": "Quelldaten werden gelesen",

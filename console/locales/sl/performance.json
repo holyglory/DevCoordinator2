@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Žetoni v obdobju povzetka",
   "all_reviews_ab84bf": "Vsi pregledi",
   "repository_totals_3058a4": "Skupaj za repozitorij",
+  "worktreeScope": "Poročila o učinkovitosti zajemajo celoten repozitorij. Za ogled izberite »Vse delovne kopije«.",
   "loading_measurements_baea02": "Nalaganje meritev …",
   "loading_token_breakdowns_b62cda": "Nalaganje razčlenitve žetonov …",
   "tokens_by_outcome_860e7c": "Žetoni po izidih",

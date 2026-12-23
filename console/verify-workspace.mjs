@@ -124,10 +124,11 @@ async function verifyWorktreePicker({page, daemon, scenario, baseUrl, verify, ou
   verify('clicking the same trigger dismisses the menu', await search.isHidden() && await trigger.getAttribute('aria-expanded') === 'false');
   if (await search.isVisible()) await search.press('Escape');
   await trigger.click();
-  const exact = page.waitForResponse(response => response.url().endsWith('/api/v3/test.list')
-    && response.request().postDataJSON()?.worktree_id === 'w1');
-  await row('w1').click();
-  await exact;
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/api/v3/test.list')
+      && response.request().postDataJSON()?.worktree_id === 'w1'),
+    row('w1').click(),
+  ]);
   await page.waitForFunction(()=>location.hash.includes('tree=w1') && !document.querySelector('main').inert);
   await page.locator('[data-test-worktree="w1"]').waitFor();
   verify('Tests request an exact registered pair', daemon.calls.some(c=>c.operation==='test.list' && c.params.repository_id===repo && c.params.worktree_id==='w1'));
@@ -142,12 +143,28 @@ async function verifyWorktreePicker({page, daemon, scenario, baseUrl, verify, ou
   await openProjectView(page,'usage');
   await page.locator('.usage-worktree-unavailable').waitFor();
   verify('unmeasured tree has no borrowed repository total', daemon.calls.some(c=>c.operation==='usage.repository' && c.params.worktree_ids?.join()==='w1' && c.params.include_unassigned===false)
-    && !await page.locator('.usage-token-summary').count());
+    && !await page.locator('.usage-metrics').count());
+  const notice = page.locator('[data-worktree-unavailable]');
+  verify('a missing Usage mapping describes only this selection',
+    (await notice.innerText()).includes('This selection has no verified usage total.')
+    && !/Git root/.test(await notice.innerText()));
+  // A checkout-aware producer can measure Usage even though Performance
+  // reports are still repository-wide. Keep the same worktree in the URL.
+  daemon.setScenario({...scenario, treePaging:true, workspacePaging:true, usageAttribution:true});
+  await page.reload();
+  await page.locator('.usage-metrics').waitFor();
+  verify('a confirmed worktree scope clears the Usage warning', params().get('tree') === 'w1'
+    && !await notice.count()
+    && daemon.calls.some(c=>c.operation==='usage.repository' && c.params.worktree_ids?.join()==='w1' && c.params.include_unassigned===false));
   const count = daemon.calls.filter(c=>c.operation==='performance.overview').length;
   await openProjectView(page,'performance');
-  await page.locator('[data-worktree-unavailable]').waitFor();
+  await notice.waitFor();
   verify('Performance never presents repository-only totals as a tree', params().get('tree') === 'w1'
     && daemon.calls.filter(c=>c.operation==='performance.overview').length===count);
+  verify('Performance explains its own scope without contradicting Usage',
+    await notice.locator('strong').innerText() === 'Repository totals'
+    && /Performance reports cover the whole repository\..*All worktrees/.test(await notice.locator('p').innerText())
+    && !/Codex|Git root/.test(await notice.innerText()));
   await trigger.click();
   await page.locator('[data-pick-all]').click();
   await page.locator('[data-performance-page]').waitFor();

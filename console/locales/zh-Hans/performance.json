@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "概览时间段的词元",
   "all_reviews_ab84bf": "所有评估",
   "repository_totals_3058a4": "仓库总计",
+  "worktreeScope": "性能报告涵盖整个仓库。请选择“全部工作副本”查看报告。",
   "loading_measurements_baea02": "正在加载测量数据…",
   "loading_token_breakdowns_b62cda": "正在加载词元分布…",
   "tokens_by_outcome_860e7c": "按工作成果统计的词元",

@@ -90,7 +90,7 @@
   "treeApply": "应用",
   "treeNone": "未选择工作副本",
   "treeChoose": "请选择工作副本以查看用量。",
-  "treeWhy": "Codex 在共用的 Git 根目录下记录用量，无法核实各副本的用量。请选择所有副本以查看仓库总用量。",
+  "treeWhy": "无法核实所选范围的总用量。请选择全部工作副本以查看仓库总用量。",
   "dataCurrent": "数据更新于{time}",
   "rebuildingCache": "正在重建用量缓存",
   "readingSource": "正在读取源数据",

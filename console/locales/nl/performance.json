@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Tokens in overzichtsperiode",
   "all_reviews_ab84bf": "Alle beoordelingen",
   "repository_totals_3058a4": "Repositorytotalen",
+  "worktreeScope": "De prestatierapporten gaan over de hele repository. Kies ‘Alle werkkopieën’ om ze te bekijken.",
   "loading_measurements_baea02": "Metingen laden…",
   "loading_token_breakdowns_b62cda": "Tokenverdeling laden…",
   "tokens_by_outcome_860e7c": "Tokens per werkresultaat",

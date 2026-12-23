@@ -93,7 +93,7 @@
   "treeApply": "Applika",
   "treeNone": "Ma ntgħażlet ebda kopja tax-xogħol",
   "treeChoose": "Agħżel kopja biex tara l-użu tagħha.",
-  "treeWhy": "Codex jirreġistra l-użu fl-għerq komuni ta’ Git u ma jistax jivverifika t-totali ta’ kull kopja. Agħżel il-kopji kollha għat-total tar-repożitorju.",
+  "treeWhy": "L-użu totali għal din l-għażla ma ġiex ivverifikat. Agħżel il-kopji tax-xogħol kollha biex tara t-total tar-repożitorju.",
   "dataCurrent": "Id-data ġiet aġġornata {time}",
   "rebuildingCache": "Qed jinbena mill-ġdid il-ħażen temporanju tal-użu",
   "readingSource": "Qed tinqara d-data tas-sors",

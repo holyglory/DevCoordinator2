@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Yhteenvedon ajanjakson tokenit",
   "all_reviews_ab84bf": "Kaikki tarkastelut",
   "repository_totals_3058a4": "Tietovaraston summat",
+  "worktreeScope": "Suorituskykyraportit kattavat koko tietovaraston. Näet ne valitsemalla ”Kaikki työkopiot”.",
   "loading_measurements_baea02": "Mittauksia ladataan…",
   "loading_token_breakdowns_b62cda": "Tokenien erittelyjä ladataan…",
   "tokens_by_outcome_860e7c": "Tokenit tuloksen mukaan",

@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "Ülevaateperioodi tokenid",
   "all_reviews_ab84bf": "Kõik ülevaated",
   "repository_totals_3058a4": "Hoidla kogusummad",
+  "worktreeScope": "Jõudlusaruanded hõlmavad kogu hoidlat. Nende vaatamiseks vali „Kõik töökoopiad“.",
   "loading_measurements_baea02": "Mõõtmiste laadimine…",
   "loading_token_breakdowns_b62cda": "Tokenijaotuste laadimine…",
   "tokens_by_outcome_860e7c": "Tokenid tulemuse järgi",

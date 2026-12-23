@@ -25,6 +25,7 @@
   "overview_period_tokens_9bcdf5": "მიმოხილვის პერიოდის ტოკენები",
   "all_reviews_ab84bf": "ყველა მიმოხილვა",
   "repository_totals_3058a4": "რეპოზიტორიის ჯამები",
+  "worktreeScope": "წარმადობის ანგარიშები მთელ რეპოზიტორიას მოიცავს. მათ სანახავად აირჩიეთ „ყველა სამუშაო ასლი“.",
   "loading_measurements_baea02": "გაზომვების ჩატვირთვა…",
   "loading_token_breakdowns_b62cda": "ტოკენების დაყოფის ჩატვირთვა…",
   "tokens_by_outcome_860e7c": "ტოკენები შედეგის მიხედვით",
