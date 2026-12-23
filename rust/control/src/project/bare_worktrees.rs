@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 const MAX_OBSERVATIONS: usize = 16;
 const MAX_RECORD_BYTES: usize = 48 * 1024;
+const REFRESH_WINDOW: Duration = Duration::from_secs(3);
+const RECHECK_RESERVE: Duration = Duration::from_millis(500);
+const SCAN_SLICE: Duration = Duration::from_millis(50);
+const ENTRIES_PER_SLICE: usize = 1_000;
+const MAX_SLICES: usize = 100_000 / ENTRIES_PER_SLICE;
 const STALE: &str = "The bare store or linked checkout could not be verified. Preserve the copy and check its owner, both Git pointers and the original lookup path before refreshing.";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -87,12 +92,43 @@ fn pointer(file: &Path, prefix: &str, target: &Path, uid: u32) -> Result<(), Pro
     Ok(())
 }
 
+// Each scan is optional and keeps its open directory handles across slices.
+// Alternate the two so one slow directory cannot spend the other's entire
+// budget. Publish only completed measurements, never a partial byte count.
+fn measure(checkout: &Path, store: Option<&Path>, until: Instant) -> [Option<u64>; 2] {
+    let mut scans = [Some(checkout), store].map(|path| {
+        path.filter(|_| Instant::now() < until)
+            .and_then(|path| crate::storage::fs::MeasurementCursor::new(path).ok())
+    });
+    let mut sizes = [None; 2];
+    for _ in 0..MAX_SLICES {
+        for (scan, size) in scans.iter_mut().zip(&mut sizes) {
+            let Some(cursor) = scan else { continue };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return sizes;
+            }
+            match cursor.step(ENTRIES_PER_SLICE, left.min(SCAN_SLICE)) {
+                Ok(None) => continue,
+                Ok(Some(measured)) => *size = Some(measured.bytes),
+                Err(_) => {}
+            }
+            *scan = None;
+        }
+        if scans.iter().all(Option::is_none) {
+            break;
+        }
+    }
+    sizes
+}
+
 fn observe(
     input: &api::BareWorktreeInput,
     roots: &[api::RootInput],
     uid: u32,
     previous: Option<&Binding>,
     deadline: Instant,
+    pending: u32,
 ) -> Result<Observed, ProtocolError> {
     let path = Path::new(&input.path);
     if uid == 0
@@ -182,23 +218,17 @@ fn observe(
         super::refresh::bare_member(output.as_bytes(), path, original, &common).ok_or_else(stale)
     };
     let (head, branch) = inventory()?;
-    let measure = |dir: &Path| {
-        let time = deadline
-            .checked_duration_since(Instant::now())?
-            .min(Duration::from_millis(250));
-        crate::storage::fs::MeasurementCursor::new(dir)
-            .ok()?
-            .step(100_000, time)
-            .ok()
-            .flatten()
-            .map(|m| m.bytes)
-    };
-    let allocated_bytes = measure(path);
-    let git_store_bytes = roots
+    // Configuration shares one deadline across all requested observations.
+    // Leave time for the mandatory Git and pointer rechecks even when neither
+    // directory can be measured. A refresh has one observation per visit.
+    let now = Instant::now();
+    let share = (deadline.saturating_duration_since(now) / pending).min(REFRESH_WINDOW);
+    let until = now + share.saturating_sub(RECHECK_RESERVE);
+    let store = roots
         .iter()
         .any(|r| common.starts_with(&r.path))
-        .then(|| measure(&common))
-        .flatten();
+        .then_some(common.as_path());
+    let [allocated_bytes, git_store_bytes] = measure(path, store, until);
     let (now_head, now_branch) = inventory()?;
     if now_head != head
         || now_branch != branch
@@ -258,7 +288,8 @@ pub(super) fn prepare(
         } else {
             caller.uid
         };
-        let row = observe(input, &config.roots, uid, None, deadline)?;
+        let pending = config.bare_worktrees.len() - entries.len();
+        let row = observe(input, &config.roots, uid, None, deadline, pending as u32)?;
         entries.push(row);
     }
     Ok(entries)
@@ -368,7 +399,8 @@ pub(super) fn refresh(
         &roots,
         binding.uid,
         Some(&binding),
-        Instant::now() + remaining.min(Duration::from_secs(3)),
+        Instant::now() + remaining.min(REFRESH_WINDOW),
+        1,
     );
     let failed = match result {
         Ok(next) if next.row.git_common_dir == row.git_common_dir => {
@@ -377,6 +409,8 @@ pub(super) fn refresh(
         }
         _ => {
             row.error = Some(STALE.into());
+            row.allocated_bytes = None;
+            row.git_store_bytes = None;
             true
         }
     };
