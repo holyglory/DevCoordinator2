@@ -1995,10 +1995,11 @@ fn reconcile_recovers_missing_saved_process_on_original_route_lease() {
             &self,
             _port: u16,
             _path: &str,
-            _timeout: Duration,
+            timeout: Duration,
             _terminal: &(dyn Fn() -> Option<String> + Sync),
         ) -> Readiness {
-            if self.ready.load(Ordering::SeqCst) {
+            // A valid response can take longer than a short TCP check.
+            if self.ready.load(Ordering::SeqCst) && timeout >= Duration::from_secs(2) {
                 Readiness::ready("http 204")
             } else {
                 Readiness::failed("HTTP listener is not ready")

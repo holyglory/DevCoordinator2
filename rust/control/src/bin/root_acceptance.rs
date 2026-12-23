@@ -1698,6 +1698,7 @@ fn web_deployment_config(
     world: &World,
     version: &str,
     api_command: Option<Vec<String>>,
+    health_path: &str,
 ) -> Result<String, String> {
     let api =
         api_command.unwrap_or_else(|| fixture_command(world, &["http-server-file", "marker.txt"]));
@@ -1725,7 +1726,7 @@ type = "process"
 command = {}
 port = true
 route = true
-health = {{ path = "/healthz", timeout_seconds = 30 }}
+health = {{ path = "{health_path}", timeout_seconds = 30 }}
 depends_on = ["db", "cache"]
 env = {{ FIXTURE_REVIEW_MODE = "{version}" }}
 
@@ -1740,8 +1741,17 @@ depends_on = ["db"]
 }
 
 fn setup_web(world: &World, version: &str, commit: bool) -> Result<(), String> {
+    setup_web_with_health(world, version, commit, "/healthz")
+}
+
+fn setup_web_with_health(
+    world: &World,
+    version: &str,
+    commit: bool,
+    health_path: &str,
+) -> Result<(), String> {
     world.write_owned("marker.txt", format!("{version}\n"))?;
-    world.write_config(&web_deployment_config(world, version, None)?)?;
+    world.write_config(&web_deployment_config(world, version, None, health_path)?)?;
     if commit {
         world.git(&["add", "."])?;
         world.git(&["commit", "-qm", &format!("app {version}")])?;
@@ -4798,6 +4808,7 @@ fn exercise_cold_site_restart(
         "deployment.wait",
         json!({"deployment_id": id, "state": "ready", "deadline_at": deadline}),
     )?;
+    let waited_at = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
     let result = data(&response)?;
     let site = &result["status"];
     ensure!(
@@ -4819,6 +4830,12 @@ fn exercise_cold_site_restart(
         );
     }
     let body = http_get_json(api_port)?;
+    ensure!(
+        body["first_health_response_ns"]
+            .as_u64()
+            .is_some_and(|at| at > 0 && i128::from(at) <= waited_at),
+        "cold restart did not wait for the application's delayed HTTP health response"
+    );
     ensure!(
         body["dependencies_ready_at_start"] == true
             && body["version"] == "v1"
@@ -4894,7 +4911,9 @@ fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<()
     world.isolated_docker_network = Some(network);
     world.stop_daemon(false)?;
     world.start_daemon(None, None, None)?;
-    setup_web(world, "v1", true)?;
+    // Both the original apply and recovery must wait for a valid HTTP
+    // response that takes longer than the old 400 ms transport check.
+    setup_web_with_health(world, "v1", true, "/cold-restart-ready")?;
     let applied = world.call(
         "deployment.apply",
         json!({"path": world.repo, "name": "web@worktree"}),
@@ -5030,7 +5049,7 @@ fn case_worktree_apply_stop_start_reapply_remove(world: &mut World) -> Result<()
     exercise_cold_site_restart(world, &status, route, &database_url, api_port)?;
     // Change only the configuration; a worktree deployment still reads its
     // mutable source files, while restart must preserve the applied settings.
-    world.write_config(&web_deployment_config(world, "v2", None)?)?;
+    world.write_config(&web_deployment_config(world, "v2", None, "/healthz")?)?;
     let restarted_api = world.call(
         "deployment.restart",
         json!({"deployment_id":deployment_id,"component":"api"}),
@@ -5577,6 +5596,7 @@ fn case_failed_component_is_degraded_and_busy_is_immediate(
         world,
         "broken",
         Some(vec!["/usr/bin/false".to_owned()]),
+        "/healthz",
     )?)
     .map_err(|error| error.to_string())?;
     let deployment = broken["deployment"]["web"]
@@ -5672,7 +5692,7 @@ fn case_failed_component_is_degraded_and_busy_is_immediate(
             && systemctl_property(&stale_unit, "ActiveState")?.contains("ActiveState=failed"),
         "fixture did not leave the failed transient name reserved"
     );
-    world.write_config(&web_deployment_config(world, "v1", None)?)?;
+    world.write_config(&web_deployment_config(world, "v1", None, "/healthz")?)?;
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let mut threads = Vec::new();
     for _ in 0..2 {
@@ -5739,7 +5759,7 @@ fn case_readiness_allows_process_to_recover_within_restart_policy(
 ) -> Result<(), String> {
     let api = fixture_command(world, &["http-server-restart", ".restart-count", "v1"]);
     world.write_owned("marker.txt", "restart\n")?;
-    world.write_config(&web_deployment_config(world, "v1", Some(api))?)?;
+    world.write_config(&web_deployment_config(world, "v1", Some(api), "/healthz")?)?;
     world.git(&["add", "."])?;
     world.git(&["commit", "-qm", "restart fixture"])?;
     let applied = world.call(

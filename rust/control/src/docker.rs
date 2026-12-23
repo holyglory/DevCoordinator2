@@ -1456,6 +1456,18 @@ pub trait DockerControl: Send + Sync {
             })
     }
 
+    /// Probe a previously verified loopback mapping. None means the host
+    /// client is unavailable, not that PostgreSQL refused the connection.
+    fn published_postgres_probe(
+        &self,
+        _port: u16,
+        _user: &str,
+        _database: &str,
+        _timeout: Duration,
+    ) -> Option<bool> {
+        None
+    }
+
     fn exec_ok(&self, container_id: &ExactContainerId, argv: &[String], timeout: Duration) -> bool {
         let mut arguments = vec!["exec".into(), container_id.as_str().into()];
         arguments.extend(argv.iter().map(OsString::from));
@@ -2610,6 +2622,37 @@ pub trait DockerControl: Send + Sync {
 }
 
 impl DockerControl for DockerCli {
+    fn published_postgres_probe(
+        &self,
+        port: u16,
+        user: &str,
+        database: &str,
+        timeout: Duration,
+    ) -> Option<bool> {
+        // Use the installer-verified client without loading a password or
+        // inheriting connection settings. Do not send a connection string.
+        let probe = DockerInvocation::new(
+            vec![
+                "-q".into(),
+                "-h".into(),
+                "127.0.0.1".into(),
+                "-p".into(),
+                port.to_string().into(),
+            ],
+            timeout,
+        )
+        .expect("fixed pg_isready arguments")
+        .with_environment(BTreeMap::from([
+            ("PGUSER".into(), user.into()),
+            ("PGDATABASE".into(), database.into()),
+            ("PGPASSFILE".into(), "/dev/null".into()),
+        ]));
+        match execute_process(Path::new("/usr/lib/postgresql/17/bin/pg_isready"), probe) {
+            Err(DockerError::CliUnavailable) => None,
+            result => Some(result.is_ok_and(|output| output.success())),
+        }
+    }
+
     fn compose_runtime_absent(
         &self,
         deployment: &str,
@@ -2822,7 +2865,7 @@ fn image_has_digest<D: DockerControl + ?Sized>(
         .any(|digest| digest == requested))
 }
 
-fn container_state_from_inspect(info: &Value) -> ContainerState {
+pub(crate) fn container_state_from_inspect(info: &Value) -> ContainerState {
     let state = info.get("State").unwrap_or(&Value::Null);
     let status = state
         .get("Status")

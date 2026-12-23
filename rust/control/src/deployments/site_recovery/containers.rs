@@ -1,6 +1,51 @@
 use super::*;
+use serde_json::Value;
+
+fn loopback_mapping(bindings: &Value, port: u16) -> bool {
+    bindings.as_array().is_some_and(|rows| rows.len() == 1)
+        && bindings[0]["HostIp"] == "127.0.0.1"
+        && bindings[0]["HostPort"].as_str() == Some(port.to_string().as_str())
+}
 
 impl SavedSite<'_> {
+    fn owns_container(&self, spec: &ComponentSpec, id: &str, info: &Value) -> bool {
+        let labels = &info["Config"]["Labels"];
+        info["Id"] == id
+            && labels["devcoordinator2.instance"] == self.service.config.unit_prefix
+            && labels["devcoordinator2.repository"] == self.target.repository_id
+            && labels["devcoordinator2.worktree"] == self.target.worktree_id
+            && labels["devcoordinator2.deployment"] == self.target.deployment_id
+            && labels["devcoordinator2.component"] == spec.name
+            && (!DeploymentStore::is_generation_scoped(spec)
+                || labels["devcoordinator2.generation"].as_str()
+                    == Some(self.generation.number.to_string().as_str()))
+    }
+
+    fn postgres_lease(
+        &self,
+        name: &str,
+        port: u16,
+        id: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        let deployment = &self.target.deployment_id;
+        self.service
+            .database
+            .read(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT p.lease_id FROM port_assignments p
+                 JOIN components c ON c.deployment_id=p.deployment_id AND c.name=p.component
+                 WHERE p.deployment_id=$1 AND p.component=$2 AND p.port=$3 AND p.generation=0
+                   AND c.desired_state='running' AND c.binding_kind='container'
+                   AND c.binding_identity=$4 AND c.generation=0 AND c.type='postgres'",
+                        crate::database::params![deployment, name, port, id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+            .map_err(database_error)
+    }
+
     pub(super) fn container(
         &self,
         spec: &ComponentSpec,
@@ -12,18 +57,9 @@ impl SavedSite<'_> {
             return Ok(false);
         };
         let exact = ExactContainerId::parse(id.to_owned()).map_err(runtime_error)?;
-        let info = docker.inspect(&exact).map_err(runtime_error)?;
-        let labels = &info["Config"]["Labels"];
+        let mut info = docker.inspect(&exact).map_err(runtime_error)?;
         if saved.binding_kind.as_deref() != Some("container")
-            || info["Id"] != id
-            || labels["devcoordinator2.instance"] != self.service.config.unit_prefix
-            || labels["devcoordinator2.repository"] != self.target.repository_id
-            || labels["devcoordinator2.worktree"] != self.target.worktree_id
-            || labels["devcoordinator2.deployment"] != self.target.deployment_id
-            || labels["devcoordinator2.component"] != spec.name
-            || (DeploymentStore::is_generation_scoped(spec)
-                && labels["devcoordinator2.generation"].as_str()
-                    != Some(self.generation.number.to_string().as_str()))
+            || !self.owns_container(spec, id, &info)
         {
             return Ok(false);
         }
@@ -49,15 +85,12 @@ impl SavedSite<'_> {
         if let Some(inner) = inner {
             let Some(port) = port else { return Ok(false) };
             let bindings = &info["HostConfig"]["PortBindings"][format!("{inner}/tcp")];
-            if bindings.as_array().is_none_or(|rows| rows.len() != 1)
-                || bindings[0]["HostIp"] != "127.0.0.1"
-                || bindings[0]["HostPort"].as_str() != Some(port.to_string().as_str())
-            {
+            if !loopback_mapping(bindings, port) {
                 return Ok(false);
             }
         }
-        match info["State"]["Status"].as_str() {
-            Some("running") => {}
+        let restarted = match info["State"]["Status"].as_str() {
+            Some("running") => false,
             Some("exited") => {
                 if self
                     .service
@@ -67,25 +100,80 @@ impl SavedSite<'_> {
                 {
                     return Ok(false);
                 }
+                if postgres && saved.health != "unknown" {
+                    self.service.store.set_component_runtime(
+                        &self.target.deployment_id,
+                        &spec.name,
+                        ComponentRuntimePatch {
+                            health: Some("unknown".into()),
+                            ..Default::default()
+                        },
+                    )?;
+                }
                 docker.start_container(&exact).map_err(runtime_error)?;
+                info = docker.inspect(&exact).map_err(runtime_error)?;
+                true
             }
             _ => return Ok(false),
-        }
-        if docker.container_state(&exact).state != RuntimeState::Running {
+        };
+        if !self.owns_container(spec, id, &info)
+            || crate::docker::container_state_from_inspect(&info).state != RuntimeState::Running
+        {
             return Ok(false);
         }
         if let Some(credentials) = credentials {
-            return Ok(docker.published_host_port(&exact, "5432/tcp").ok() == port
-                && self
+            let Some(port) = port else { return Ok(false) };
+            let lease = || self.postgres_lease(&spec.name, port, id);
+            let Some(original_lease) = lease()? else {
+                return Ok(false);
+            };
+            let mapped = |record: &Value| {
+                loopback_mapping(&record["HostConfig"]["PortBindings"]["5432/tcp"], port)
+                    && loopback_mapping(&record["NetworkSettings"]["Ports"]["5432/tcp"], port)
+            };
+            let Some(started) = info["State"]["StartedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(false);
+            };
+            if !mapped(&info)
+                || !self.service.postgres_accepting(
+                    &exact,
+                    &credentials,
+                    Some(port),
+                    self.deadline.min(Instant::now() + DATABASE_ATTEMPT),
+                )
+                || !self
                     .service
-                    .postgres_ready(&exact, &credentials, Duration::from_millis(650))
+                    .health
+                    .tcp_ready("127.0.0.1", port, Duration::from_millis(300), &|| None)
                     .ready
-                && port.is_some_and(|port| {
-                    self.service
-                        .health
-                        .tcp_ready("127.0.0.1", port, Duration::from_millis(300), &|| None)
-                        .ready
-                }));
+            {
+                return Ok(false);
+            }
+            // A restart, replacement or port reassignment invalidates both
+            // successes. Never use a previous pass's evidence for this site.
+            let live = docker.inspect(&exact).map_err(runtime_error)?;
+            let ready = self.owns_container(spec, id, &live)
+                && crate::docker::container_state_from_inspect(&live).state
+                    == RuntimeState::Running
+                && live["State"]["StartedAt"] == started
+                && live["RestartCount"] == info["RestartCount"]
+                && mapped(&live)
+                && lease()? == Some(original_lease);
+            if ready && (restarted || saved.health == "unknown") {
+                self.service.store.set_component_runtime(
+                    &self.target.deployment_id,
+                    &spec.name,
+                    ComponentRuntimePatch {
+                        health: Some("healthy".into()),
+                        state: Some("running".into()),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            return Ok(ready);
         }
         Ok(self.endpoint_ready(spec, &("container".to_owned(), id.to_owned()), port))
     }
@@ -136,6 +224,7 @@ impl SavedSite<'_> {
             target: &target,
             generation: &generation,
             ports: &ports,
+            deadline: self.deadline,
         }
         .resume(spec, &saved)
     }

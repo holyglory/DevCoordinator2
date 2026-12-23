@@ -39,6 +39,11 @@ pub trait DeploymentHealth: Send + Sync + 'static {
         terminal: &(dyn Fn() -> Option<String> + Sync),
     ) -> Readiness;
 
+    fn http_probe(&self, port: u16, path: &str, timeout: Duration) -> bool {
+        self.http_ready(port, path, timeout.min(HTTP_ATTEMPT), &|| None)
+            .ready
+    }
+
     fn tcp_ready(
         &self,
         host: &str,
@@ -68,7 +73,32 @@ impl Default for HostDeploymentHealth {
     }
 }
 
+impl HostDeploymentHealth {
+    fn http_attempt(&self, url: &str, timeout: Duration) -> Readiness {
+        match self
+            .client
+            .get(url)
+            .timeout(timeout.min(HTTP_ATTEMPT))
+            .send()
+        {
+            Ok(response) => Readiness {
+                ready: (200..400).contains(&response.status().as_u16()),
+                note: format!("http {}", response.status().as_u16()),
+            },
+            Err(_) => Readiness::failed("unreachable"),
+        }
+    }
+}
+
 impl DeploymentHealth for HostDeploymentHealth {
+    fn http_probe(&self, port: u16, path: &str, timeout: Duration) -> bool {
+        valid_http_path(path)
+            && !timeout.is_zero()
+            && self
+                .http_attempt(&format!("http://127.0.0.1:{port}{path}"), timeout)
+                .ready
+    }
+
     fn http_ready(
         &self,
         port: u16,
@@ -90,14 +120,11 @@ impl DeploymentHealth for HostDeploymentHealth {
             if now >= deadline {
                 return Readiness::failed(last);
             }
-            let attempt = HTTP_ATTEMPT.min(deadline.saturating_duration_since(now));
-            match self.client.get(&url).timeout(attempt).send() {
-                Ok(response) if (200..400).contains(&response.status().as_u16()) => {
-                    return Readiness::ready(format!("http {}", response.status().as_u16()));
-                }
-                Ok(response) => last = format!("http {}", response.status().as_u16()),
-                Err(_) => last = "unreachable".into(),
+            let result = self.http_attempt(&url, deadline.saturating_duration_since(now));
+            if result.ready {
+                return result;
             }
+            last = result.note;
             sleep_until_next(deadline);
         }
     }

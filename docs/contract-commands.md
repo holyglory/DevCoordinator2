@@ -845,6 +845,11 @@ Reference args on every command except `list`: `path` (required) plus
   recovery rechecks the original port and lease across reconciliation
   passes. Clearing the public route cannot remove a recorded domain,
   generation, binding or lease conflict.
+  On restart a saved HTTP site must answer its declared health request.
+  A saved PostgreSQL dependency needs two consecutive successful checks
+  on the same instance. Recovery retries an unfinished check even when
+  the container is running and the web process is still responding.
+  See [restart diagnostics](deployment-diagnostics.md#a-saved-site-takes-time-to-respond-after-restart).
   A `route_lease_conflict` with present proof of a healthy, independently
   controllable managed Compose component can offer `restore-compose-route`
   in `readiness.next_actions`. Use the returned `deployment_id` and
