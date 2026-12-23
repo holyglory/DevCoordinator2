@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -164,6 +164,42 @@ struct Installation<'a> {
     daemon: Option<Child>,
 }
 
+// Never print the fixture's stderr. It can contain paths, credentials and
+// message data. Read only the tail of this attempt and return a fixed label.
+fn startup_failure(log: &fs::File) -> &'static str {
+    let mut tail = [0; 16 * 1024];
+    let Ok(meta) = log.metadata() else {
+        return "diagnostic unavailable";
+    };
+    let offset = meta.len().saturating_sub(tail.len() as u64);
+    let Ok(n) = log.read_at(&mut tail, offset) else {
+        return "diagnostic unavailable";
+    };
+    for line in tail[..n].rsplit(|b| *b == b'\n') {
+        match line {
+            b"daemon endpoint failed: another daemon owns this endpoint" => return "endpoint lease",
+            b"daemon endpoint failed: another listener already uses this endpoint" => {
+                return "active listener";
+            }
+            b"daemon initialization failed: PostgreSQL authority unavailable" => return "database",
+            b"daemon initialization failed: initial empty route projection unavailable" => {
+                return "route projection";
+            }
+            b"daemon initialization thread panicked" => return "initializer panic",
+            _ if line.starts_with(b"daemon endpoint failed:") => return "endpoint",
+            _ if line.starts_with(b"daemon database configuration failed:") => {
+                return "database configuration";
+            }
+            _ if line.starts_with(b"daemon initialization thread failed:") => {
+                return "initializer thread";
+            }
+            _ if line.starts_with(b"daemon initialization failed:") => return "initialization",
+            _ => {}
+        }
+    }
+    "no startup diagnostic"
+}
+
 impl Installation<'_> {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
@@ -203,19 +239,20 @@ impl Installation<'_> {
             .stderr(Stdio::null());
         cmd
     }
-    fn start(&mut self) {
+    fn start(&mut self, phase: &'static str) {
         assert!(self.daemon.is_none());
         let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+            .create_new(true)
+            .read(true)
+            .write(true)
             .mode(0o600)
-            .open(self.root.join("daemon.log"))
+            .open(self.root.join(format!("{phase}.log")))
             .unwrap();
         let child = self
             .command()
             .arg("daemon")
             .stdout(Stdio::null())
-            .stderr(log)
+            .stderr(log.try_clone().unwrap())
             .spawn()
             .unwrap();
         // Keep ownership even when readiness or the exact build check fails.
@@ -223,7 +260,10 @@ impl Installation<'_> {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             if let Some(code) = self.daemon.as_mut().unwrap().try_wait().unwrap() {
-                panic!("isolated daemon exited early: {code}")
+                panic!(
+                    "isolated daemon {phase} exited early ({code}), {}",
+                    startup_failure(&log)
+                )
             }
             let ping = self.command().args(["call", "ping"]).output().unwrap();
             if ping.status.success() {
@@ -235,7 +275,10 @@ impl Installation<'_> {
                 break;
             }
             if Instant::now() > deadline {
-                panic!("isolated daemon did not become ready")
+                panic!(
+                    "isolated daemon {phase} did not become ready, {}",
+                    startup_failure(&log)
+                )
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -245,6 +288,32 @@ impl Installation<'_> {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+    fn check_endpoint_conflict(&self) {
+        // Verify the real refusal path while our first daemon holds the lease.
+        // Never put this process's stderr in the test report.
+        let mut log = tempfile::tempfile_in(self.root).unwrap();
+        writeln!(log, "private fixture marker").unwrap();
+        let mut other = self.command();
+        other
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(log.try_clone().unwrap());
+        let mut child = other.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("second daemon did not refuse the held endpoint");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(startup_failure(&log), "endpoint lease");
     }
     fn call(&self, args: &[&str], params: Value) -> Value {
         let mut child = self
@@ -296,7 +365,12 @@ impl Installation<'_> {
                 "expected {state} for {key}, saw {}",
                 result["state"]
             );
-            thread::sleep(Duration::from_millis(200));
+            // Only the daemon's status for this request establishes delivery.
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
         }
     }
 }
@@ -363,7 +437,10 @@ fn exercise_files(maximum: bool) {
         bot: Bot::start(maximum),
         daemon: None,
     };
-    system.start();
+    system.start("initial");
+    if !maximum {
+        system.check_endpoint_conflict();
+    }
     let items = [
         "opaque.data",
         "clip.mp3",
@@ -392,7 +469,7 @@ fn exercise_files(maximum: bool) {
             system.stop();
             // Restart with the original live deadlines, including the
             // maintenance lease left behind by the killed delivery worker.
-            system.start();
+            system.start("restart");
             assert_eq!(
                 system.wait(key, "unconfirmed")["reason"],
                 "delivery_uncertain"

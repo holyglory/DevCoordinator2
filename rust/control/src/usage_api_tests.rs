@@ -14,24 +14,25 @@ impl crate::automation_test_support::Fixture {
     ) -> (UsageSourceSnapshot, u64) {
         let source = &self.config.codex_usage_sources[0];
         let key = repository_identity(source, path, deadline).unwrap();
-        let (summary, _) = fetch(
-            source,
-            SummaryQuery {
-                repository: Some(&key),
-                worktree_keys: None,
-                include_unassigned: true,
-                workstream: None,
-                bindings: &[],
-                start,
-                end,
-                projection: QueryProjection::Headline,
-                require_headline: true,
-                expected_snapshot,
-            },
-            |_| false,
-            deadline,
-        )
-        .unwrap();
+        let (summary, _) = CollectorApi::default()
+            .fetch(
+                source,
+                SummaryQuery {
+                    repository: Some(&key),
+                    worktree_keys: None,
+                    include_unassigned: true,
+                    workstream: None,
+                    bindings: &[],
+                    start,
+                    end,
+                    projection: QueryProjection::Headline,
+                    require_headline: true,
+                    expected_snapshot,
+                },
+                |_| false,
+                deadline,
+            )
+            .unwrap();
         let mut totals = summary
             .report
             .provider_tokens
@@ -1489,7 +1490,7 @@ fn selected_checkout_mapping_requires_valid_root_and_selected_identities() {
 
 #[test]
 fn selected_checkout_mapping_uses_one_bounded_connection_for_a_full_set() {
-    use crate::usage_api_fixture::Peer;
+    use crate::usage_api_fixture::{Peer, ResponseGate};
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let mut cap = capability();
@@ -1504,6 +1505,9 @@ fn selected_checkout_mapping_uses_one_bounded_connection_for_a_full_set() {
         .collect::<std::collections::BTreeMap<_, _>>();
     let paths = identities.keys().cloned().collect::<Vec<_>>();
     identities.insert(root.to_owned(), "primary".to_owned());
+    let gate = ResponseGate::default();
+    let release = gate.release_on_drop();
+    let (entered, waiting) = std::sync::mpsc::channel();
     let peer = Peer::with_identity_response(
         root,
         &root.join("home"),
@@ -1512,10 +1516,9 @@ fn selected_checkout_mapping_uses_one_bounded_connection_for_a_full_set() {
         || true,
         move |path| {
             let key = &identities[path];
-            // Both lookups fit one foreground wait individually. Together
-            // they cross it, well inside the shared background deadline.
-            if matches!(key.as_str(), "primary" | "private_0001") {
-                std::thread::sleep(API_BUDGET / 2);
+            if key == "private_0001" {
+                entered.send(()).unwrap();
+                gate.wait();
             }
             Ok(
                 json!({"contractVersion":1,"formatVersion":3,"source":"usage-v2",
@@ -1525,12 +1528,33 @@ fn selected_checkout_mapping_uses_one_bounded_connection_for_a_full_set() {
         |_| panic!("identity checks must not read measurements"),
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (repository, keys) = checkout_identities(&peer.source, root, &paths, deadline).unwrap();
+    let (repository, keys) = std::thread::scope(|scope| {
+        let batch = scope.spawn(|| checkout_identities(&peer.source, root, &paths, deadline));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Hold both reads on the same checkout until the foreground
+        // request actually times out. The full selection must survive it.
+        let foreground = Instant::now() + API_BUDGET;
+        let single = checkout_identities(&peer.source, root, &paths[..1], foreground);
+        assert_eq!(single.unwrap_err(), "api_identity_timeout");
+        waiting.try_recv().unwrap();
+        assert!(Instant::now() >= foreground && !batch.is_finished());
+        release.release();
+        batch.join().unwrap().unwrap()
+    });
     assert_eq!(repository, KEY);
     assert_eq!(keys.len(), 1024);
     assert_eq!(keys[0], "private_0001");
     assert_eq!(keys[1023], "private_1024");
-    assert_eq!(peer.requests.lock().unwrap().len(), 1026);
+    let requests = peer.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1026 + 3);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        2,
+        "one connection for each request"
+    );
 }
 
 #[test]

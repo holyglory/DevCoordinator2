@@ -26,46 +26,27 @@ fn tokens(source: &str, python: bool, rust: bool) -> Vec<Token> {
             continue;
         }
         if bytes[i..].starts_with(b"/*") {
-            i += 2;
-            let mut depth = 1;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            i = crate::rust_source::block_comment_end(bytes, i);
             continue;
         }
         // Rust raw strings can contain quotes, comments and fake declarations.
-        if bytes[i] == b'r' {
-            let mut opening = i + 1;
-            while opening < bytes.len() && bytes[opening] == b'#' {
-                opening += 1;
-            }
-            if bytes.get(opening) == Some(&b'"') {
-                let suffix = format!("\"{}", "#".repeat(opening - i - 1));
-                let start = opening + 1;
-                let end = source[start..]
-                    .find(&suffix)
-                    .map_or(bytes.len(), |offset| start + offset);
-                out.push(Token {
-                    text: source[start..end].to_owned(),
-                    literal: true,
-                });
-                i = (end + suffix.len()).min(bytes.len());
-                continue;
-            }
+        let r = if rust && matches!(bytes[i], b'b' | b'c') {
+            i + 1
+        } else {
+            i
+        };
+        if bytes.get(r) == Some(&b'r')
+            && let Some((contents, end)) = crate::rust_source::raw_string(source, r)
+        {
+            out.push(Token {
+                text: contents.to_owned(),
+                literal: true,
+            });
+            i = end;
+            continue;
         }
         let quote = bytes[i];
-        let lifetime = rust
-            && quote == b'\''
-            && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
-            && bytes.get(i + 2) != Some(&b'\'');
+        let lifetime = rust && quote == b'\'' && crate::rust_source::lifetime(source, i);
         if matches!(quote, b'\'' | b'"' | b'`') && !lifetime {
             let triple = python && bytes.get(i..i + 3).is_some_and(|part| part == [quote; 3]);
             let width = if triple { 3 } else { 1 };
@@ -221,6 +202,16 @@ mod tests {
         assert_eq!(declared_tests("tests/a.test.mjs", js), ["real"]);
         let rust = "const CODE: &str = r###\"#[test] fn fake() {}\"###;\n#[cfg(test)] mod tests { fn helper() {} #[test] fn actual() {} #[tokio::test] async fn async_test() {} }";
         assert_eq!(declared_tests("src/lib.rs", rust), ["actual", "async_test"]);
+        let lifetimes = r###"impl Installation<'_> {}
+            #[test] fn after_impl() {}
+            const TEXT: &str = r##"text " #[test] fn fake() {} " text"##;
+            fn helper<'α>(s: &'α str) { let _ = ('ß', b'a', '\''); }
+            /* ignored /* nested */ #[test] fn hidden() {} */
+            #[test] fn after_helper() {}"###;
+        assert_eq!(
+            declared_tests("src/lib.rs", lifetimes),
+            ["after_impl", "after_helper"]
+        );
         assert_eq!(
             declared_tests(
                 "test_a.py",

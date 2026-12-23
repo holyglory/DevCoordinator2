@@ -26,6 +26,7 @@ pub mod public_artifacts;
 pub mod python_guard;
 pub mod qualification_cache;
 pub mod repository_checks;
+mod rust_source;
 pub mod skill_links;
 pub mod skill_selftest;
 pub mod skill_validation;

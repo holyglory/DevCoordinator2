@@ -4289,7 +4289,19 @@ mod tests {
         {
             let _budget = DockerCommandBudget::enter(Duration::from_millis(500));
             let before_preservation = COMMAND_TIME_LEFT.get().unwrap();
-            thread::sleep(before_preservation + Duration::from_millis(10));
+            // A blocked preservation read has its own deadline. Even after it
+            // expires, a subsequent Docker command retains its entire budget.
+            let (mut reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            reader
+                .set_read_timeout(Some(before_preservation + Duration::from_millis(10)))
+                .unwrap();
+            let began = Instant::now();
+            let error = reader.read_exact(&mut [0]).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ));
+            assert!(began.elapsed() >= before_preservation);
             assert_eq!(COMMAND_TIME_LEFT.get(), Some(before_preservation));
             cli.invoke(invocation())
                 .expect("preservation leaves Docker time available");

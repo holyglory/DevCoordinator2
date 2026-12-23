@@ -120,28 +120,38 @@ fn managed_files_stay_protected_when_the_leader_exits() {
     let unknown = inspect();
     let task = leader_view(temp.path(), "Z", 1);
     assert!(!inspect().unwrap());
-    // Busy hosts can need longer than one short scheduling interval to
-    // finish the last worker. Publish its exit atomically during this scan.
-    let stat = task.join("stat");
-    let exited = task.join("exited");
-    fs::rename(&stat, &exited).unwrap();
-    leader_view(temp.path(), "Z", 2);
+    // Keep an actual process alive past the old 500 ms cutoff. A short
+    // caller deadline must fail without spending the other scan's budget.
+    let mut child = Worker(
+        Command::new("/usr/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let root = PathBuf::from(format!("/proc/{pid}"));
+    let (observed, pending) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(650));
-            fs::rename(&exited, &stat).unwrap();
+        let full = scope.spawn(|| {
+            ExitChecks::new(None).scan(|scan| {
+                scan.confirm_exit(&root, pid, None)?;
+                observed.send(()).unwrap();
+                Ok(())
+            })
         });
+        pending.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(650);
         assert!(
-            !processes_reference_in(
-                temp.path(),
-                &paths,
-                &BTreeSet::new(),
-                &Default::default(),
-                &mut ExitChecks::new(None)
-            )
-            .unwrap()
+            ExitChecks::new(Some(deadline))
+                .scan(|scan| scan.confirm_exit(&root, pid, None))
+                .is_err()
         );
+        assert!(Instant::now() >= deadline && !full.is_finished());
+        drop(child.0.stdin.take());
+        full.join().unwrap().unwrap();
     });
+    assert!(child.0.wait().unwrap().success());
     assert_eq!(held.unwrap_err().message, "process_inventory_incomplete");
     assert_eq!(unknown.unwrap_err().message, "process_inventory_incomplete");
     fs::remove_file(task.join("stat")).unwrap();
