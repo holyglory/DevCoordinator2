@@ -98,6 +98,7 @@ fn write_owned(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
 
 struct World {
     _temporary: tempfile::TempDir,
+    units: std::sync::OnceLock<crate::systemd::fixture::FixtureUnits>,
     database: Database,
     registry: Registry,
     old: PathBuf,
@@ -106,6 +107,18 @@ struct World {
     request: api::Prepare,
     caller: Caller,
 }
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let Some(units) = self.units.get() else {
+            return;
+        };
+        // Per-journey stop guards run first. Keep the original assertion and
+        // its files on unwind, and fail a successful journey if teardown leaks.
+        units.finish_relocation(&self.database, &mut self._temporary);
+    }
+}
+
 impl World {
     fn new() -> Self {
         Self::with_temporary(tempfile::tempdir().unwrap())
@@ -198,6 +211,7 @@ impl World {
         };
         Self {
             _temporary: temporary,
+            units: std::sync::OnceLock::new(),
             database,
             registry,
             old,

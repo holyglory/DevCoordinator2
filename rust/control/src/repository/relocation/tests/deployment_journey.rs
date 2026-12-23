@@ -16,15 +16,15 @@ pub(super) fn config(world: &World) -> crate::config::Config {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
         }
     }
+    let units = world.units.get_or_init(|| {
+        crate::systemd::fixture::FixtureUnits::new(base, world.caller.uid, None).unwrap()
+    });
     crate::config::Config {
         socket_path: base.join("unused.sock"),
         sandbox_bridge_dir: base.join("unused-bridge"),
         state_dir,
-        unit_prefix: format!("devcoordinator2-rustint-relocation-{}", std::process::id()),
-        slice_name: format!(
-            "devcoordinator2-rustint-relocation-{}.slice",
-            std::process::id()
-        ),
+        unit_prefix: units.unit_prefix(),
+        slice_name: format!("{}.slice", units.unit_prefix()),
         client_group: "fixture".into(),
         port_range: (46000, 46100),
         base_domain: "fixture.invalid".into(),
@@ -37,6 +37,22 @@ pub(super) fn config(world: &World) -> crate::config::Config {
         compose_env_authorizations: Default::default(),
         codex_usage_sources_file: None,
         codex_usage_sources: vec![],
+    }
+}
+
+pub(super) struct StopDeployments<'a> {
+    pub deployments: &'a crate::deployments::Deployments,
+    pub caller: &'a Caller,
+    pub ids: &'a [String],
+}
+
+impl Drop for StopDeployments<'_> {
+    fn drop(&mut self) {
+        for id in self.ids {
+            let _ = self
+                .deployments
+                .control("stop", None, None, Some(id), None, self.caller);
+        }
     }
 }
 
@@ -122,7 +138,10 @@ fn stopped_deployment_journey(journey: Journey) {
     own(&data);
     let configuration = config(&world);
     if unapplied_draft {
-        world.registry = world.registry.with_deployment_inputs(&configuration);
+        world.registry = world
+            .registry
+            .clone()
+            .with_deployment_inputs(&configuration);
     }
     let deployments = crate::deployments::Deployments::new(
         configuration.clone(),
@@ -144,37 +163,10 @@ fn stopped_deployment_journey(journey: Journey) {
     git(&world.old, &["add", ".devcoordinator.toml", "version.txt"]);
     git(&world.old, &["commit", "-qm", "version one"]);
     let id = DeploymentStore::deployment_id(&world.registered.worktree_id, "service", "checkout");
-    struct Cleanup {
-        deployments: crate::deployments::Deployments,
-        id: String,
-        caller: Caller,
-        slices: Vec<String>,
-    }
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ =
-                self.deployments
-                    .control("stop", None, None, Some(&self.id), None, &self.caller);
-            use crate::systemd::SystemdControl;
-            let systemd = crate::systemd::SystemdCli::default();
-            for slice in &self.slices {
-                if let Ok(cgroup) = systemd.control_group_path(slice)
-                    && systemd.prove_cgroup_empty(cgroup.as_deref(), std::time::Duration::ZERO)
-                {
-                    let _ = systemd.stop_unit(slice);
-                }
-            }
-        }
-    }
-    let _cleanup = Cleanup {
-        deployments: deployments.clone(),
-        id: id.clone(),
-        caller: world.caller.clone(),
-        slices: vec![
-            format!("{}-{id}.slice", configuration.deploy_unit_prefix()),
-            format!("{}.slice", configuration.deploy_unit_prefix()),
-            configuration.slice_name.clone(),
-        ],
+    let _stop = StopDeployments {
+        deployments: &deployments,
+        caller: &world.caller,
+        ids: std::slice::from_ref(&id),
     };
     let first = deployments
         .apply(world.old.to_str(), Some("service"), None, &world.caller)

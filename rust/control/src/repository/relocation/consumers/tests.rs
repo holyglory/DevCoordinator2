@@ -4,9 +4,18 @@ use super::*;
 
 struct World {
     _temporary: tempfile::TempDir,
+    units: Option<crate::systemd::fixture::FixtureUnits>,
     database: Database,
     old: PathBuf,
     sibling: PathBuf,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(units) = &self.units {
+            units.finish_relocation(&self.database, &mut self._temporary);
+        }
+    }
 }
 
 impl World {
@@ -24,6 +33,7 @@ impl World {
         }).unwrap();
         Self {
             _temporary: temporary,
+            units: None,
             database,
             old,
             sibling,
@@ -287,7 +297,7 @@ fn write_process_config(path: &Path, version: u32) -> serde_json::Value {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
-    use crate::systemd::{PersistentUnitSpec, SystemdControl};
+    use crate::systemd::PersistentUnitSpec;
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         unsafe { libc::geteuid() },
@@ -303,7 +313,7 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
         .parse::<u32>()
         .unwrap();
     assert_ne!(uid, 0);
-    let world = World::new();
+    let mut world = World::new();
     let current = world.old.join("current");
     let rollback = world.old.join("rollback");
     std::fs::create_dir(&current).unwrap();
@@ -331,41 +341,16 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
         )
         .unwrap();
     }
-    let unit = format!(
-        "devcoordinator2-rustint-relocation-{}-d-service-worker-g2.service",
-        std::process::id()
+    world.units = Some(
+        crate::systemd::fixture::FixtureUnits::new(world._temporary.path(), uid, None).unwrap(),
     );
+    let fixture = world.units.as_ref().unwrap();
+    let unit = format!("{}-d-service-worker-g2.service", fixture.unit_prefix());
     let rollback_unit = unit.replace("-g2.service", "-g1.service");
-    let systemd = crate::systemd::SystemdCli::default();
-    struct Units(Vec<String>, String);
-    impl Drop for Units {
-        fn drop(&mut self) {
-            let systemd = crate::systemd::SystemdCli::default();
-            for unit in &self.0 {
-                let _ = systemd.stop_unit(unit);
-                let _ = systemd.reset_failed(unit);
-            }
-            if let Ok(cgroup) = systemd.control_group_path(&self.1)
-                && systemd.prove_cgroup_empty(cgroup.as_deref(), std::time::Duration::ZERO)
-            {
-                let _ = systemd.stop_unit(&self.1);
-            }
-        }
-    }
-    let _units = Units(
-        vec![unit.clone(), rollback_unit.clone()],
-        format!(
-            "devcoordinator2-rustint-relocation-{}.slice",
-            std::process::id()
-        ),
-    );
     let start = |unit: &str, path: &Path, version: u32| {
-        systemd.start_persistent(&PersistentUnitSpec {
+        fixture.start_process(PersistentUnitSpec {
             unit: unit.into(),
-            slice_name: format!(
-                "devcoordinator2-rustint-relocation-{}.slice",
-                std::process::id()
-            ),
+            slice_name: format!("{}.slice", fixture.unit_prefix()),
             uid,
             gid,
             working_directory: path.to_path_buf(),
@@ -379,7 +364,7 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
             allow_new_privileges: false,
         })
     };
-    start(&unit, &current, 2).unwrap();
+    let process = start(&unit, &current, 2);
     let wait_for = |path: &Path, expected: &str| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::fs::read_to_string(path).ok().as_deref() != Some(expected) {
@@ -408,7 +393,7 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
         world.collect().is_err(),
         "a stopped database record cannot hide a native active process"
     );
-    systemd.stop_unit(&unit).unwrap();
+    drop(process);
     let snapshot = world.collect().unwrap();
     assert_eq!(snapshot.len(), 1);
     let new = world._temporary.path().join("relocated");
@@ -487,13 +472,13 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
             .path,
         new
     );
-    start(&unit, &new.join("current"), 2).unwrap();
+    let process = start(&unit, &new.join("current"), 2);
     wait_for(&new.join("current/starts"), "22");
-    systemd.stop_unit(&unit).unwrap();
+    drop(process);
     let retained = store.generation("d-service", 1).unwrap().unwrap();
-    start(&rollback_unit, &retained.path, 1).unwrap();
+    let process = start(&rollback_unit, &retained.path, 1);
     wait_for(&new.join("rollback/starts"), "1");
-    systemd.stop_unit(&rollback_unit).unwrap();
+    drop(process);
     assert!(!world.old.exists());
 }
 

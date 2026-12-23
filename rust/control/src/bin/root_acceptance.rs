@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use devcoordinator2_control::ids;
+use devcoordinator2_control::systemd::fixture::{FixtureUnits, OWNERSHIP_MARKER};
 use devcoordinator2_control::test_admission::{begin_drain, end_drain};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-const OWNERSHIP_MARKER: &str = ".devcoordinator2-root-acceptance";
 
 #[derive(Debug, Parser)]
 #[command(name = "devcoordinator2-root-acceptance")]
@@ -85,6 +85,7 @@ struct World {
     sandboxed: bool,
     separate_runtime_mounts: bool,
     unit_prefix: String,
+    fixture_units: Option<FixtureUnits>,
     daemon: Option<Child>,
     route_consumer: Option<Child>,
     cleanup_volumes: Vec<String>,
@@ -168,10 +169,10 @@ impl World {
         if base.exists() {
             return Err(format!("case directory already exists: {}", base.display()));
         }
-        fs::create_dir_all(&base).map_err(|error| error.to_string())?;
+        fs::create_dir(&base).map_err(|error| error.to_string())?;
         fs::set_permissions(&base, fs::Permissions::from_mode(0o711))
             .map_err(|error| error.to_string())?;
-        fs::write(base.join(OWNERSHIP_MARKER), b"schema=1\n").map_err(|error| error.to_string())?;
+        let fixture_units = FixtureUnits::new(&base, harness.caller_uid, Some(&case_token[..8]))?;
         let repo = base.join("repo");
         fs::create_dir(&repo).map_err(|error| error.to_string())?;
         chown_path(&repo, harness.caller_uid, harness.caller_gid)?;
@@ -202,11 +203,7 @@ impl World {
             fs::set_permissions(directory, fs::Permissions::from_mode(mode))
                 .map_err(|error| error.to_string())?;
         }
-        let unit_prefix = format!(
-            "devcoordinator2-rustint-{}-{}-test",
-            std::process::id(),
-            &sha256_hex(name.as_bytes())[..8]
-        );
+        let unit_prefix = fixture_units.unit_prefix();
         let postgres_root = base.join("authority-postgres");
         fs::create_dir(&postgres_root).map_err(|error| error.to_string())?;
         // This new marker-bound parent belongs to the harness. PostgreSQL's
@@ -241,6 +238,7 @@ impl World {
             sandboxed: false,
             separate_runtime_mounts: false,
             unit_prefix,
+            fixture_units: Some(fixture_units),
             daemon: None,
             route_consumer: None,
             cleanup_volumes: Vec::new(),
@@ -666,6 +664,10 @@ impl World {
     }
 
     fn cleanup(&mut self, preserve_files: bool) -> Result<(), String> {
+        // Drop is a fallback for early exits, never a second cleanup attempt.
+        let Some(units) = self.fixture_units.take() else {
+            return Ok(());
+        };
         let mut failures = Vec::new();
         if let Err(error) = self.stop_daemon(false) {
             failures.push(error);
@@ -681,25 +683,9 @@ impl World {
                 failures.push(error.to_string());
             }
         }
-        for pattern in [
-            format!("{}-*.service", self.unit_prefix),
-            format!("{}-deploy*.service", self.unit_prefix.replace("-test", "")),
-        ] {
-            match list_units(&pattern) {
-                Ok(units) => {
-                    for unit in units {
-                        if let Err(error) = run_status("systemctl", &["stop", &unit]) {
-                            failures.push(error);
-                        }
-                        if let Err(error) =
-                            run_status_allow_absent("systemctl", &["reset-failed", &unit])
-                        {
-                            failures.push(error);
-                        }
-                    }
-                }
-                Err(error) => failures.push(error),
-            }
+        units.check_owner()?;
+        if let Err(error) = self.authority().and_then(|db| units.cleanup(&db)) {
+            failures.push(error);
         }
         for unit in std::mem::take(&mut self.cleanup_fixture_units) {
             if let Err(error) = run_status_allow_absent("systemctl", &["stop", &unit]) {
@@ -791,12 +777,9 @@ impl World {
         {
             failures.push(error.to_string());
         }
-        if !preserve_files
-            && failures.is_empty()
-            && self.base.join(OWNERSHIP_MARKER).is_file()
-            && let Err(error) = fs::remove_dir_all(&self.base)
-        {
-            failures.push(error.to_string());
+        if !preserve_files && failures.is_empty() {
+            units.check_owner()?;
+            fs::remove_dir_all(&self.base).map_err(|error| error.to_string())?;
         }
         if failures.is_empty() {
             Ok(())
@@ -5671,6 +5654,13 @@ fn case_failed_component_is_degraded_and_busy_is_immediate(
             "--wait",
             "--unit",
             &stale_unit,
+            "--slice",
+            &format!(
+                "{}-deploy-{deployment_id}.slice",
+                world.unit_prefix.trim_end_matches("-test")
+            ),
+            "--working-directory",
+            world.repo.to_str().ok_or("non-UTF-8 fixture repository")?,
             "--uid",
             &world.harness.caller_uid.to_string(),
             "/usr/bin/false",
