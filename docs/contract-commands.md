@@ -1152,7 +1152,10 @@ Deduplicated while active; one recovery each.
   compact source snapshot across confirmed repository identities. Deferred
   counts, execution time and cost remain unknown. Sources without compact
   support return measured fields from a validated rich summary. The optional
-  `wait_for_refresh` flag waits up to 650 ms for display entries to settle.
+  `wait_for_refresh` flag waits for that range's display work within a
+  650 ms budget that includes list lookup. Concurrent ranges for the same
+  registered roots, rate revision and UTC hour keep separate snapshots and
+  begin their 30-second display interval when the last range settles.
   Further reads share unfinished requests. The worker confirms identities
   before requesting a common snapshot. A confirmed expiry permits one new
   snapshot with the same cutoff. A repeated expiry is reported as

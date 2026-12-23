@@ -33,6 +33,7 @@ use crate::database::{Database, DatabaseError, OptionalExtension as _};
 use crate::platform::{Clock, HostClock};
 use crate::rate_card::RateCardSnapshot;
 use crate::repository::Registry;
+pub use crate::repository::RepositoryRecord;
 
 #[path = "usage_cost.rs"]
 mod cost;
@@ -135,13 +136,6 @@ pub struct CodexUsage {
     cache: cache::UsageCache,
     api: collector_api::CollectorApi,
     binding_failures: Arc<Mutex<BTreeSet<(u32, String)>>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct RepositoryRecord {
-    pub repository_id: String,
-    pub display_name: String,
-    pub root_path: PathBuf,
 }
 
 #[derive(Clone)]
@@ -369,21 +363,15 @@ impl UsageService {
         &self,
         params: UsageRepositoriesParams,
     ) -> Result<UsageRepositories, ProtocolError> {
-        let records = self.records()?;
-        let report = self.usage.repositories(&records, params.range.clone())?;
-        // Producer publication can remain behind after every requested row
-        // has settled. Only our own queued or running work merits a wait.
-        if params.wait_for_refresh
-            && report.repositories.iter().any(|row| {
-                row.coverage.snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot.progress_stage.as_deref() == Some("cache_refresh")
-                })
-            })
-        {
-            self.usage.wait_for_refresh(None);
-            return self.usage.repositories(&records, params.range);
-        }
-        Ok(report)
+        // Charge registry and cache work to the same foreground budget.
+        let deadline = params
+            .wait_for_refresh
+            .then(|| Instant::now() + cache::MAX_WAIT);
+        self.usage.repositories_until(
+            &self.registry.active_repository_roots()?,
+            params.range,
+            deadline,
+        )
     }
 
     pub fn repository(
@@ -391,7 +379,8 @@ impl UsageService {
         params: UsageRepositoryParams,
     ) -> Result<UsageRepository, ProtocolError> {
         let repository = self
-            .records()?
+            .registry
+            .active_repository_roots()?
             .into_iter()
             .find(|record| record.repository_id == params.repository_id)
             .ok_or_else(|| {
@@ -559,20 +548,32 @@ impl UsageService {
             None,
         )
     }
+}
 
-    fn records(&self) -> Result<Vec<RepositoryRecord>, ProtocolError> {
-        Ok(self
-            .registry
-            .list_repositories(false)?
-            .repositories
-            .into_iter()
-            .map(|repository| RepositoryRecord {
-                repository_id: repository.repository_id,
-                display_name: repository.display_name,
-                root_path: repository.root_path.into(),
-            })
-            .collect())
+// This identifier is only for coordinating the display interval of concurrent
+// ranges. Repository measurements still require their own exact display keys.
+fn collection_membership(
+    repositories: &[RepositoryRecord],
+    now_ms: u64,
+    revision: u64,
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut members = repositories.iter().collect::<Vec<_>>();
+    members.sort_unstable_by_key(|r| &r.repository_id);
+    let mut digest = sha2::Sha256::new();
+    digest.update(revision.to_le_bytes());
+    // The shortest list bucket is an hour. Never join a previous UTC bucket.
+    digest.update(usage_window(&UsageRange::Hours24, now_ms).0.to_le_bytes());
+    for member in members {
+        for field in [
+            member.repository_id.as_bytes(),
+            member.root_path.as_os_str().as_encoded_bytes(),
+        ] {
+            digest.update(field.len().to_le_bytes());
+            digest.update(field);
+        }
     }
+    digest.finalize().into()
 }
 
 impl CodexUsage {
@@ -600,30 +601,58 @@ impl CodexUsage {
         repositories: &[RepositoryRecord],
         range: UsageRange,
     ) -> Result<UsageRepositories, ProtocolError> {
+        self.repositories_until(repositories, range, None)
+    }
+
+    fn repositories_until(
+        &self,
+        repositories: &[RepositoryRecord],
+        range: UsageRange,
+        deadline: Option<Instant>,
+    ) -> Result<UsageRepositories, ProtocolError> {
         // Use the display cache from the first read through the last
         // continuation. A synchronous per-row rich preflight would repeat
         // completed work and could never warm more than the inner cache.
         let now_ms = self.now_ms()?;
         let (start, end, width, count) = usage_window(&range, now_ms);
         let rates = Arc::new(self.rate_cards()?);
-        let views = Arc::new(collector_api::intervals::CollectionViews::default());
-        let windows = repositories.iter().map(|repository| {
-            self.display_window(
-                repository,
-                range.clone(),
-                now_ms,
-                start,
-                end,
-                width * count as u64,
-                1,
-                true,
-                Projection::Collection(collector_api::intervals::CollectionRow::new(views.clone())),
-                rates.clone(),
-                None,
-            )
-        });
         let scope = format!("{}:{start}:rate-{}", range_name(&range), rates.revision);
-        let rows = self.cache.collection(&scope, windows);
+        let membership = collection_membership(repositories, now_ms, rates.revision);
+        let read = || {
+            let views = Arc::new(collector_api::intervals::CollectionViews::default());
+            let windows = repositories.iter().map(|repository| {
+                self.display_window(
+                    repository,
+                    range.clone(),
+                    now_ms,
+                    start,
+                    end,
+                    width * count as u64,
+                    1,
+                    true,
+                    Projection::Collection(collector_api::intervals::CollectionRow::new(
+                        views.clone(),
+                    )),
+                    rates.clone(),
+                    None,
+                )
+            });
+            self.cache.collection(&scope, membership, windows)
+        };
+        let mut rows = read();
+        // A producer publication backlog can survive a successful list
+        // read. Wait only for this list's actual queued or running work.
+        if let Some(deadline) = deadline
+            && Instant::now() < deadline
+            && rows.iter().any(|row| {
+                row.coverage.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.progress_stage.as_deref() == Some("cache_refresh")
+                })
+            })
+        {
+            self.cache.wait_for_collection(&scope, deadline);
+            rows = read();
+        }
         Ok(UsageRepositories {
             range,
             generated_at_ms: now_ms,
