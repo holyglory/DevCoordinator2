@@ -1,9 +1,12 @@
 //! Recognize a single reviewed pytest producer without evaluating Python.
 //! A syntactically plausible name alone never selects a tree for retirement.
 use super::protected_component;
+#[cfg(target_os = "linux")]
 use devcoordinator2_executor_protocol::CheckPlan;
+#[cfg(any(target_os = "linux", test))]
 use tree_sitter::{Node, Parser};
 
+#[cfg(target_os = "linux")]
 pub(super) fn suite(check: &CheckPlan) -> Option<&str> {
     let [python, module, pytest, target, rest @ ..] = check.command.as_deref()? else {
         return None;
@@ -71,6 +74,7 @@ pub(super) fn temp_prefix(name: &str) -> Option<&str> {
     .then_some(prefix)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn matches(name: &str, source: &[u8]) -> bool {
     let Some(prefix) = declared_prefix(source) else {
         return false;
@@ -79,6 +83,7 @@ pub(super) fn matches(name: &str, source: &[u8]) -> bool {
     name.starts_with("pytest-of-") || temp_prefix(name) == Some(prefix)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn declared_prefix(source: &[u8]) -> Option<&str> {
     let src = std::str::from_utf8(source).ok()?;
     let mut parser = Parser::new();
@@ -139,6 +144,7 @@ fn declared_prefix(source: &[u8]) -> Option<&str> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn literal_assignment<'a>(method: Node<'_>, src: &'a str) -> Option<&'a str> {
     let attr = method.parent()?;
     let call = attr.parent()?;

@@ -75,14 +75,18 @@ pub(super) fn uncertain_outcome(error: ProtocolError) -> ProtocolError {
 
 // Intake pressure and startup recovery can refuse before the daemon knows
 // the worktree ID. Keep the existing directory alive under the caller's own
-// permissions during that wait. O_PATH never opens a FIFO or device for I/O.
+// permissions during that wait. O_DIRECTORY rejects FIFOs and devices.
 // The daemon still performs registration, identity checks and authorization.
 fn requested_directory(params: &Value) -> Option<File> {
     let path = Path::new(params["path"].as_str()?);
     let directory = if path.is_dir() { path } else { path.parent()? };
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
     rustix::fs::open(
         directory,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        access | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()

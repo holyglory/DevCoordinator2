@@ -4,7 +4,6 @@
 use super::*;
 use crate::storage;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::FromRawFd;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Reader {
@@ -24,16 +23,20 @@ fn invalid() -> ProtocolError {
 fn metadata(path: &Path) -> Result<std::fs::Metadata, ProtocolError> {
     std::fs::metadata(path).map_err(|_| invalid())
 }
+#[cfg(target_os = "linux")]
 fn link(path: &Path) -> Result<PathBuf, ProtocolError> {
     std::fs::read_link(path).map_err(|_| invalid())
 }
+#[cfg(target_os = "linux")]
 fn read(path: &Path) -> Result<String, ProtocolError> {
     std::fs::read_to_string(path).map_err(|_| invalid())
 }
+#[cfg(target_os = "linux")]
 fn ident(path: &Path) -> Result<(u64, u64), ProtocolError> {
     let m = metadata(path)?;
     Ok((m.dev(), m.ino()))
 }
+#[cfg(target_os = "linux")]
 fn entries(path: &Path, limit: usize) -> Result<Vec<PathBuf>, ProtocolError> {
     let mut result = Vec::new();
     for entry in std::fs::read_dir(path).map_err(|_| invalid())? {
@@ -45,6 +48,20 @@ fn entries(path: &Path, limit: usize) -> Result<Vec<PathBuf>, ProtocolError> {
     Ok(result)
 }
 impl Reader {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn observe(
+        _: &api::RetainedCwdReader,
+        _: (u32, u32),
+        _: &Path,
+        _: &Path,
+        _: bool,
+    ) -> Result<Self, ProtocolError> {
+        Err(blocked(
+            "retained working directory inspection requires Linux",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn observe(
         request: &api::RetainedCwdReader,
         owner: (u32, u32),
@@ -52,6 +69,8 @@ impl Reader {
         new: &Path,
         moved: bool,
     ) -> Result<Self, ProtocolError> {
+        use std::os::fd::FromRawFd;
+
         if request.pid <= 1
             || request.pid == std::process::id()
             || request.watched_paths.len() > 32
@@ -59,9 +78,6 @@ impl Reader {
         {
             return Err(invalid());
         }
-        #[cfg(not(target_os = "linux"))]
-        return Err(invalid());
-        #[cfg(target_os = "linux")]
         let pidfd = {
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, request.pid, 0) };
             if fd < 0 {
@@ -203,7 +219,6 @@ impl Reader {
         if ids != expected {
             return Err(invalid());
         }
-        #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
             let mut item = libc::pollfd {
@@ -314,6 +329,11 @@ impl Readers {
         new: &'a Path,
         moved: bool,
     ) -> Result<BTreeMap<u32, &'a Path>, ProtocolError> {
+        if !cfg!(target_os = "linux") {
+            return Err(blocked(
+                "retained working directory inspection requires Linux",
+            ));
+        }
         let mut result = BTreeMap::new();
         match self {
             Self::Single(reader) => {

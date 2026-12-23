@@ -6,7 +6,9 @@ use super::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use devcoordinator2_api::agent_hub::{AgentState, Register, RegisterResult, Space};
 use devcoordinator2_api::{MAX_REQUEST_BYTES, True};
-use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags};
+#[cfg(target_os = "linux")]
+use rustix::fs::FlockOperation;
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -166,6 +168,14 @@ struct Destination<'a> {
 }
 
 impl<'a> Destination<'a> {
+    // Refuse before contacting the Hub if anonymous creation and linkat
+    // publication through /proc/self/fd are unavailable.
+    #[cfg(not(target_os = "linux"))]
+    fn prepare(_: &'a Path) -> Option<Self> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     fn prepare(path: &'a Path) -> Option<Self> {
         let dir = open_parent(path)?;
         fs::flock(&dir, FlockOperation::NonBlockingLockExclusive).ok()?;
@@ -225,11 +235,11 @@ impl<'a> Destination<'a> {
         self.same_parent()?;
         let published =
             fs::statat(&self.dir, self.path.file_name()?, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        let original = self.file.metadata().ok()?;
+        let original = fs::fstat(&self.file).ok()?;
         (self.valid_file(1)
-            && published.st_dev == original.dev()
-            && published.st_ino == original.ino())
-        .then_some(())
+            && published.st_dev == original.st_dev
+            && published.st_ino == original.st_ino)
+            .then_some(())
     }
 }
 

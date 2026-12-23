@@ -1,19 +1,26 @@
 //! Exercise the real CLI against a disposable Unix socket. The fake Hub
 //! issues distinctive inert values. No live registration is performed.
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use devcoordinator2_api::RequestEnvelope;
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Output, Stdio};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
+#[cfg(target_os = "linux")]
+use {
+    base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD},
+    devcoordinator2_api::RequestEnvelope,
+    std::os::unix::fs::MetadataExt,
+    tokio::io::{AsyncBufReadExt, BufReader},
+};
 
 const SAVED: &[u8] = b"{\"status\":\"profile_saved\"}\n";
 const INVALID: &[u8] = b"{\"status\":\"registration_not_sent\"}\n";
+#[cfg(target_os = "linux")]
 const UNKNOWN: &[u8] = b"{\"status\":\"registration_unconfirmed\"}\n";
+#[cfg(target_os = "linux")]
 const ID: &str = "a0000000012345678";
 const MARKER: &str = "never-echo-this-private-marker";
 
@@ -64,6 +71,7 @@ fn input(callback: bool) -> Value {
     value
 }
 
+#[cfg(target_os = "linux")]
 async fn accept(listener: &UnixListener, callback: bool) -> (tokio::net::UnixStream, Value) {
     let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(8), listener.accept())
         .await
@@ -92,12 +100,32 @@ async fn accept(listener: &UnixListener, callback: bool) -> (tokio::net::UnixStr
     (stream.into_inner(), response)
 }
 
+#[cfg(target_os = "linux")]
 async fn respond(mut stream: tokio::net::UnixStream, bytes: &[u8], child: Child) -> Output {
     let _ = stream.write_all(bytes).await;
     drop(stream);
     child.wait_with_output().await.unwrap()
 }
 
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn unsupported_private_profile_creation_never_contacts_the_hub() {
+    let (root, path, listener) = fixture();
+    let dir = path.parent().unwrap().canonicalize().unwrap();
+    for callback in [false, true] {
+        let child = start(
+            root.path(),
+            &dir.join("identity.json"),
+            input(callback).to_string().as_bytes(),
+        )
+        .await;
+        assert_result(child.wait_with_output().await.unwrap(), INVALID);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_no_request(&listener).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn private_profiles_are_owner_only_atomic_and_never_echo_registration_fields() {
     for callback in [false, true] {
@@ -184,6 +212,7 @@ async fn invalid_input_or_unsafe_profile_never_sends_registration() {
     assert_no_request(&listener).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn failed_private_write_keeps_the_directory_empty_and_the_result_uncertain() {
     let (root, path, listener) = fixture();
@@ -221,6 +250,7 @@ async fn failed_private_write_keeps_the_directory_empty_and_the_result_uncertain
     assert_no_request(&listener).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn unconfirmed_registration_never_retries_or_leaks_and_never_clobbers_a_race() {
     let (root, path, listener) = fixture();

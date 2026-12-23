@@ -28,6 +28,17 @@ accepts platform path aliases such as macOS `/var` → `/private/var` without
 weakening containment.
 Repository commands remain argv arrays; the executor never invokes a shell.
 
+The macOS validation job builds the control, tooling and executor packages
+with `devcoordinator2-tooling/selftest-fixtures`. Check those packages together
+when changing native code. A worker-only build does not compile them.
+Using a cross compiler checks the target build. Run the skill tests on the
+target host to verify runtime behavior.
+
+The Linux service uses kernel checks for log retention, scratch removal,
+checkout moves and canonical source handoff. Clients on other systems refuse
+operations that require these checks. Automatic Telegram workspace setup and
+private Hub profile publication also require Linux on the service host.
+
 The control plane can request bounded content-free evidence without
 retaining a second hashing implementation:
 

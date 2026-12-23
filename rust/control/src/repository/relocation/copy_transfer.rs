@@ -10,8 +10,46 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
+#[cfg(target_os = "linux")]
 pub(super) mod safety;
 pub(super) mod tree;
+
+// Neither a partial process inventory nor a path-only mount check can
+// establish that the original copy is safe to retire.
+#[cfg(not(target_os = "linux"))]
+pub(super) mod safety {
+    use super::*;
+
+    pub(in super::super) fn check_checkout_mount_aliases(
+        _: &str,
+        _: &Path,
+        _: &Path,
+        _: &Path,
+        _: Option<Instant>,
+        _: impl Fn() -> Result<(), ProtocolError>,
+    ) -> Result<(), ProtocolError> {
+        Err(blocked("checkout mount inspection requires Linux"))
+    }
+
+    pub(super) fn ensure(_: &[PathBuf], _: &[&tree::Manifest]) -> Result<(), ProtocolError> {
+        Err(blocked(
+            "verified copy process and mount inspection requires Linux",
+        ))
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn ensure_terminal_ipc_mounts(_: &Path) -> Result<(), ProtocolError> {
+        Err(blocked("terminal IPC mount inspection requires Linux"))
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn ensure_terminal_ipc_mounts_until(
+        _: &Path,
+        _: Instant,
+    ) -> Result<(), ProtocolError> {
+        Err(blocked("terminal IPC mount inspection requires Linux"))
+    }
+}
 
 #[cfg(test)]
 pub(super) mod test_fault;
@@ -61,6 +99,9 @@ fn fail(message: &str) -> ProtocolError {
 }
 
 fn root_only() -> Result<(), ProtocolError> {
+    if !cfg!(target_os = "linux") {
+        return Err(fail("verified copy custody requires Linux"));
+    }
     if unsafe { libc::geteuid() } != 0 {
         return Err(fail("verified copy custody requires the root Coordinator"));
     }
@@ -1198,6 +1239,12 @@ pub(super) fn discard_unused(old: &Path, proof: &Proof) -> Result<(), ProtocolEr
     cleanup_directories(vec![(path, proof.evidence.clone(), "source")], &proof.id)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn cleanup_directories(_: Vec<(PathBuf, String, &str)>, _: &str) -> Result<(), ProtocolError> {
+    Err(fail("verified copy custody cleanup requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 fn cleanup_directories(
     directories: Vec<(PathBuf, String, &str)>,
     id: &str,

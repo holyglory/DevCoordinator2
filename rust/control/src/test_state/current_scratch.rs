@@ -3,25 +3,33 @@
 pub(crate) mod producer_tree;
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::MetadataExt;
 
-use devcoordinator2_api::params::{
-    AgedCurrentScratchFile, RetireAgedCurrentScratch, ScratchDirectoryIdentity,
-};
+use super::{Path, TestStateError, validate_atom, validate_run_id};
+use devcoordinator2_api::params::{AgedCurrentScratchFile, RetireAgedCurrentScratch};
 use devcoordinator2_api::results::{
     AgedCurrentScratchFile as FileResult, AgedCurrentScratchStatus as Status,
 };
-use rustix::fs::{FileType, RenameFlags, Stat};
-use rustix::io::Errno;
 
-use super::{
-    AtFlags, File, FlockOperation, Mode, OFlags, Path, SUMMARY_FILE, TestStateError, TestStatus,
-    TestSummary, create_directory, errno, filesystem, open_chain, open_child,
-    open_worktree_if_present, read_json_bytes, unix_fs, validate_atom, validate_run_id,
-    validate_summary,
+#[cfg(target_os = "linux")]
+use {
+    super::{
+        AtFlags, FlockOperation, Mode, OFlags, SUMMARY_FILE, TestStatus, TestSummary, filesystem,
+        open_chain, open_worktree_if_present, read_json_bytes, validate_summary,
+    },
+    devcoordinator2_api::params::ScratchDirectoryIdentity,
+    rustix::fs::{FileType, Stat},
+    rustix::io::Errno,
+    std::os::unix::fs::MetadataExt,
+};
+#[cfg(any(target_os = "linux", test))]
+use {
+    super::{File, create_directory, errno, open_child, unix_fs},
+    rustix::fs::RenameFlags,
 };
 
+#[cfg(target_os = "linux")]
 const TEST_STATE: &[&str] = &[".devcoordinator", "test"];
+#[cfg(target_os = "linux")]
 const CURRENT: &[&str] = &[".devcoordinator", "test", "current"];
 
 pub(crate) fn validate(request: &RetireAgedCurrentScratch) -> Result<(), TestStateError> {
@@ -109,6 +117,20 @@ pub(crate) fn selection_status(
     )
 }
 
+// Keep validation and per-item receipts available without staging anything
+// where the native identity and mount checks cannot be performed.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn retire(
+    request: &RetireAgedCurrentScratch,
+    _: u32,
+    _: u64,
+    _: Option<&producer_tree::Assessment>,
+    _: impl Fn() -> bool,
+) -> Result<(Vec<FileResult>, Option<String>), TestStateError> {
+    Ok(selection_status(request, Status::Unsupported))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn retire(
     request: &RetireAgedCurrentScratch,
     owner_uid: u32,
@@ -290,6 +312,7 @@ pub(crate) fn retire(
     Ok((statuses, recovery_directory))
 }
 
+#[cfg(target_os = "linux")]
 fn output_parent(
     scratch: &File,
     components: &[&str],
@@ -342,6 +365,7 @@ fn protected_component(name: &str) -> bool {
         || !HostBackend::ignored_review_path_allowed(Path::new(stem))
 }
 
+#[cfg(target_os = "linux")]
 fn is_output(name: &str) -> bool {
     let extension = name
         .rsplit_once('.')
@@ -370,6 +394,7 @@ fn is_output(name: &str) -> bool {
         })
 }
 
+#[cfg(target_os = "linux")]
 fn lock_run_if_present(
     root: &File,
     run_id: &str,
@@ -400,6 +425,7 @@ fn lock_run_if_present(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn retire_file(
     parent: &File,
     name: &str,
@@ -434,11 +460,13 @@ fn retire_file(
     Ok(Status::Retired)
 }
 
+#[cfg(target_os = "linux")]
 fn stat(parent: &File, name: &str) -> Result<Stat, TestStateError> {
     unix_fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| errno("inspect governed scratch identity", error))
 }
 
+#[cfg(target_os = "linux")]
 fn stat_key(st: &Stat) -> (u64, u64, i64, i64, u64, i64, u64) {
     (
         st.st_dev,
@@ -451,12 +479,14 @@ fn stat_key(st: &Stat) -> (u64, u64, i64, i64, u64, i64, u64) {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn regular_owned(st: &Stat, owner_uid: u32) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
         && st.st_uid == owner_uid
         && st.st_nlink == 1
 }
 
+#[cfg(target_os = "linux")]
 fn directory_key(directory: &File) -> Result<(u64, u64, u32), TestStateError> {
     let metadata = directory
         .metadata()
@@ -464,6 +494,7 @@ fn directory_key(directory: &File) -> Result<(u64, u64, u32), TestStateError> {
     Ok((metadata.dev(), metadata.ino(), metadata.uid()))
 }
 
+#[cfg(target_os = "linux")]
 fn matches_directory(
     file: &File,
     identity: &ScratchDirectoryIdentity,
@@ -472,6 +503,7 @@ fn matches_directory(
     Ok(directory_key(file)? == (identity.device, identity.inode, owner_uid))
 }
 
+#[cfg(target_os = "linux")]
 fn nanos(seconds: i64, remainder: u64) -> Option<u64> {
     u64::try_from(seconds)
         .ok()?

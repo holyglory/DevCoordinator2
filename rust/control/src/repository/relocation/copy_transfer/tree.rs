@@ -1,15 +1,20 @@
 //! Complete private transfer evidence. Native identities bind retirement;
 //! logical digests compare independent filesystems without trusting inodes.
 use super::*;
+#[cfg(target_os = "linux")]
 use rustix::fs::{self as unix, AtFlags, Dir, Mode, OFlags};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsString};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    io::Read,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Entry {
@@ -31,6 +36,7 @@ pub(super) struct Manifest {
     pub entries: Vec<Entry>,
 }
 
+#[cfg(target_os = "linux")]
 struct Budget {
     entries: u64,
     bytes: u64,
@@ -38,6 +44,7 @@ struct Budget {
     contents: bool,
 }
 
+#[cfg(target_os = "linux")]
 fn flags(directory: bool) -> OFlags {
     let mut flags =
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOATIME;
@@ -47,6 +54,7 @@ fn flags(directory: bool) -> OFlags {
     flags
 }
 
+#[cfg(target_os = "linux")]
 fn open_root(path: &Path) -> Result<File, ProtocolError> {
     let root = crate::storage::fs::open_directory(path)?;
     unix::openat(&root, ".", flags(true), Mode::empty())
@@ -54,6 +62,7 @@ fn open_root(path: &Path) -> Result<File, ProtocolError> {
         .map_err(|_| blocked("copy source cannot be opened without following links"))
 }
 
+#[cfg(target_os = "linux")]
 fn names(directory: &File) -> Result<Vec<OsString>, ProtocolError> {
     let mut names = Vec::new();
     for entry in Dir::read_from(directory).map_err(|_| blocked("copy directory cannot be read"))? {
@@ -70,6 +79,7 @@ fn names(directory: &File) -> Result<Vec<OsString>, ProtocolError> {
     Ok(names)
 }
 
+#[cfg(target_os = "linux")]
 fn native_identity(file: &File) -> Result<String, ProtocolError> {
     let metadata = file
         .metadata()
@@ -82,6 +92,15 @@ fn native_identity(file: &File) -> Result<String, ProtocolError> {
     ))
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn attributes(
+    _: &File,
+    _: Option<(&File, &std::ffi::OsStr)>,
+) -> Result<Vec<(Vec<u8>, String)>, ProtocolError> {
+    Err(blocked("verified copy attribute inspection requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn attributes(
     file: &File,
     symlink: Option<(&File, &std::ffi::OsStr)>,
@@ -149,6 +168,7 @@ pub(crate) fn attributes(
     Ok(result)
 }
 
+#[cfg(target_os = "linux")]
 fn stable(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
@@ -163,6 +183,7 @@ fn stable(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
         && before.ctime_nsec() == after.ctime_nsec()
 }
 
+#[cfg(target_os = "linux")]
 fn inspect(
     file: &File,
     relative: &Path,
@@ -238,6 +259,7 @@ fn inspect(
     })
 }
 
+#[cfg(target_os = "linux")]
 fn walk(
     directory: &File,
     relative: &Path,
@@ -345,6 +367,12 @@ pub(super) fn observe_metadata(path: &Path) -> Result<Manifest, ProtocolError> {
     observe_with(path, false, false)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn synchronize(_: &Path) -> Result<(), ProtocolError> {
+    Err(blocked("verified copy synchronization requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn synchronize(path: &Path) -> Result<(), ProtocolError> {
     fn visit(directory: &File, depth: usize, remaining: &mut u64) -> Result<(), ProtocolError> {
         if depth > 128 {
@@ -395,6 +423,12 @@ pub(super) fn synchronize(path: &Path) -> Result<(), ProtocolError> {
     visit(&open_root(path)?, 0, &mut 1_000_000)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn observe_with(_: &Path, _: bool, _: bool) -> Result<Manifest, ProtocolError> {
+    Err(blocked("verified copy inspection requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 fn observe_with(path: &Path, contents: bool, git: bool) -> Result<Manifest, ProtocolError> {
     let root = open_root(path)?;
     let device = root
@@ -446,6 +480,15 @@ fn observe_with(path: &Path, contents: bool, git: bool) -> Result<Manifest, Prot
 }
 
 impl Manifest {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn directory_identities(
+        &self,
+        _: &Path,
+    ) -> Result<crate::storage::lifecycle::DirectoryIdentities, ProtocolError> {
+        Err(blocked("verified copy directory inspection requires Linux"))
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn directory_identities(
         &self,
         root: &Path,
@@ -484,6 +527,7 @@ impl Manifest {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn objects(&self) -> Result<BTreeSet<(u64, u64)>, ProtocolError> {
         self.entries
             .iter()
@@ -548,6 +592,7 @@ impl Manifest {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn parent_below(root: &File, relative: &Path) -> Result<Option<File>, ProtocolError> {
     let mut current = root
         .try_clone()
@@ -565,6 +610,12 @@ fn parent_below(root: &File, relative: &Path) -> Result<Option<File>, ProtocolEr
     Ok(Some(current))
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn retire(_: &Path, _: &Manifest) -> Result<(), ProtocolError> {
+    Err(blocked("verified copy retirement requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn retire(path: &Path, expected: &Manifest) -> Result<(), ProtocolError> {
     let root = open_root(path)?;
     let root_identity = native_identity(&root)?;

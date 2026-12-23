@@ -205,6 +205,7 @@ impl ExitChecks {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn scan<T>(
         &mut self,
         inspect: impl FnOnce(&mut ProcessScan<'_>) -> Result<T, ProtocolError>,
@@ -212,6 +213,7 @@ impl ExitChecks {
         self.scan_as(std::convert::identity, inspect)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn scan_as<T>(
         &mut self,
         incomplete: impl Fn(ProtocolError) -> ProtocolError,

@@ -8,6 +8,7 @@ use devcoordinator2_api::{
 };
 use std::{collections::BTreeMap, path::Path};
 
+#[cfg(target_os = "linux")]
 const RESERVE_BYTES: u64 = 2_000_000_000_000;
 
 fn diagnostic_code(value: &str) -> bool {
@@ -18,6 +19,7 @@ fn diagnostic_code(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+#[cfg(target_os = "linux")]
 fn classify(capacity: u64, used: u64, available: u64) -> Pressure {
     let percent = u128::from(used) * 100;
     let size = u128::from(capacity);

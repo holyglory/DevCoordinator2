@@ -2,6 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -519,12 +520,10 @@ async fn unsafe_local_inputs_are_refused_before_any_rpc() {
     std::fs::write(dir.path().join("private-params"), params().to_string()).unwrap();
     std::os::unix::fs::symlink("private-params", dir.path().join("private-params-link")).unwrap();
     std::os::unix::fs::symlink(".", dir.path().join("private-parent")).unwrap();
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        dir.path().join("private-pipe"),
-        rustix::fs::Mode::RUSR,
-    )
-    .unwrap();
+    let pipe =
+        std::ffi::CString::new(dir.path().join("private-pipe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name is NUL terminated and lives through this call.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o400) }, 0);
     let no_rpc = |_| -> Option<ResponseEnvelope> { panic!("unexpected upload") };
     for bad in [
         json!({"path":"."}),

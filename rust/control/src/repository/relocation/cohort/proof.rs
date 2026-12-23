@@ -44,7 +44,10 @@ impl Plan {
         }
         Ok((actual, historical))
     }
+}
 
+#[cfg(target_os = "linux")]
+impl Plan {
     pub(in crate::repository::relocation) fn hash_inputs(
         &self,
         source: &Path,

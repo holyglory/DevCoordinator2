@@ -1,12 +1,15 @@
 //! A reviewed terminal pytest temporary directory can include complete generated test cases.
 //! The evidence decision binds the whole directory and the native producing run before staging.
+#[cfg(target_os = "linux")]
 mod manifest;
 mod producer;
 
 use super::*;
 use crate::database::{Database, DatabaseError, OptionalExtension, params};
+#[cfg(target_os = "linux")]
 use crate::test_state::TestRunStore;
 use devcoordinator2_api::{ProtocolError, results::RegisteredRepository};
+#[cfg(target_os = "linux")]
 use devcoordinator2_executor_protocol::{ExecutionPlan, ExecutionReport, LeafStatus, RunStatus};
 use serde::Deserialize;
 
@@ -120,6 +123,7 @@ pub(crate) fn assessment(
         .map_err(crate::storage::db_error)
 }
 
+#[cfg(target_os = "linux")]
 fn source_matches(
     review: &Assessment,
     request: &RetireAgedCurrentScratch,
@@ -202,6 +206,7 @@ fn source_matches(
     }) && matching.next().is_none())
 }
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retire(
     review: &Assessment,
@@ -302,6 +307,7 @@ pub(super) fn retire(
     Ok((mutation.unwrap_or(Status::Unverified), recovery))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn stage_reviewed(
     scratch: &File,
     name: &str,
