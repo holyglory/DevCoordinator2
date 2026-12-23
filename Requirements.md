@@ -672,13 +672,13 @@ not contradict them.
 
 ## Event notifications (REQ-EVENT)
 
-- **REQ-EVENT-01** (2026-09-04, done): `event.wait` is one generated protocol-v2
-  operation exposed by CLI and MCP. One request contains 1..32 filters for
+- **REQ-EVENT-01** (2026-09-04, done) The CLI and MCP expose the same
+  protocol 3 operation, `event.wait`. One request contains 1..32 filters for
   test, deployment, planning, health, feedback, or other owned changes, one
   monotonic cursor, and a 1..100 result limit. Every filter has a unique safe
   identifier plus optional exact kinds, repository/deployment scopes, and RFC
   3339 deadline.
-- **REQ-EVENT-02** (2026-09-04, done): One durable schema-16 SQLite journal
+- **REQ-EVENT-02** (2026-09-04, done) One durable PostgreSQL journal
   allocates increasing global cursors and retains exactly the newest 1,024
   bounded typed events. Duplicate source identities reuse their cursor;
   occurrence timestamps never reorder delivery. A cursor below the retained
@@ -1024,15 +1024,15 @@ not contradict them.
 - **REQ-ACCESS-04**: Local agent calls via the Unix socket are independent
   of public deployment grants; the kernel peer UID is the caller identity
   and request bodies cannot assert identity (P1, in scope).
-- **REQ-ACCESS-05**: Agents running under a sandbox that denies socket
-  syscalls can use the same protocol-2 CLI and MCP workflow without owner
+- **REQ-ACCESS-05** Agents running under a sandbox that denies socket
+  syscalls can use the same protocol 3 CLI and MCP workflow without owner
   intervention. On client-side `EPERM` only, the client uses the daemon-owned
   bounded file bridge. The daemon derives caller UID/GID from the private
   request file owner, validates the same envelope and operation schemas, and
   publishes a private response file. No TCP listener, public proxy, second
-  scheduler, or alternate authorization model is introduced. Interrupted
-  bridge processing returns a bounded re-query error rather than replaying an
-  accepted mutation.
+  scheduler, or alternate authorization model is introduced. If bridge
+  processing stops before the reply, the caller receives a bounded error
+  and follows REQ-REL-07.
 
 ## Planning, completion ledger, and decisions (REQ-PLAN, Schemas 8, 11, and 13)
 
@@ -1078,10 +1078,10 @@ not contradict them.
 - **REQ-PLAN-08** (S8, done): Owner feedback from previews enters the same
   ledger as `user_feedback` tasks; the independent bug store remains
   coordinator-defect intake only.
-- **REQ-PLAN-09** (S8, done): Every decision ever recorded is full-text
-  searchable (SQLite FTS5 over title, body, technical note, ref) by both
-  the owner and agents; FTS5 absence is a refused start, not a silent
-  degrade.
+- **REQ-PLAN-09** (S8, done) The owner and agents can find every recorded
+  decision using PostgreSQL full-text search across the title, body,
+  technical note and reference. The required search schema must be
+  available at startup.
 - **REQ-PLAN-10** (S8): `DecisionHistory.md` is retired in favor of the
   database: `devcoordinator2-tooling decision import` imports the existing entries with
   their `DC2-…` refs preserved, after which the file is a pointer stub and
@@ -1108,20 +1108,24 @@ not contradict them.
   from the last valid atomic route document.
 - **REQ-REL-03** (P6, done): Bug intake works while the daemon, database, or edge
   is unavailable (independent store, open records only).
-- **REQ-REL-04** (P1, in scope): Durable state uses atomic file replacement
-  and SQLite transactions; test/metric histories are disposable and their
-  loss never affects deployments, routes, users, grants, or persistent
-  data.
+- **REQ-REL-04** (P1, in scope) Durable state uses atomic file replacement
+  and PostgreSQL transactions. Losing disposable test or metric histories
+  must leave deployments, routes, users, grants and persistent data intact.
 - **REQ-REL-05** (P1, in scope): All subprocesses are argv arrays; no
   caller-authored shell strings anywhere.
 - **REQ-REL-06** (P1, in scope): One shared protocol and result schema
   across CLI, MCP, and Console; model-facing responses stay small and
   reference files for detail.
-- **REQ-REL-07** (2026-08-28, done): A lost client reply never cancels an
-  accepted deployment mutation; callers re-query observable status. HTTP/TCP
-  readiness aborts promptly when the underlying unit or container becomes
-  irrecoverably terminal after its restart policy, while recoverable restarts
-  retain the configured readiness window.
+- **REQ-REL-07** (2026-08-28, done) Losing a reply never cancels an
+  accepted deployment change. If a socket or bridge returns zero bytes,
+  the CLI and MCP report `daemon_unavailable`. Callers may repeat an
+  ordinary read after recovery or reconnect a passive wait with its
+  original identity. For a submitted write or a checkout removal receipt,
+  inspect the original operation before taking further action. A missing
+  reply alone never triggers a replay. Clients still reject malformed,
+  oversized, mismatched and unsupported replies. HTTP/TCP readiness
+  aborts promptly when a unit or container exhausts its restart policy.
+  Recoverable restarts retain the configured readiness window.
 - **REQ-REL-08** (P1, in scope): Coordinator recovery selects an explicit
   in-progress transaction, preserves the edge last-known-good route while
   state is reconciled, and does not report recovery complete until database,
