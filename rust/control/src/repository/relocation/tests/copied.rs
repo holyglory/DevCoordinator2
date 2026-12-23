@@ -3,6 +3,7 @@ use super::super::copy_transfer::test_fault;
 use super::*;
 
 const PHASE_INTERRUPTION: &str = "injected copy interruption after durable phase";
+#[cfg(target_os = "linux")]
 const UNLINK_INTERRUPTION: &str = "injected copy interruption after synchronized unlink";
 const ACTION_INTERRUPTION: &str = "injected copy interruption after synchronized native action";
 
@@ -66,6 +67,7 @@ impl CopyWorld {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_copy_preserves_dirty_ignored_links_metadata_and_permanent_ids() {
@@ -219,6 +221,7 @@ fn real_copy_can_cancel_before_copying_and_retires_only_its_evidence() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_copy_recovers_after_target_custody_and_partial_original_retirement() {
@@ -254,6 +257,7 @@ fn real_copy_recovers_after_target_custody_and_partial_original_retirement() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_copy_rehashes_a_protected_target_before_resuming_any_source_unlink() {
@@ -374,7 +378,7 @@ fn real_copy_refuses_external_hardlinks_before_accepting_a_plan() {
     let scratch = world.old.join(".devcoordinator/test/current/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
     let fifo = scratch.join("clr-debug-pipe-123-456-in");
-    let encoded = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let encoded = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o700) }, 0);
     let error = world
         .registry
@@ -641,6 +645,7 @@ fn real_copy_native_action_and_journal_gaps_are_idempotently_recovered() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_copy_rejects_metadata_acl_or_attribute_drift_without_retiring_original() {

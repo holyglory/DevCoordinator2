@@ -111,6 +111,7 @@ fn installer_pin_preserves_unregistered_role_and_refuses_same_path_same_commit_r
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn offline_handoff_requires_daemon_quiescence_and_online_canonical_move_stays_blocked() {

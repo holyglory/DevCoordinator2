@@ -12,6 +12,7 @@ mod draft_journey;
 mod installer;
 mod inventory_budget;
 mod legacy_process;
+#[cfg(target_os = "linux")]
 mod mounted;
 mod mounted_compose;
 
@@ -740,6 +741,7 @@ fn real_native_inventory_never_allows_an_incomplete_nonroot_scan() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_git_dirty_primary_move_commits_with_the_same_registry_and_history_identity() {

@@ -100,6 +100,7 @@ fn run_with_clock(world: &World, nested: &Path, clock: std::sync::Arc<dyn crate:
     drop(lifecycle);
 }
 
+#[cfg(target_os = "linux")]
 fn retain_terminal_run(world: &World, nested: &Path) -> RegisteredRepository {
     let registered = world.add_linked(nested);
     write_owned(
@@ -181,6 +182,7 @@ fn retain_terminal_run(world: &World, nested: &Path) -> RegisteredRepository {
     registered
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "root native Git/PostgreSQL/systemd; terminal retained history inside a real parent move"]
 fn real_parent_move_preserves_uninspected_terminal_history_without_inventing_a_checkout() {
@@ -582,6 +584,7 @@ fn real_parent_move_preserves_uninspected_terminal_history_without_inventing_a_c
     }).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "root native Git/PostgreSQL; unrelated external non-Git historical data remains outside a parent move"]
 fn real_parent_move_leaves_external_uninspected_ordinary_data_unclassified_and_unchanged() {

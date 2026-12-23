@@ -1,5 +1,4 @@
 use super::*;
-use rustix::fs::{CWD, Mode, mkfifoat};
 use serde_json::json;
 use std::os::unix::fs::symlink;
 
@@ -166,7 +165,9 @@ fn accounting_preserves_bare_stores_without_native_execution_or_cleanup() {
     let store = &retained[0].2;
     for (blocked, key) in [(path, "copy-size"), (store.as_path(), "store-size")] {
         let pipe = blocked.join("active.pipe");
-        mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: name is NUL-terminated and lives through this call in the private fixture.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         drain(&service, &project, key);
         let status = service.status(reference(&project), &caller()).unwrap();
         let row = &status.bare_worktrees[0];
