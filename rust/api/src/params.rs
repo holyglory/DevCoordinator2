@@ -980,6 +980,11 @@ macro_rules! deployment_params {
 }
 
 deployment_params!(DeploymentReference {});
+deployment_params!(DeploymentStatus {
+    /// Read live runtime and generation identity without checking source freshness.
+    #[serde(default)]
+    pub runtime_only: bool,
+});
 deployment_params!(DeploymentPreflight {
     #[serde(default)]
     pub candidate: Option<DeploymentCandidateSource>,
@@ -995,6 +1000,8 @@ pub enum DeploymentWaitState {
     Applied,
     #[default]
     Ready,
+    /// A definitive comparison, including changes since apply.
+    SourceChecked,
     SourceCurrent,
     RouteAcknowledged,
 }

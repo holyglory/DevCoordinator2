@@ -50767,7 +50767,7 @@
           }
         ]
       },
-      "description": "Show one deployment.",
+      "description": "Show live state with a bounded source check. Use runtime_only for startup or deployment.wait with source_checked for a full comparison.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -50792,9 +50792,14 @@
               "string",
               "null"
             ]
+          },
+          "runtime_only": {
+            "default": false,
+            "description": "Read live runtime and generation identity without checking source freshness.",
+            "type": "boolean"
           }
         },
-        "title": "DeploymentReference",
+        "title": "DeploymentStatus",
         "type": "object"
       },
       "mcpExcludedReason": null,
@@ -50824,9 +50829,14 @@
                   "string",
                   "null"
                 ]
+              },
+              "runtime_only": {
+                "default": false,
+                "description": "Read live runtime and generation identity without checking source freshness.",
+                "type": "boolean"
               }
             },
-            "title": "DeploymentReference",
+            "title": "DeploymentStatus",
             "type": "object"
           },
           "name": "deployment_status",
@@ -51120,6 +51130,16 @@
                   }
                 ]
               },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -51274,6 +51294,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }
@@ -51485,13 +51515,22 @@
       "inputSchema": {
         "$defs": {
           "DeploymentWaitState": {
-            "enum": [
-              "applied",
-              "ready",
-              "source_current",
-              "route_acknowledged"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "applied",
+                  "ready",
+                  "source_current",
+                  "route_acknowledged"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "source_checked",
+                "description": "A definitive comparison, including changes since apply.",
+                "type": "string"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -51538,13 +51577,22 @@
           "inputSchema": {
             "$defs": {
               "DeploymentWaitState": {
-                "enum": [
-                  "applied",
-                  "ready",
-                  "source_current",
-                  "route_acknowledged"
-                ],
-                "type": "string"
+                "oneOf": [
+                  {
+                    "enum": [
+                      "applied",
+                      "ready",
+                      "source_current",
+                      "route_acknowledged"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "const": "source_checked",
+                    "description": "A definitive comparison, including changes since apply.",
+                    "type": "string"
+                  }
+                ]
               }
             },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -51870,6 +51918,16 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
                   },
                   {
                     "type": "null"
@@ -52210,6 +52268,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }
@@ -52952,6 +53020,16 @@
                   }
                 ]
               },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -53106,6 +53184,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }
@@ -53666,6 +53754,16 @@
                   }
                 ]
               },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -53820,6 +53918,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }
@@ -54394,6 +54502,16 @@
                   }
                 ]
               },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -54548,6 +54666,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }
@@ -55122,6 +55250,16 @@
                   }
                 ]
               },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -55276,6 +55414,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }
@@ -55850,6 +55998,16 @@
                   }
                 ]
               },
+              "source_check_limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCheckLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -56004,6 +56162,16 @@
               "binding_mismatch",
               "port_ownership_unverified",
               "listener_unreachable"
+            ],
+            "type": "string"
+          },
+          "SourceCheckLimit": {
+            "description": "Why an observation returned runtime identity without a source result.",
+            "enum": [
+              "skipped",
+              "timed_out",
+              "busy",
+              "deployment_changed"
             ],
             "type": "string"
           }

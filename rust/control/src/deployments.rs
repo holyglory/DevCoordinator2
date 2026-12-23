@@ -5,6 +5,7 @@ mod retirement;
 mod routing_recovery;
 mod site_recovery;
 pub(crate) mod source_rebind;
+mod status;
 mod wait;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -91,6 +92,7 @@ pub struct Deployments {
     clock: Arc<dyn Clock>,
     port_availability: Arc<dyn crate::ports::PortAvailability>,
     busy: Arc<MutationLocks>,
+    source_checks: status::SourceChecks,
     finite_operations: crate::deployment_cancellation::FiniteOperations,
     routes: RouteFilePublisher,
     startup_routes: Arc<Mutex<site_recovery::StartupRoutes>>,
@@ -305,6 +307,7 @@ impl Deployments {
             clock,
             port_availability,
             busy: Arc::new(MutationLocks::default()),
+            source_checks: status::SourceChecks::default(),
             finite_operations: crate::deployment_cancellation::FiniteOperations::default(),
             routes,
             startup_routes,
@@ -667,84 +670,6 @@ impl Deployments {
         })
     }
 
-    pub fn status(
-        &self,
-        path: Option<&str>,
-        name: Option<&str>,
-        deployment_id: Option<&str>,
-        caller: &Caller,
-    ) -> Result<DeploymentStatus, ProtocolError> {
-        if let Some(deployment_id) = deployment_id
-            && self.store.observed_exists(deployment_id)?
-        {
-            return self
-                .store
-                .observed_status(deployment_id)?
-                .ok_or_else(|| not_found(deployment_id));
-        }
-        // Only explicit candidate receipts have this durable comparison binding.
-        // Ordinary and historical deployments still track their declared source.
-        if let Some(id) = deployment_id
-            && let Some(row) = self.store.get(id)?
-            && let Some(generation) = row.current_generation
-            && let Some(origin) = self.store.generation_origin(id, generation)?
-        {
-            let specification = stored_deployment_specification(&row)?;
-            let mut status = self.managed_status(&ResolvedDeployment {
-                row: row.clone(),
-                specification,
-            })?;
-            match self.origin_target(&row, &origin, caller) {
-                Ok(target) => self.refresh_readiness(&target, &mut status)?,
-                Err(error) => {
-                    if let Some(readiness) = &mut status.readiness {
-                        readiness.ready = false;
-                        readiness.pending_apply = None;
-                        readiness.source_state = "unknown".into();
-                        readiness.blockers.push(devcoordinator2_api::results::DeploymentBlocker {
-                            component: String::new(), code: error.code, file: None,
-                            message: "recorded candidate source origin cannot be verified; no substitute checkout was selected".into(),
-                        });
-                    }
-                }
-            }
-            return Ok(status);
-        }
-        // An exact ID still identifies its applied runtime when the original
-        // checkout or declaration has disappeared. Keep its readiness unknown.
-        let resolved = match self.resolve(path, name, deployment_id, caller) {
-            Ok(resolved) => resolved,
-            Err(error) if error.code == ErrorCode::RepositoryConfigInvalid => {
-                let Some(id) = deployment_id else {
-                    return Err(error);
-                };
-                let Some(row) = self.store.get(id)? else {
-                    return Err(error);
-                };
-                let specification = stored_deployment_specification(&row)?;
-                let mut status = self.managed_status(&ResolvedDeployment { row, specification })?;
-                Self::mark_source_unavailable(&mut status, error);
-                return Ok(status);
-            }
-            Err(error) => return Err(error),
-        };
-        if deployment_id.is_none()
-            && let Some(number) = resolved.row.current_generation
-            && self
-                .store
-                .generation_origin(&resolved.row.deployment_id, number)?
-                .is_some()
-        {
-            return self.status(None, None, Some(&resolved.row.deployment_id), caller);
-        }
-        let mut status = self.managed_status(&resolved)?;
-        match self.resolve_target_readonly(path, name, deployment_id, caller) {
-            Ok(target) => self.refresh_readiness(&target, &mut status)?,
-            Err(error) => Self::mark_source_unavailable(&mut status, error),
-        }
-        Ok(status)
-    }
-
     fn mark_source_unavailable(status: &mut DeploymentStatus, error: ProtocolError) {
         if let Some(readiness) = &mut status.readiness {
             readiness.ready = false;
@@ -768,16 +693,31 @@ impl Deployments {
         target: &DeploymentTarget,
         status: &mut DeploymentStatus,
     ) -> Result<(), ProtocolError> {
+        self.refresh_readiness_with_cancel(
+            target,
+            status,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    fn refresh_readiness_with_cancel(
+        &self,
+        target: &DeploymentTarget,
+        status: &mut DeploymentStatus,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), ProtocolError> {
         let Some(readiness) = &mut status.readiness else {
             return Ok(());
         };
         readiness
             .blockers
             .extend(self.prerequisites(target, false)?.blockers);
-        match self
-            .git
-            .snapshot(&target.worktree, target.caller_uid, target.caller_gid)
-        {
+        match self.git.snapshot_while_requested(
+            &target.worktree,
+            target.caller_uid,
+            target.caller_gid,
+            cancelled,
+        ) {
             Ok(snapshot) => {
                 let fingerprint = deployment_fingerprint(target, &snapshot);
                 let applied = self.store.get(&target.deployment_id)?;
@@ -5300,29 +5240,6 @@ impl Deployments {
         })
     }
 
-    fn resolve(
-        &self,
-        path: Option<&str>,
-        name: Option<&str>,
-        deployment_id: Option<&str>,
-        caller: &Caller,
-    ) -> Result<ResolvedDeployment, ProtocolError> {
-        let target = self.resolve_target(path, name, deployment_id, caller)?;
-        let row = target.row.ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::DeploymentNotFound,
-                format!(
-                    "{}@{} was never applied",
-                    target.specification.name, target.source
-                ),
-            )
-        })?;
-        Ok(ResolvedDeployment {
-            row,
-            specification: target.specification,
-        })
-    }
-
     fn pin_declared_source(&self, target: &DeploymentTarget) -> Result<(), ProtocolError> {
         let info = crate::repository::resolve_worktree(
             &target.worktree,
@@ -5723,6 +5640,7 @@ impl Deployments {
                 missing_components,
                 pending_apply: None,
                 source_state: "unknown".into(),
+                source_check_limit: None,
                 route_withdrawal_reason: withdrawal.map(|receipt| receipt.reason),
                 next_actions: Vec::new(),
                 blockers,
@@ -7194,12 +7112,14 @@ mod tests {
         }
     }
 
+    type SnapshotHook = Box<dyn FnOnce(&AtomicBool) + Send>;
+
     struct CheckoutGit {
         fail_removal: Mutex<Option<PathBuf>>,
         snapshot: Mutex<crate::deployment_git::GitSnapshot>,
         snapshots: Mutex<BTreeMap<PathBuf, crate::deployment_git::GitSnapshot>>,
         actions: Mutex<Vec<String>>,
-        snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        snapshot_hook: Mutex<Option<SnapshotHook>>,
     }
 
     impl CheckoutGit {
@@ -7222,8 +7142,19 @@ mod tests {
         fn snapshot(
             &self,
             worktree: &Path,
+            caller_uid: u32,
+            caller_gid: u32,
+        ) -> Result<crate::deployment_git::GitSnapshot, crate::deployment_git::DeploymentGitError>
+        {
+            self.snapshot_while_requested(worktree, caller_uid, caller_gid, &AtomicBool::new(false))
+        }
+
+        fn snapshot_while_requested(
+            &self,
+            worktree: &Path,
             _caller_uid: u32,
             _caller_gid: u32,
+            cancelled: &AtomicBool,
         ) -> Result<crate::deployment_git::GitSnapshot, crate::deployment_git::DeploymentGitError>
         {
             let snapshot = self
@@ -7233,8 +7164,9 @@ mod tests {
                 .get(worktree)
                 .cloned()
                 .unwrap_or_else(|| self.snapshot.lock().unwrap().clone());
-            if let Some(hook) = self.snapshot_hook.lock().unwrap().take() {
-                hook();
+            let hook = self.snapshot_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(cancelled);
             }
             Ok(snapshot)
         }

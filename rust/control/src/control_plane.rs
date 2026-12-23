@@ -108,6 +108,12 @@ impl ControlPlane {
         &self.deployments
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_fixture_deployments(mut self, deployments: Deployments) -> Self {
+        self.deployments = deployments;
+        self
+    }
+
     pub fn new(config: Config, database: Database) -> Result<Self, ProtocolError> {
         let publisher = Arc::new(RouteFilePublisher::new(
             database.clone(),
@@ -445,7 +451,7 @@ impl ControlPlane {
         Some(work)
     }
 
-    fn capture_usage_context(&self, params: &Value, caller: &Caller) {
+    fn capture_usage_context(&self, operation: &str, params: &Value, caller: &Caller) {
         if !caller.via_edge
             && let Some(work) = &caller.work
             && work.diagnostic.is_none()
@@ -462,7 +468,9 @@ impl ControlPlane {
                 .or_else(|error| {
                     // Preserve declaration capture for a first registration. An
                     // existing worktree's optional accounting never updates it.
-                    if error.code == ErrorCode::RepositoryNotFound {
+                    if error.code == ErrorCode::RepositoryNotFound
+                        && !matches!(operation, "deployment.status" | "deployment.wait")
+                    {
                         self.resolve_repository(
                             params.get("path").and_then(Value::as_str),
                             params.get("repository_id").and_then(Value::as_str),
@@ -1330,12 +1338,13 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     ServerStop => self.servers.stop(params);
     DeploymentList => self.deployments.list(params, caller);
     DeploymentStatus => {
-                self.deployments.status(
-                    params.path.as_deref(),
-                    params.name.as_deref(),
-                    params.deployment_id.as_deref(),
-                    caller,
-                )
+                let observe = if params.runtime_only {
+                    Deployments::runtime_status
+                } else {
+                    Deployments::status
+                };
+                observe(&self.deployments, params.path.as_deref(), params.name.as_deref(),
+                    params.deployment_id.as_deref(), caller)
             };
     TestAdmissionStatus => {
                 let _: params::TestAdmissionStatus = params;
@@ -2233,12 +2242,18 @@ impl OperationExecutor for ControlPlane {
         let private_delivery = operation == "release.deliver_evidence"
             && authorization.params["kind"] == "local-project";
         if !private_delivery {
-            self.capture_usage_context(&authorization.params, caller);
+            self.capture_usage_context(operation, &authorization.params, caller);
         }
         let mut result =
             self.dispatch_authorized(operation, authorization.params.clone(), caller)?;
+        // A public grant can be revoked while the status read is in flight.
+        if operation == "deployment.status" && !caller.is_local() {
+            self.access
+                .authorize(operation, &authorization.params, caller)?;
+        }
         if private_delivery {
             self.capture_usage_context(
+                operation,
                 &serde_json::json!({"repository_id": result["repository_id"]}),
                 caller,
             );
@@ -2347,7 +2362,7 @@ impl OperationExecutor for ControlPlane {
         }
         Some((|| {
             let authorization = self.access.authorize(operation, &params, caller)?;
-            self.capture_usage_context(&authorization.params, caller);
+            self.capture_usage_context(operation, &authorization.params, caller);
             if operation == "test.admission.wait" {
                 let request: params::TestAdmissionWait = decode(authorization.params)?;
                 let deadline = parse_deadline(&request.deadline_at)?;

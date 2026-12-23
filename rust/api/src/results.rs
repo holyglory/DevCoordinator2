@@ -1935,6 +1935,16 @@ pub enum RouteWithdrawalReason {
     ListenerUnreachable,
 }
 
+/// Why an observation returned runtime identity without a source result.
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceCheckLimit {
+    Skipped,
+    TimedOut,
+    Busy,
+    DeploymentChanged,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentReadiness {
@@ -1944,6 +1954,8 @@ pub struct DeploymentReadiness {
     pub pending_apply: Option<bool>,
     #[serde(default)]
     pub source_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_check_limit: Option<SourceCheckLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_withdrawal_reason: Option<RouteWithdrawalReason>,
     #[serde(default)]
