@@ -555,6 +555,8 @@ impl DaemonEndpoint {
             path,
         } = self;
         info!(socket = %path.display(), "serving protocol 3");
+        #[cfg(test)]
+        signal_fixture_ready();
         let mut connections = JoinSet::new();
         let (observer_interrupt, _) = watch::channel(false);
         while !*shutdown.borrow() {
@@ -813,6 +815,17 @@ async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
 fn set_socket_mode(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+}
+
+// Only the server task started by a fixture can signal that fixture's readiness.
+#[cfg(test)]
+tokio::task_local! {
+    static FIXTURE_READY: Arc<tokio::sync::Notify>;
+}
+
+#[cfg(test)]
+pub(crate) fn signal_fixture_ready() {
+    let _ = FIXTURE_READY.try_with(|ready| ready.notify_one());
 }
 
 #[cfg(test)]
@@ -1101,21 +1114,21 @@ mod tests {
     }
 
     async fn start_fixture(
-        ready: &Path,
+        path: &Path,
         task: impl Future<Output = std::io::Result<()>> + Send + 'static,
     ) -> tokio::task::JoinHandle<std::io::Result<()>> {
-        let mut server = tokio::spawn(task);
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut server = tokio::spawn(FIXTURE_READY.scope(ready.clone(), task));
         tokio::select! {
-            result = &mut server => panic!("server exited before {} was ready: {result:?}", ready.display()),
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                server.abort();
-                panic!("server did not create {} within two seconds", ready.display());
-            }
-            _ = async {
-                while !ready.try_exists().expect("check fixture readiness") {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+            biased;
+            result = &mut server => panic!("server exited before {} was ready: {result:?}", path.display()),
+            startup = timeout(Duration::from_secs(2), ready.notified()) => {
+                if startup.is_err() {
+                    server.abort();
+                    panic!("server for {} was not ready within two seconds", path.display());
                 }
-            } => server,
+                server
+            }
         }
     }
 

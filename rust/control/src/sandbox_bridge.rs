@@ -58,6 +58,8 @@ async fn serve_with_owner(
     let lock = acquire_lock(directory, expected_owner)?;
     recover_processing(directory)?;
     info!(path = %directory.display(), "serving sandbox request bridge");
+    #[cfg(test)]
+    crate::daemon::signal_fixture_ready();
     let mut work = JoinSet::new();
     let mut poll = MIN_POLL;
     loop {
