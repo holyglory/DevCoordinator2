@@ -141,7 +141,10 @@ not contradict them.
   affected release, deadline, measured prior switch time when available and
   a safe next action. Allow a bounded wait with admission open before the
   guarded drain. Postpone on drain timeout without cancelling another job
-  or extending a deadline.
+  or extending a deadline. Report installation conflicts and maintenance
+  changes to the installation's Telegram agent for review. Preserve distinct
+  refusals through a service restart. Only the agent decides whether to
+  notify subscribers. Read-only inspection sends no notices.
 - **REQ-TEST-16** (2026-12-18, done): Host-wide Auto capacity begins at
   twice the available logical CPU count and retains learned capacity on restart.
   When local checks wait behind the learned limit, two consecutive 15-second

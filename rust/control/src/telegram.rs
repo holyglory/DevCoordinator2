@@ -37,6 +37,7 @@ mod files;
 pub use files::TelegramFile;
 mod history;
 pub(crate) mod inbox;
+mod installer;
 mod notifications;
 mod replies;
 pub use notifications::route_event;
@@ -517,6 +518,7 @@ struct TelegramInner {
 pub struct TelegramService {
     inner: Arc<TelegramInner>,
     sketch_events: Option<crate::events::EventService>,
+    installer: Option<Arc<installer::Source>>,
 }
 
 impl TelegramService {
@@ -527,7 +529,13 @@ impl TelegramService {
             .and_then(read_private_token)
             .and_then(|token| ReqwestTelegramHttp::new(&config.telegram_api, token).ok())
             .map(|http| Arc::new(http) as Arc<dyn TelegramHttp>);
-        Self::with_dependencies(database, http, Arc::new(HostClock), Arc::new(HostRandom))
+        let mut service =
+            Self::with_dependencies(database, http, Arc::new(HostClock), Arc::new(HostRandom));
+        service.installer = config
+            .socket_path
+            .parent()
+            .map(|dir| Arc::new(installer::Source::new(dir, 0)));
+        service
     }
 
     pub fn with_dependencies(
@@ -552,6 +560,7 @@ impl TelegramService {
             .unwrap_or(0);
         Self {
             sketch_events: None,
+            installer: None,
             inner: Arc::new(TelegramInner {
                 database,
                 http,
@@ -1613,6 +1622,14 @@ impl TelegramService {
         if !self.configured() {
             return Ok(0);
         }
+        let started = std::time::Instant::now();
+        if !poll
+            && let Some(source) = &self.installer
+            && let Err(error) = source.import(self)
+        {
+            tracing::warn!(code=%error.code, "installation diagnostic review will retry");
+        }
+        let budget = budget.saturating_sub(started.elapsed());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)

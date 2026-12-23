@@ -4,6 +4,8 @@
 //! admission lock is held for the complete start guard, so a drain cannot be
 //! published between admission and accepted-activity accounting.
 
+pub mod installer;
+
 use std::collections::{BTreeMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;

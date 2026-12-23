@@ -2,6 +2,8 @@
 //! open-admission preparation window. Only test-admission.lock and test-drain.json
 //! govern test starts, including those from older daemons.
 use super::*;
+use devcoordinator2_control::test_admission::installer::{self, Observation, Report};
+pub(crate) use devcoordinator2_control::test_admission::installer::{Operation, Phase};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
@@ -14,16 +16,6 @@ const NOTICE: &str = "installer-maintenance.json";
 pub struct Policy {
     pub wait_for_idle_seconds: Option<u32>,
     pub max_drain_seconds: Option<u32>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Operation {
-    Activation,
-    Recovery,
-    EdgeRepair,
-    TlsRenewal,
-    RuntimeReview,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -110,13 +102,43 @@ fn owner_at(runtime: &Path, uid: u32) -> Option<Owner> {
     }
 }
 
-fn conflict(runtime: &Path, uid: u32, requested: Option<&str>) -> String {
+fn conflict(
+    runtime: &Path,
+    uid: u32,
+    installed: Option<&str>,
+    requested: Option<&str>,
+    owner: Option<Owner>,
+) -> String {
+    let installed = owner
+        .as_ref()
+        .and_then(|o| o.installed_commit.as_deref())
+        .or(installed);
+    // A runtime review plan supplies no candidate and is observation only.
+    if requested.is_some() {
+        installer::record(
+            runtime,
+            uid,
+            Report {
+                installed_commit: installed.map(str::to_owned),
+                requested_commit: requested.map(str::to_owned),
+                transaction_sha256: owner.as_ref().and_then(|o| o.transaction_sha256.clone()),
+                verified_pid: owner.as_ref().map(|o| o.pid),
+                observation: owner.as_ref().map_or(Observation::UnknownOwner {}, |o| {
+                    Observation::Busy {
+                        operation: o.operation,
+                        target_commit: o.requested_commit.clone(),
+                    }
+                }),
+            },
+        );
+    }
     let requested = requested.unwrap_or("unknown");
-    if let Some(owner) = owner_at(runtime, uid) {
+    let installed = installed.unwrap_or("unknown");
+    if let Some(owner) = &owner {
         let operation = serde_json::to_value(owner.operation).unwrap_or_default();
         return format!(
             "installer conflict (installed {}, requested {requested}). {} owned by verified pid {}, target {}, transaction digest {}. Preserve the operation, wait for its result and recheck install maintenance-status. The Telegram agent decides whether to notify the owner.",
-            owner.installed_commit.as_deref().unwrap_or("unknown"),
+            installed,
             operation.as_str().unwrap_or("operation"),
             owner.pid,
             owner.requested_commit.as_deref().unwrap_or("unknown"),
@@ -124,7 +146,7 @@ fn conflict(runtime: &Path, uid: u32, requested: Option<&str>) -> String {
         );
     }
     format!(
-        "installer conflict (requested {requested}, owner unverified). Preserve the operation and inspect install maintenance-status and the original transaction before retrying."
+        "installer conflict (installed {installed}, requested {requested}, owner unverified). Preserve the operation and inspect install maintenance-status and the original transaction before retrying."
     )
 }
 
@@ -137,8 +159,20 @@ pub fn check_available(
     requested: &str,
 ) -> Result<(), String> {
     let runtime = &config.runtime_dir;
-    if owner_at(runtime, uid).is_some() {
-        return Err(conflict(runtime, uid, Some(requested)));
+    if let Some(owner) = owner_at(runtime, uid) {
+        let prior = if owner.installed_commit.is_none() {
+            install::read_and_verify_prior_manifest_owned(&config.installed_manifest, runner, uid)
+                .ok()
+        } else {
+            None
+        };
+        return Err(conflict(
+            runtime,
+            uid,
+            prior.as_ref().map(|m| m.source_commit.as_str()),
+            Some(requested),
+            Some(owner),
+        ));
     }
     if let Some(drain) = read_json_file(&runtime.join(DRAIN_FILE))?
         && lease_is_live(&drain)
@@ -147,12 +181,86 @@ pub fn check_available(
             install::read_and_verify_prior_manifest_owned(&config.installed_manifest, runner, uid)
                 .ok();
         return Err(legacy_conflict(
+            runtime,
+            uid,
             &drain,
             installed.as_ref().map(|m| m.source_commit.as_str()),
             Some(requested),
         ));
     }
     Ok(())
+}
+
+/// Only used for a confirmed activation after both manifests are verified.
+/// Diagnostics carry exact revisions, never the underlying Git error text.
+pub fn check_activation_checkout(
+    config: &HostCutoverConfig,
+    runner: &dyn CommandRunner,
+    uid: u32,
+    prior: &install::InstallManifest,
+    candidate: &install::InstallManifest,
+) -> Result<(), String> {
+    let checkout =
+        install::validate_live_checkout(Path::new(&candidate.source_root), false, runner);
+    if matches!(&checkout, Ok(head) if head == &candidate.source_commit) {
+        if let Err(error) = config.require_new_transaction() {
+            check_available(config, runner, uid, &candidate.source_commit)?;
+            if config.transaction_dir.symlink_metadata().is_ok() {
+                source_conflict(
+                    config,
+                    uid,
+                    &prior.source_commit,
+                    &candidate.source_commit,
+                    Observation::ExistingTransaction {},
+                );
+            }
+            return Err(format!(
+                "Installed {}, requested {}. No installer owner was verified. {error}",
+                prior.source_commit, candidate.source_commit
+            ));
+        }
+        return Ok(());
+    }
+    // A competing installer can have started while the manifests were read.
+    check_available(config, runner, uid, &candidate.source_commit)?;
+    source_conflict(
+        config,
+        uid,
+        &prior.source_commit,
+        &candidate.source_commit,
+        Observation::Checkout {},
+    );
+    let head = checkout.map_err(|error| {
+        format!(
+            "Installed {}, requested {}. No installer owner was verified. Preserve local changes and the installed release. {error}",
+            prior.source_commit, candidate.source_commit
+        )
+    })?;
+    Err(format!(
+        "candidate binaries do not match the current clean main checkout (installed {}, requested {}, checkout {}). No installer owner was verified. Recheck install maintenance-status and qualify the exact current commit.",
+        prior.source_commit, candidate.source_commit, head
+    ))
+}
+
+pub(super) fn source_conflict(
+    config: &HostCutoverConfig,
+    uid: u32,
+    installed: &str,
+    requested: &str,
+    observation: Observation,
+) {
+    installer::record(
+        &config.runtime_dir,
+        uid,
+        Report {
+            installed_commit: Some(installed.into()),
+            requested_commit: Some(requested.into()),
+            transaction_sha256: matches!(observation, Observation::ExistingTransaction {})
+                .then(|| transaction_digest(&config.transaction_dir)),
+            verified_pid: None,
+            observation,
+        },
+    );
 }
 
 /// Explicit unlock finishes a window even if an unrelated concurrent fork
@@ -207,13 +315,22 @@ impl Claim {
         {
             return Err("unverified installer window".into());
         }
-        let lock =
-            MaintenanceLock::acquire(lock).map_err(|_| conflict(runtime, owner.0, requested))?;
+        let lock = MaintenanceLock::acquire(lock).map_err(|_| {
+            conflict(
+                runtime,
+                owner.0,
+                installed,
+                requested,
+                owner_at(runtime, owner.0),
+            )
+        })?;
         if let Some(drain) = read_json_file(&runtime.join(DRAIN_FILE))?
             && (lease_is_live(&drain)
                 || !matches!(operation, Operation::Activation | Operation::Recovery))
         {
-            return Err(legacy_conflict(&drain, installed, requested));
+            return Err(legacy_conflict(
+                runtime, owner.0, &drain, installed, requested,
+            ));
         }
         let pid = std::process::id();
         let data = Owner {
@@ -241,7 +358,22 @@ impl Drop for Claim {
     }
 }
 
-pub(super) fn legacy_conflict(
+// A legacy drain can win the race after the window is acquired. Only the
+// caller's own verified window can supply its requested release here.
+pub(super) fn drain_conflict(runtime: &Path, uid: u32, drain: &Value) -> String {
+    let active = owner_at(runtime, uid).filter(|o| o.pid == std::process::id());
+    legacy_conflict(
+        runtime,
+        uid,
+        drain,
+        active.as_ref().and_then(|o| o.installed_commit.as_deref()),
+        active.as_ref().and_then(|o| o.requested_commit.as_deref()),
+    )
+}
+
+fn legacy_conflict(
+    runtime: &Path,
+    uid: u32,
     drain: &Value,
     installed: Option<&str>,
     requested: Option<&str>,
@@ -251,6 +383,23 @@ pub(super) fn legacy_conflict(
     } else {
         None
     };
+    if requested.is_some() {
+        installer::record(
+            runtime,
+            uid,
+            Report {
+                installed_commit: installed.map(str::to_owned),
+                requested_commit: requested.map(str::to_owned),
+                transaction_sha256: None,
+                verified_pid: pid.and_then(|pid| pid.try_into().ok()),
+                observation: if pid.is_some() {
+                    Observation::Drain {}
+                } else {
+                    Observation::StaleDrain {}
+                },
+            },
+        );
+    }
     let reason = if let Some(pid) = pid {
         format!(
             "installation or recovery is in progress. Test drain held by verified pid {pid}, transaction unknown. Preserve it and wait for its result"
@@ -263,19 +412,6 @@ pub(super) fn legacy_conflict(
         installed.unwrap_or("unknown"),
         requested.unwrap_or("unknown")
     )
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Phase {
-    Preparing,
-    WaitingForIdle,
-    Draining,
-    Switching,
-    Postponed,
-    Failed,
-    Reopened,
-    Recovered,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -293,6 +429,48 @@ struct Notice {
     transaction_sha256: String,
 }
 
+impl Notice {
+    fn wait_deadline(&self) -> Option<u64> {
+        let seconds = match self.phase {
+            Phase::WaitingForIdle => self.policy.wait_for_idle_seconds,
+            Phase::Draining => self.policy.max_drain_seconds,
+            _ => None,
+        }?;
+        self.phase_started_at_ms
+            .checked_add(u64::from(seconds) * 1000)
+    }
+
+    fn publish(
+        &self,
+        path: &Path,
+        owner: (u32, u32),
+        installed: Option<&str>,
+        requested: Option<&str>,
+    ) -> Result<(), String> {
+        write_private(path, owner, self)?;
+        if let Some(runtime) = path.parent() {
+            installer::record(
+                runtime,
+                owner.0,
+                Report {
+                    installed_commit: installed.map(str::to_owned),
+                    requested_commit: requested.map(str::to_owned),
+                    transaction_sha256: Some(self.transaction_sha256.clone()),
+                    verified_pid: Some(std::process::id()),
+                    observation: Observation::Maintenance {
+                        phase: self.phase,
+                        wait_deadline_at_ms: self.wait_deadline(),
+                        estimated_switch_ms: self.last_verified_switch_ms,
+                        reopened_at_ms: self.reopened_at_ms,
+                        active_count: read_activity_count(runtime).ok(),
+                    },
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
 fn now_ms() -> u64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64
 }
@@ -302,6 +480,8 @@ pub(super) struct Window {
     path: PathBuf,
     owner: (u32, u32),
     notice: Notice,
+    installed: Option<String>,
+    requested: String,
     since: Instant,
 }
 
@@ -338,12 +518,21 @@ impl Window {
             last_verified_switch_ms,
             transaction_sha256: transaction_digest(&config.transaction_dir),
         };
-        write_private(&path, host.expected_owner, &notice)?;
+        let installed = installed.map(|m| m.source_commit);
+        let requested = host.manifest.source_commit.clone();
+        notice.publish(
+            &path,
+            host.expected_owner,
+            installed.as_deref(),
+            Some(&requested),
+        )?;
         Ok(Self {
             _claim: claim,
             path,
             owner: host.expected_owner,
             notice,
+            installed,
+            requested,
             since: Instant::now(),
         })
     }
@@ -366,7 +555,16 @@ impl Window {
         self.since = Instant::now();
         self.notice.phase = phase;
         self.notice.phase_started_at_ms = now;
-        write_private(&self.path, self.owner, &self.notice)
+        self.notice.publish(
+            &self.path,
+            self.owner,
+            match phase {
+                Phase::Reopened => Some(self.requested.as_str()),
+                Phase::Failed if self.notice.switch_at_ms.is_some() => None,
+                _ => self.installed.as_deref(),
+            },
+            Some(&self.requested),
+        )
     }
 
     pub(super) fn deadline(&self, seconds: Option<u32>) -> Option<Instant> {
@@ -390,18 +588,42 @@ fn transaction_digest(transaction: &Path) -> String {
     install::hex(&Sha256::digest(transaction.as_os_str().as_encoded_bytes()))
 }
 
-pub(super) fn recovered(config: &RecoveryConfig, owner: (u32, u32)) -> Result<(), String> {
+pub(super) fn recovered(
+    config: &RecoveryConfig,
+    owner: (u32, u32),
+    candidate: &str,
+) -> Result<(), String> {
     let path = config.runtime_dir.join(NOTICE);
+    let transaction = transaction_digest(&config.transaction_dir);
+    let now = now_ms();
     if let Some(mut n) = read_private::<Notice>(&path, owner.0)?
-        && n.transaction_sha256 == transaction_digest(&config.transaction_dir)
+        && n.transaction_sha256 == transaction
     {
-        let now = now_ms();
         n.phase = Phase::Recovered;
         n.phase_started_at_ms = now;
         n.finished_at_ms = Some(now);
         n.reopened_at_ms = Some(now);
         write_private(&path, owner, &n)?;
     }
+    // Older and interrupted activations need not have a matching Notice.
+    // Report the completed recovery without adopting another window's facts.
+    installer::record(
+        &config.runtime_dir,
+        owner.0,
+        Report {
+            installed_commit: None,
+            requested_commit: Some(candidate.to_owned()),
+            transaction_sha256: Some(transaction),
+            verified_pid: Some(std::process::id()),
+            observation: Observation::Maintenance {
+                phase: Phase::Recovered,
+                wait_deadline_at_ms: None,
+                estimated_switch_ms: None,
+                reopened_at_ms: Some(now),
+                active_count: read_activity_count(&config.runtime_dir).ok(),
+            },
+        },
+    );
     Ok(())
 }
 
@@ -467,14 +689,10 @@ pub fn status(
     } else {
         "Keep admission open while preparing. Check running jobs and pending deliveries before scheduling activation."
     };
-    let deadline = notice.as_ref().filter(|_| !interrupted).and_then(|n| {
-        let seconds = match n.phase {
-            Phase::WaitingForIdle => n.policy.wait_for_idle_seconds,
-            Phase::Draining => n.policy.max_drain_seconds,
-            _ => None,
-        }?;
-        n.phase_started_at_ms.checked_add(u64::from(seconds) * 1000)
-    });
+    let deadline = notice
+        .as_ref()
+        .filter(|_| !interrupted)
+        .and_then(Notice::wait_deadline);
     let prior = notice.as_ref().and_then(|n| n.last_verified_switch_ms);
     let estimate = notice
         .as_ref()
