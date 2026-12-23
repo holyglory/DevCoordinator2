@@ -116,6 +116,24 @@ struct CheckoutFixture {
     _ownership: FixtureOwnership,
 }
 
+// A hold before the selected step is a different failure from a bad
+// response to the simulated edit. Report only fixture labels and codes.
+#[track_caller]
+fn assert_mutation_reached(case: &str, result: &removal::RemovalJob) {
+    if let Some((target, step, _)) = crate::storage::native::CHECKOUT_MUTATION.take() {
+        let items: Vec<_> = result
+            .job
+            .receipts
+            .iter()
+            .map(|r| (r.status.as_str(), r.code.as_deref()))
+            .collect();
+        panic!(
+            "{case}: missed {target} {step:?}, job {:?}, error {:?}, items {items:?}",
+            result.job.state, result.job.error_code,
+        );
+    }
+}
+
 fn git(path: &Path, args: &[&str]) -> String {
     let owner = if unsafe { libc::geteuid() } == 0 {
         let owners = FIXTURE_OWNERS.with(|owners| {
@@ -1268,7 +1286,7 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
             Box::new(move || clock.store(deadline, Ordering::SeqCst)),
         )));
         let result = fixture.execute(fixture.start(&plan, Some(approval.receipt_id)));
-        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_mutation_reached("expired approval", &result);
         assert_eq!(deadline, plan.expires_at_ms);
         assert!(result.job.refreshed_plan_ids.is_empty());
         assert_eq!(result.job.receipts[0].code.as_deref(), Some("plan_expired"));
@@ -2539,7 +2557,7 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
             }),
         )));
         let result = fixture.execute(fixture.start(&plan, None));
-        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_mutation_reached(case, &result);
         assert_eq!(result.job.receipts.len(), 2);
         assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
         assert!(root.join("source.txt").is_file());
@@ -2624,7 +2642,6 @@ fn reviewed_batch_rechecks_an_advance_after_the_first_receipt() {
             .storage
             .execute_queued_job_for_fixture(&queued.job.job_id)
             .unwrap();
-        assert!(CHECKOUT_MUTATION.take().is_none());
         let result = fixture
             .service
             .checkout_remove_job(
@@ -2635,6 +2652,7 @@ fn reviewed_batch_rechecks_an_advance_after_the_first_receipt() {
                 &caller(),
             )
             .unwrap();
+        assert_mutation_reached(change, &result);
         assert!(peer.exists());
         assert_eq!(result.job.receipts.len(), 2);
         assert_eq!(result.job.receipts[0].status, "removed");
@@ -3193,7 +3211,7 @@ fn disjoint_sibling_does_not_hide_late_private_or_recovery_changes() {
             }),
         )));
         let result = fixture.execute(fixture.start(&plan, approval));
-        assert!(CHECKOUT_MUTATION.take().is_none(), "{change}");
+        assert_mutation_reached(change, &result);
         assert!(sibling.join("source.txt").is_file());
         assert_eq!(
             result.targets[0].fully_removed,
@@ -5172,7 +5190,7 @@ fn exact_cleanup_rechecks_exclusive_outputs_before_and_after_the_first_receipt()
         assert!(!result.targets[0].fully_removed, "{mode}: {:?}", result.job);
         assert!(path.join("check-report.json").is_file());
         if mode == "partial" {
-            assert!(CHECKOUT_MUTATION.take().is_none());
+            assert_mutation_reached(mode, &result);
             assert!(matches!(result.job.state, storage_api::JobState::Partial));
             assert!(!fixture.checkout.exists());
             let (source, build) = fixture.fixture.database.read(|c| {
