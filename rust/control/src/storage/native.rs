@@ -9,6 +9,8 @@ mod mounts;
 mod next_output;
 pub(crate) use mounts::persistent_checkout_bind;
 #[cfg(test)]
+pub(crate) mod process_tests;
+#[cfg(test)]
 mod relocation_tests;
 mod revalidate;
 mod sources;
@@ -1095,7 +1097,7 @@ pub(super) fn git_bytes_with_stderr(
 }
 
 #[cfg(test)]
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum CheckoutStep {
     BeforeGuard,
     BeforeIntent,
@@ -1261,6 +1263,39 @@ pub(crate) fn processes_reference_observing_cwd(
     identities: &BTreeSet<(u64, u64)>,
     readers: &std::collections::BTreeMap<u32, &Path>,
 ) -> Result<bool, ProtocolError> {
+    processes_reference_in(
+        Path::new("/proc"),
+        paths,
+        identities,
+        readers,
+        &mut crate::process_stat::ExitChecks::new(super::registration::deadline()),
+    )
+}
+
+fn processes_reference_in(
+    proc_root: &Path,
+    paths: &[PathBuf],
+    identities: &BTreeSet<(u64, u64)>,
+    readers: &std::collections::BTreeMap<u32, &Path>,
+    checks: &mut crate::process_stat::ExitChecks,
+) -> Result<bool, ProtocolError> {
+    let incomplete = |_| {
+        super::registration::check_time()
+            .err()
+            .unwrap_or_else(|| unavailable("process_inventory_incomplete"))
+    };
+    checks.any_reference(incomplete, |exits| {
+        inspect_references(proc_root, paths, identities, readers, exits)
+    })
+}
+
+fn inspect_references(
+    proc_root: &Path,
+    paths: &[PathBuf],
+    identities: &BTreeSet<(u64, u64)>,
+    readers: &std::collections::BTreeMap<u32, &Path>,
+    exits: &mut crate::process_stat::ProcessScan<'_>,
+) -> Result<bool, ProtocolError> {
     use std::os::unix::fs::MetadataExt;
     if paths.is_empty() && identities.is_empty() {
         return Ok(false);
@@ -1279,9 +1314,9 @@ pub(crate) fn processes_reference_observing_cwd(
     #[cfg(not(target_os = "linux"))]
     let mapped = BTreeSet::<(u64, u64, u64)>::new();
     let entries =
-        std::fs::read_dir("/proc").map_err(|_| unavailable("process_inventory_unavailable"))?;
+        std::fs::read_dir(proc_root).map_err(|_| unavailable("process_inventory_unavailable"))?;
     let own = std::process::id();
-    for entry in entries {
+    'process: for entry in entries {
         super::registration::check_time()?;
         let entry = entry.map_err(|_| unavailable("process_inventory_unavailable"))?;
         let Some(pid) = entry
@@ -1295,6 +1330,11 @@ pub(crate) fn processes_reference_observing_cwd(
             continue;
         }
         let root = entry.path();
+        // The leader's handles can disappear while a sibling still has the
+        // protected file open. Bind both ends of this scan to one process.
+        let Some(start) = exits.live_start_ticks(&root, pid)? else {
+            continue;
+        };
         let mut links = vec![root.join("cwd"), root.join("exe")];
         match std::fs::read_dir(root.join("fd")) {
             Ok(fd) => {
@@ -1303,14 +1343,22 @@ pub(crate) fn processes_reference_observing_cwd(
                         Ok(item) => links.push(item.path()),
                         Err(e)
                             if e.kind() == std::io::ErrorKind::NotFound
-                                || e.raw_os_error() == Some(libc::ESRCH) => {}
+                                || e.raw_os_error() == Some(libc::ESRCH) =>
+                        {
+                            exits.confirm_exit(&root, pid, Some(start))?;
+                            continue 'process;
+                        }
                         Err(_) => return Err(unavailable("process_inventory_incomplete")),
                     }
                 }
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    || e.raw_os_error() == Some(libc::ESRCH) => {}
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                exits.confirm_exit(&root, pid, Some(start))?;
+                continue;
+            }
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
         }
         for link in links {
@@ -1338,6 +1386,8 @@ pub(crate) fn processes_reference_observing_cwd(
                     return Ok(true);
                 }
                 Ok(_) => {}
+                // Individual descriptors can close and links may be absent
+                // during exec. The group identity and maps still need proof.
                 Err(e)
                     if e.raw_os_error() == Some(libc::ESRCH)
                         || matches!(
@@ -1376,13 +1426,14 @@ pub(crate) fn processes_reference_observing_cwd(
                     }
                 }
             }
-            // An opened proc file can report ESRCH if its original task exits
-            // before read. This proves disappearance, never scan permission.
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || e.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                exits.confirm_exit(&root, pid, Some(start))?;
+                continue;
+            }
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
         }
+        exits.finish_inspection(&root, pid, start)?;
     }
+    super::registration::check_time()?;
     Ok(false)
 }

@@ -562,7 +562,7 @@ fn late_project_edit_rechecks_only_the_unstarted_checkout() {
             }),
         )));
         let result = fixture.execute(fixture.start(&plan, None));
-        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_mutation_reached(case, &result);
         assert_eq!(result.job.receipts.len(), 2);
         assert_eq!(result.job.receipts[0].status, "removed");
         assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
