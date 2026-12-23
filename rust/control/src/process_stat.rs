@@ -3,6 +3,7 @@
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -112,6 +113,64 @@ struct Pending {
     start: u64,
 }
 
+impl Pending {
+    fn gone(&self) -> Result<bool, ProtocolError> {
+        Ok(matches!(
+            observe(&self.root, self.pid, Some(self.start))?,
+            Observation::Gone
+        ))
+    }
+
+    fn exit_event(&self) -> Option<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::process::{Pid, PidfdFlags, pidfd_open};
+            let pid = Pid::from_raw(i32::try_from(self.pid).ok()?)?;
+            // Watch the entire thread group, not just its leader.
+            pidfd_open(pid, PidfdFlags::empty()).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+}
+
+fn wait_for_exits(events: &[OwnedFd], until: Instant) -> Result<(), ProtocolError> {
+    let mut watches = events
+        .iter()
+        .map(|event| libc::pollfd {
+            fd: event.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
+    while !watches.is_empty() {
+        let remaining = until - checked_now(Some(until))?;
+        // SAFETY: events keeps every descriptor open. The mutable slice
+        // contains one initialized pollfd per outstanding process.
+        let ready = unsafe {
+            libc::poll(
+                watches.as_mut_ptr(),
+                watches.len() as libc::nfds_t,
+                remaining.as_millis().max(1) as i32,
+            )
+        };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(unavailable("process exit wait failed"));
+        }
+        if watches
+            .iter()
+            .any(|watch| watch.revents & !(libc::POLLIN | libc::POLLHUP) != 0)
+        {
+            return Err(unavailable("process exit notification unavailable"));
+        }
+        watches.retain(|watch| watch.revents == 0);
+    }
+    Ok(())
+}
+
 // Only ExitChecks can construct this scope. A skipped leader with an
 // unresolved exit cannot silently become a successful inspection.
 pub(crate) struct ProcessScan<'a> {
@@ -189,42 +248,37 @@ impl ExitChecks {
         Ok(result)
     }
 
-    fn settle(&mut self, mut pending: Vec<Pending>) -> Result<(), ProtocolError> {
+    fn settle(&mut self, pending: Vec<Pending>) -> Result<(), ProtocolError> {
         let began = checked_now(self.deadline)?;
         if pending.is_empty() {
             return Ok(());
         }
-        let until = began + self.remaining;
+        let allowance = std::mem::take(&mut self.remaining);
+        let until = began + allowance;
         let until = self.deadline.map_or(until, |end| end.min(until));
-        let mut delay = Duration::from_micros(50);
-        // Recheck every unresolved identity before sleeping again. The
-        // deadline and wait allowance never restart for a different PID.
-        while Instant::now() < until {
-            let mut index = 0;
-            while index < pending.len() {
-                let item = &pending[index];
-                let observation = observe(&item.root, item.pid, Some(item.start))?;
-                let now = checked_now(self.deadline)?;
-                if now >= until {
-                    break;
-                }
-                if matches!(observation, Observation::Gone) {
-                    pending.swap_remove(index);
-                    if pending.is_empty() {
-                        self.remaining = self.remaining.saturating_sub(now - began);
-                        return Ok(());
-                    }
-                } else {
-                    index += 1;
-                }
+        let mut events = Vec::new();
+        for item in &pending {
+            checked_now(Some(until))?;
+            // Subscribe before checking again. A group can already have
+            // disappeared or its PID may have been reused during the scan.
+            let event = item.exit_event();
+            if !item.gone()? {
+                events.push(event.ok_or_else(|| unavailable("process exit watch unavailable"))?);
             }
-            std::thread::sleep(delay.min(until.saturating_duration_since(Instant::now())));
-            delay = (delay * 2).min(Duration::from_millis(20));
         }
-        self.remaining = Duration::ZERO;
-        Err(unavailable(
-            "could not confirm process exit during inspection",
-        ))
+        wait_for_exits(&events, until)?;
+        // Notification is only a wakeup. Verify every original identity
+        // and the caller's deadline before accepting the inspection.
+        for item in &pending {
+            checked_now(Some(until))?;
+            if !item.gone()? {
+                return Err(unavailable(
+                    "could not confirm process exit during inspection",
+                ));
+            }
+        }
+        self.remaining = allowance.saturating_sub(checked_now(Some(until))? - began);
+        Ok(())
     }
 }
 

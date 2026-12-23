@@ -1475,7 +1475,7 @@ impl CollectorApi {
                     .name("usage-api-refresh".into())
                     .spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            fetch(
+                            cache.fetch(
                                 &source,
                                 SummaryQuery {
                                     repository: repository.as_deref(),
@@ -1796,41 +1796,67 @@ struct SummaryQuery<'a> {
     expected_snapshot: Option<&'a str>,
 }
 
-fn fetch(
-    source: &CodexUsageSource,
-    query: SummaryQuery<'_>,
-    note_capability: impl Fn(bool) -> bool,
-    deadline: Instant,
-) -> Result<(Summary, usize), String> {
-    let identity = source.api_socket.as_deref().and_then(socket_identity);
-    let result = fetch_once(source, query, &note_capability, deadline);
-    if !result
-        .as_ref()
-        .is_err_and(|reason| reason == "api_source_busy")
-    {
-        return result;
-    }
-    // The producer explicitly refused admission. Keep just this exact
-    // request in its existing slot for one retry. A foreground continuation
-    // can still return pending and no cache lock spans the delay or RPC.
-    if Instant::now() + API_BUDGET >= deadline {
-        return Err("api_source_unavailable".into());
-    }
-    std::thread::sleep(API_BUDGET);
-    if identity.is_none() || source.api_socket.as_deref().and_then(socket_identity) != identity {
-        return Err("api_socket_identity_mismatch".into());
-    }
-    let query = SummaryQuery {
-        require_headline: true,
-        ..query
-    };
-    fetch_once(source, query, note_capability, deadline).map_err(|reason| {
-        if reason == "api_source_busy" {
-            "api_source_unavailable".into()
-        } else {
-            reason
+impl CollectorApi {
+    fn fetch(
+        &self,
+        source: &CodexUsageSource,
+        query: SummaryQuery<'_>,
+        note_capability: impl Fn(bool) -> bool,
+        deadline: Instant,
+    ) -> Result<(Summary, usize), String> {
+        let socket = source.api_socket.as_deref();
+        let identity = socket.and_then(socket_identity);
+        let result = fetch_once(source, query, &note_capability, deadline);
+        if !result
+            .as_ref()
+            .is_err_and(|reason| reason == "api_source_busy")
+        {
+            return result;
         }
-    })
+        // A busy producer allows one retry in this same slot. A concurrent
+        // handshake can invalidate its identity, but unrelated cache changes
+        // must neither advance nor postpone the retry.
+        let retry_at = Instant::now() + API_BUDGET;
+        if retry_at >= deadline {
+            return Err("api_source_unavailable".into());
+        }
+        let (Some(path), Some(identity)) = (socket, identity) else {
+            return Err("api_socket_identity_mismatch".into());
+        };
+        let (guard, changed) = &*self.0;
+        let state = guard.lock().map_err(|_| "api_busy")?;
+        // The condition variable releases the cache lock while waiting.
+        let (state, wait) = changed
+            .wait_timeout_while(
+                state,
+                retry_at.saturating_duration_since(Instant::now()),
+                |state| {
+                    state
+                        .headline_capabilities
+                        .get(path)
+                        .is_none_or(|cap| cap.identity == identity)
+                },
+            )
+            .map_err(|_| "api_busy")?;
+        drop(state);
+        if !wait.timed_out() || socket_identity(path) != Some(identity) {
+            return Err("api_socket_identity_mismatch".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("api_source_unavailable".into());
+        }
+        let query = SummaryQuery {
+            require_headline: true,
+            ..query
+        };
+        fetch_once(source, query, note_capability, deadline).map_err(|reason| {
+            if reason == "api_source_busy" {
+                "api_source_unavailable".into()
+            } else {
+                reason
+            }
+        })
+    }
 }
 
 fn fetch_once(

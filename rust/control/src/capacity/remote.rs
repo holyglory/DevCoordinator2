@@ -284,8 +284,13 @@ impl CapacityBroker {
                 .map_err(protocol_io)?;
         }
         self.inner.notify.notify_waiters();
+        // The worker reports availability only in reply to this ticket.
+        // Start each interval at the last waiting response so slow requests
+        // cannot trigger catch-up probes. The caller still owns cancellation.
+        let mut probes = interval(Duration::from_secs(2));
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            probes.reset();
+            probes.tick().await;
             if ticket.ready().await? {
                 break;
             }

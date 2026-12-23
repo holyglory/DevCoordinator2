@@ -435,19 +435,7 @@ fn strip_comments_and_strings(text: &str, language: SourceLanguage) -> String {
     let mut quote = None;
     let mut triple = false;
     let mut escaped = false;
-    let mut block_comment = false;
     while index < bytes.len() {
-        if block_comment {
-            output[index] = if bytes[index] == b'\n' { b'\n' } else { b' ' };
-            if index + 1 < bytes.len() && bytes[index] == b'*' && bytes[index + 1] == b'/' {
-                output[index + 1] = b' ';
-                block_comment = false;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
         if let Some(delimiter) = quote {
             output[index] = if bytes[index] == b'\n' { b'\n' } else { b' ' };
             if escaped {
@@ -479,16 +467,27 @@ fn strip_comments_and_strings(text: &str, language: SourceLanguage) -> String {
             }
             continue;
         }
-        if language != SourceLanguage::Python
-            && index + 1 < bytes.len()
-            && bytes[index] == b'/'
-            && bytes[index + 1] == b'*'
-        {
-            output[index] = b' ';
-            output[index + 1] = b' ';
-            block_comment = true;
-            index += 2;
-            continue;
+        if language == SourceLanguage::Rust {
+            if bytes[index] == b'\'' && crate::rust_source::lifetime(text, index) {
+                index += 1;
+                continue;
+            }
+            let end = match bytes[index] {
+                b'/' if bytes[index..].starts_with(b"/*") => {
+                    Some(crate::rust_source::block_comment_end(bytes, index))
+                }
+                b'r' => crate::rust_source::raw_string(text, index).map(|(_, end)| end),
+                _ => None,
+            };
+            if let Some(end) = end {
+                for byte in &mut output[index..end] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                index = end;
+                continue;
+            }
         }
         let line_comment = match language {
             SourceLanguage::Python => bytes[index] == b'#',
@@ -644,11 +643,8 @@ pub fn scan_timer_waits_in_text(
     let markers: &[&str] = match language {
         SourceLanguage::Python => &["time.sleep(", "asyncio.sleep("],
         SourceLanguage::JavaScript => &["waitForTimeout(", "setTimeout("],
-        SourceLanguage::Rust => &[
-            "thread::sleep(",
-            "std::thread::sleep(",
-            "tokio::time::sleep(",
-        ],
+        // The suffix also catches fully qualified std::thread calls once.
+        SourceLanguage::Rust => &["thread::sleep(", "tokio::time::sleep("],
     };
     let mut findings = Vec::new();
     for marker in markers {
@@ -4389,6 +4385,23 @@ mod tests {
                 .map(|finding| finding.line)
                 .collect::<Vec<_>>(),
             vec![Some(4), Some(5), Some(6)]
+        );
+        let rust = r###"impl Installation<'_> {
+    fn wait(&self) { std::thread::sleep(Duration::from_millis(200)); }
+}
+fn probe<'a>(s: &'a str) -> &'static str {
+    'ready: loop { tokio::time::sleep(deadline).await; break 'ready; }
+    let _ = ('a', 'ß', b'_', '\'', '"');
+    let _ = br##"quoted " thread::sleep(fake) " text"##;
+    /* outer /* nested */ thread::sleep(fake) */
+    "thread::sleep(fake)"
+}
+fn unicode<'α>() { thread::sleep(late); }
+"###;
+        let findings = scan_timer_waits_in_text(rust, "wait.rs", SourceLanguage::Rust);
+        assert_eq!(
+            findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+            vec![Some(2), Some(5), Some(11)]
         );
     }
 

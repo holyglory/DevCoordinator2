@@ -698,11 +698,18 @@ async fn wait_for_activation(
         if !fence.try_exists().unwrap_or(true) {
             return true;
         }
-        tokio::select! {
-            result=shutdown.changed()=>{if result.is_err()||*shutdown.borrow(){return false;}},
-            _=tokio::time::sleep(Duration::from_millis(250))=>{},
+        if shutdown_before_retry(shutdown, Duration::from_millis(250)).await {
+            return false;
         }
     }
+}
+
+// A timeout only permits another probe. A shutdown request or loss of
+// the supervisor interrupts even the longest bridge recovery backoff.
+async fn shutdown_before_retry(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    tokio::time::timeout(delay, shutdown.wait_for(|stopped| *stopped))
+        .await
+        .is_ok()
 }
 
 async fn serve_sandbox_bridge(
@@ -722,14 +729,10 @@ async fn serve_sandbox_bridge(
             Ok(()) => return Ok(()),
             Err(error) => {
                 tracing::error!(path = %directory.display(), %error, "sandbox request bridge unavailable");
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() { return Ok(()); }
-                    }
-                    () = tokio::time::sleep(retry_delay) => {
-                        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
-                    }
+                if shutdown_before_retry(&mut shutdown, retry_delay).await {
+                    return Ok(());
                 }
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
             }
         }
     }
@@ -777,6 +780,86 @@ fn local_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_services_require_fence_removal_and_stop_during_activation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let fence = temporary.path().join("daemon.pre-cutover.sock");
+        std::fs::write(&fence, b"held").unwrap();
+        let (stop, mut shutdown) = watch::channel(false);
+        let mut other = shutdown.clone();
+        let activation = wait_for_activation(&fence, &mut shutdown);
+        tokio::pin!(activation);
+        assert!(
+            timeout(Duration::from_secs(1), &mut activation)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&fence).unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), activation)
+                .await
+                .unwrap()
+        );
+
+        std::fs::write(&fence, b"held").unwrap();
+        let interrupted = wait_for_activation(&fence, &mut other);
+        tokio::pin!(interrupted);
+        assert!(
+            timeout(Duration::from_millis(10), &mut interrupted)
+                .await
+                .is_err()
+        );
+        stop.send(true).unwrap();
+        assert!(
+            !timeout(Duration::from_millis(10), interrupted)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sandbox_bridge_retries_setup_with_backoff_and_interrupts_on_shutdown() {
+        let temporary = tempfile::tempdir().unwrap();
+        let app = Arc::new(daemon::App::new(&temporary.path().join("daemon.sock")));
+        let directory = temporary.path().join("bridge");
+        std::fs::write(&directory, b"not a directory").unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let serving = serve_sandbox_bridge(app.clone(), directory.clone(), shutdown.clone());
+        tokio::pin!(serving);
+        // Initial setup and its one-second retry fail. The next attempt
+        // is due two seconds later, and must actually acquire the bridge.
+        assert!(
+            timeout(Duration::from_millis(1500), &mut serving)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&directory).unwrap();
+        assert!(timeout(Duration::from_secs(1), &mut serving).await.is_err());
+        assert!(!directory.exists());
+        assert!(timeout(Duration::from_secs(1), &mut serving).await.is_err());
+        assert!(directory.join("daemon.lock").is_file());
+
+        // A second instance cannot take the lock. Shutdown must interrupt
+        // its capped backoff as well as the serving instance.
+        let blocked = serve_sandbox_bridge(app, directory, shutdown);
+        tokio::pin!(blocked);
+        assert!(
+            timeout(Duration::from_secs(40), &mut blocked)
+                .await
+                .is_err()
+        );
+        stop.send(true).unwrap();
+        timeout(Duration::from_millis(10), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_millis(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn duplicate_start_is_rejected_before_opening_or_recovering_state() {

@@ -2931,6 +2931,16 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     let congested = lease == ListLease::Congested;
     let full_size = slow || rotating || congested;
     let missing = move |id: u64| id == 52 || (full_size && (31..52).contains(&id));
+    let unmapped = (0..count).filter(|&id| missing(id as u64)).count();
+    let mapped = count - unmapped;
+    let (observed, replies) = std::sync::mpsc::channel();
+    let hold_response = move || {
+        let response = ResponseGate::default();
+        if observed.send(response.release_on_drop()).is_ok() {
+            response.wait();
+        }
+    };
+    let hold_identity = hold_response.clone();
     let watermark = |start, attempt| format!("usage-v2:headline:range-{start}-{attempt}:g7:w42");
     let resolving = arrived.clone();
     let peer = Peer::with_identity(
@@ -2952,10 +2962,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 .parse::<u64>()
                 .unwrap();
             if congested && missing(i) {
-                // Three lists cross the same run of 22 absent roots. Each
-                // response fits its IPC budget, but a contiguous run exceeds
-                // five seconds even if a restarted list runs by itself.
-                std::thread::sleep(Duration::from_millis(245));
+                hold_identity();
             }
             Ok((!missing(i)).then(|| format!("repo_{i:040x}")))
         },
@@ -3002,7 +3009,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                         "data":"fixture-private"}));
             }
             if slow {
-                std::thread::sleep(Duration::from_millis(140));
+                hold_response();
             }
             *last_response = Some(Instant::now());
             result["snapshot"]["sourceWatermark"] = json!(watermark(start, *attempt));
@@ -3034,6 +3041,8 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     )
     .unwrap();
     let _drain = DrainUsage(plane.usage());
+    // Drop queued releases before draining even if a cold read fails.
+    let held = replies;
     let release = gate.release_on_drop();
     let user = Caller {
         work: None,
@@ -3129,7 +3138,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
             10
         });
     let mut longest_wait = Duration::ZERO;
-    let populated = loop {
+    let mut collect = || loop {
         let progress = if congested {
             std::thread::scope(|scope| {
                 RANGES
@@ -3160,12 +3169,45 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
             break reports;
         }
     };
+    let populated = std::thread::scope(|scope| {
+        if congested || slow {
+            let usage = plane.usage();
+            scope.spawn(move || {
+                // Observe a real pending operation for each withheld reply.
+                // A single list's missing identities span the five-second
+                // lease. Interleaved headlines span the 30-second display
+                // interval from the first row to the last. Each reply still
+                // has to fit within the producer's 650 ms request budget.
+                let (replies, interval) = if congested {
+                    (unmapped, Duration::from_secs(5))
+                } else {
+                    (mapped, Duration::from_secs(30) / RANGES.len() as u32)
+                };
+                let budget = interval / (replies - 1) as u32;
+                for _ in 0..replies * RANGES.len() {
+                    let reply = held
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the next repository request did not arrive");
+                    let deadline = Instant::now() + budget;
+                    let idle = if congested {
+                        usage.wait_for_display_refresh(deadline)
+                    } else {
+                        usage.wait_for_collector_refresh(deadline)
+                    };
+                    assert!(!idle, "refresh finished before the provider replied");
+                    reply.release();
+                }
+            });
+        }
+        collect()
+    });
     assert_eq!(
         loading, [count; 3],
         "a cold read left part of the list unadmitted"
     );
     eprintln!("{count} repositories, longest bounded continuation {longest_wait:?}");
     if congested {
+        assert!(began.elapsed() > Duration::from_secs(5));
         let failures = populated.each_ref().map(|report| {
             report["repositories"]
                 .as_array()
@@ -3271,7 +3313,6 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     );
     for (range, start, end) in RANGES {
         let batch: Vec<_> = summaries.iter().filter(|r| r["fromAt"] == start).collect();
-        let mapped = count - if full_size { 22 } else { 1 };
         assert!((mapped..=mapped * expected_attempts as usize).contains(&batch.len()));
         assert!(batch[0]["expectedSnapshot"].is_null());
         let mut attempt = 0;
