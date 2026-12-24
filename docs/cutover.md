@@ -144,6 +144,15 @@ the full import before candidate startup. The dedicated PostgreSQL 17 service
 runs as `devcoordinator2-pg`, with a private Unix socket and no TCP listener.
 The daemon reads a root-owned mode-0600 connection file.
 
+On cold boot the daemon waits for PostgreSQL to signal readiness to systemd.
+The [PostgreSQL 17 build needs systemd support](https://www.postgresql.org/docs/17/server-start.html)
+for this signal. The database has ten minutes to start and complete recovery.
+The gateway can start independently and has five minutes to load its routes,
+bind the listeners and signal readiness. These [service start deadlines](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStartSec=)
+leave the installer's checks and the shutdown timeouts unchanged. Check
+`NRestarts` for all three units when investigating a slow boot. A service
+can be active after an earlier attempt failed.
+
 While the fence remains, the candidate accepts read operations using exact
 identities; path-based reads that could register a repository are refused.
 Periodic maintenance, external delivery and deferred recovery wait for commit.

@@ -4783,6 +4783,17 @@ mod tests {
         let receipt = activate(&mut host).unwrap();
         assert_candidate_read_calls(&runner.requests.lock().unwrap());
         let daemon_unit = std::fs::read_to_string(&world.config.daemon_unit_path).unwrap();
+        let database_unit = std::fs::read_to_string(&world.config.postgres.unit_path).unwrap();
+        for directive in ["Requires", "After"] {
+            assert!(daemon_unit.lines().any(|line| {
+                line.strip_prefix(&format!("{directive}="))
+                    .is_some_and(|units| {
+                        units
+                            .split_whitespace()
+                            .any(|unit| unit == world.config.postgres.unit)
+                    })
+            }));
+        }
         assert!(daemon_unit.contains(&format!(
             "EnvironmentFile=-{}\n",
             world.config.instance_env.display()
@@ -4792,6 +4803,19 @@ mod tests {
             world.config.instance_env.display()
         )));
         let edge_unit = std::fs::read_to_string(&world.config.edge_unit_path).unwrap();
+        // A forked postgres may still reject connections. Both cold-start
+        // windows must last until the service reports actual readiness.
+        for (unit, timeout) in [(&database_unit, "10min"), (&edge_unit, "5min")] {
+            for (key, expected) in [("Type=", "notify"), ("TimeoutStartSec=", timeout)] {
+                assert_eq!(
+                    unit.lines()
+                        .filter_map(|line| line.strip_prefix(key))
+                        .collect::<Vec<_>>(),
+                    [expected],
+                    "installed {key} for {timeout} startup"
+                );
+            }
+        }
         assert!(edge_unit.contains(&format!(
             "EnvironmentFile={}\n",
             world.config.edge_env.display()
