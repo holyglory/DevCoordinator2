@@ -302,7 +302,7 @@ impl StorageService {
         self.finish(
             &job.job_id,
             state,
-            failed.then(|| "cleanup_has_blocked_items".into()),
+            failed.then(|| blocked("cleanup_has_blocked_items")),
         )
     }
 
@@ -339,7 +339,7 @@ impl StorageService {
                     Self::invalidate_failed_observation(
                         c,
                         &group.records[*index],
-                        &error.message,
+                        &storage_error_code(error),
                         self.now_ms(),
                     )?;
                 }
@@ -360,23 +360,23 @@ impl StorageService {
                     let code = item
                         .blockers
                         .first()
-                        .map(String::as_str)
+                        .map(|code| storage_reason(code).unwrap_or("storage_blocked").to_owned())
                         .or_else(|| {
                             hold.as_ref()
                                 .filter(|h| h.item.is_none_or(|i| i == index))
-                                .map(|h| h.error.message.as_str())
+                                .map(|h| storage_error_code(&h.error))
                         })
                         .unwrap_or_else(|| {
                             if loss && !group.public.atomic {
-                                "exact_data_loss_approval_required"
+                                "exact_data_loss_approval_required".into()
                             } else {
-                                cleanup::held_code(group.public.atomic)
+                                cleanup::held_code(group.public.atomic).into()
                             }
                         });
                     let receipt = api::ItemReceipt {
                         artifact_id: item.artifact_id.clone(),
                         status: "blocked".into(),
-                        code: Some(code.into()),
+                        code: Some(code),
                         measured_bytes_before: item.allocated_bytes,
                         removed_at_ms: None,
                         space_change: None,

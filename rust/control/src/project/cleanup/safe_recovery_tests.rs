@@ -38,6 +38,76 @@ pub(super) fn check_status_advice(
     assert_eq!(serialized["plan_id"], original["plan_id"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+async fn missing_output_ends_paced_checkout_review_with_the_original_refusal() {
+    for (linked, reason, next) in [
+        (
+            false,
+            "checkout_nested_artifact_changed",
+            "project.checkout.get",
+        ),
+        (
+            true,
+            "checkout_artifact_identity_unverified",
+            "project.checkout.artifact.list",
+        ),
+    ] {
+        let fixture = CheckoutFixture::new();
+        let initial = fixture.plan();
+        let template = fixture
+            .storage
+            .stored_plan(&initial.plan_id)
+            .unwrap()
+            .records[0]
+            .clone();
+        let output = if linked {
+            checkout_build_root(&fixture).join("cache")
+        } else {
+            fixture.checkout.join("generated")
+        };
+        let record = checkout_build_record(&fixture, &template, &output, "reviewed-output");
+        if linked {
+            bind_checkout_build(&fixture, &record, "feature-checkout", "exclusive");
+        }
+        let retained = fixture.fixture._temporary.path().join("retained-output");
+        fs::rename(&output, &retained).unwrap();
+        let queued = queued_review(&fixture, "missing-output-review");
+        let reference = removal::JobReference {
+            project_id: queued.project_id,
+            job_id: queued.job.job_id.clone(),
+        };
+        fixture
+            .storage
+            .run_paced_observation_for_test(
+                queued.job,
+                caller().uid,
+                std::time::Duration::from_secs(60),
+            )
+            .await;
+        let status = fixture
+            .service
+            .checkout_remove_plan_status(reference.clone(), &caller())
+            .unwrap();
+        assert!(matches!(status.job.state, storage_api::JobState::Failed));
+        assert_eq!(status.job.job_id, reference.job_id);
+        assert!(status.job.completed_at_ms.is_some());
+        assert_eq!(status.job.error_code.as_deref(), Some(reason));
+        assert!(status.plan.is_none() && status.job.receipts.is_empty());
+        assert_eq!(status.progress.phase.as_deref(), Some("git_recheck"));
+        assert!(status.progress.git_commands > 0 && status.progress.entries_hashed > 0);
+        assert!(status.progress.wait.is_none());
+        check_status_advice(&fixture, &status.job, reason, next);
+        let replay = queued_review(&fixture, "missing-output-review");
+        assert_eq!(replay.job.job_id, reference.job_id);
+        assert_eq!(replay.job.completed_at_ms, status.job.completed_at_ms);
+        assert_eq!(replay.job.error_code, status.job.error_code);
+        assert!(fixture.checkout.join("source.txt").is_file());
+        assert!(retained.join("check-report.json").is_file());
+        assert!(!output.exists());
+    }
+}
+
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn changed_membership_during_review_and_after_admission_requires_a_new_review() {

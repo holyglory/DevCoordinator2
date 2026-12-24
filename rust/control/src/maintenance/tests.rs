@@ -195,6 +195,64 @@ async fn maintenance_exhaustion_keeps_real_plan_reads_and_mutations_responsive()
     assert_eq!(title, "Updated while maintenance waits");
 }
 
+// Periodic jobs retain their last failure. The same result transaction
+// must also release explicit jobs without leaving a running lease behind.
+#[test]
+fn terminal_reasons_are_bounded_in_postgres_and_scheduler_replies() {
+    struct Refusal(String);
+    impl Job for Refusal {
+        fn name(&self) -> &'static str {
+            "fixture-refusal"
+        }
+        fn run(&self, _: &mut Budget, _: Option<String>) -> JobResult {
+            JobResult {
+                status: JobStatus::Failed {
+                    reason: self.0.clone(),
+                },
+                rows: 1,
+                bytes: 42,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let scheduler = Scheduler::new(fixture.database.clone(), 1, 4).unwrap();
+    let longest = "ab_7".repeat(24);
+    for (reason, expected) in [
+        (longest.as_str(), longest.as_str()),
+        ("", "job_failed"),
+        ("private /fixture/data\nsecond line", "job_failed"),
+        ("code\0detail", "job_failed"),
+        ("non_ascii_é", "job_failed"),
+        ("UPPERCASE", "job_failed"),
+        (&"x".repeat(97), "job_failed"),
+    ] {
+        let step = scheduler.visit_periodic(&PeriodicJob {
+            job: Arc::new(Refusal(reason.into())),
+            run_on_start: true,
+            interval: Duration::from_secs(60),
+            budget: Duration::from_secs(1),
+            max_rows: 2,
+            max_bytes: 64,
+        });
+        assert!(matches!(step.status, JobStatus::Failed { reason } if reason == expected));
+        fixture
+            .database
+            .read(|c| {
+                assert!(c.query_row(
+                    "SELECT last_status='failed' AND last_error_code=$1 AND lease_until_ms=0
+                 AND last_rows=1 AND last_bytes=42 FROM coordinator_maintenance
+                 WHERE job_key='fixture-refusal'",
+                    [expected],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                Ok(())
+            })
+            .unwrap();
+    }
+    scheduler.shutdown_and_join();
+}
+
 struct Resumable {
     observed: Arc<Mutex<Vec<Option<String>>>>,
     fail: AtomicBool,

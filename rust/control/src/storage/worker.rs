@@ -18,6 +18,26 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// Storage providers return both reason codes and human-readable errors.
+/// Only a bounded reason or the protocol class belongs in a job or receipt.
+fn storage_reason(reason: &str) -> Option<&str> {
+    match reason {
+        crate::project::INCOMPLETE_INVENTORY => Some("checkout_git_inventory_incomplete"),
+        code if crate::maintenance::is_error_code(code) => Some(code),
+        _ => None,
+    }
+}
+
+pub(super) fn storage_error_code(error: &ProtocolError) -> String {
+    storage_reason(&error.message).map_or_else(|| error.code.to_string(), str::to_owned)
+}
+
+fn checkout_error_code(error: &ProtocolError) -> String {
+    storage_reason(&error.message)
+        .unwrap_or("checkout_review_failed")
+        .into()
+}
+
 /// Private discovery state is retained by the active job, never an API reply.
 pub struct ScanCursor {
     job_id: String,
@@ -45,7 +65,6 @@ struct ScanJob {
     target_cursor: std::sync::Mutex<Option<super::revalidate::RevalidationCursor>>,
     checkout_review: bool,
     review_cursor: std::sync::Mutex<Option<super::lifecycle::CheckoutReviewCursor>>,
-    terminal_error: std::sync::Mutex<Option<ProtocolError>>,
 }
 
 pub(super) fn initial_progress() -> api::ScanProgress {
@@ -85,7 +104,6 @@ pub(super) fn scan_job_for_test(
         target_cursor: std::sync::Mutex::new(None),
         checkout_review: false,
         review_cursor: std::sync::Mutex::new(None),
-        terminal_error: std::sync::Mutex::new(None),
     })
 }
 
@@ -167,25 +185,17 @@ impl crate::maintenance::Job for ScanJob {
             Ok(false) => JobStatus::Continue {
                 cursor: self.id.clone(),
             },
-            Err(error) => {
-                let reason = error.message.clone();
-                // Busy ownership contention and a temporary authority-database
-                // outage keep the resumable cursor alive. Other errors have
-                // already passed through reconciliation and are terminal for
-                // this accepted scan.
-                if !Self::is_transient_error(&error) {
-                    *self
-                        .terminal_error
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner()) = Some(error);
-                    return JobResult {
-                        status: JobStatus::Failed { reason },
-                        rows: budget.rows(),
-                        bytes: budget.bytes(),
-                    };
-                }
-                JobStatus::Retry { reason }
-            }
+            // Classify the original error before discarding diagnostics.
+            Err(error) if Self::is_transient_error(&error) => JobStatus::Retry {
+                reason: storage_error_code(&error),
+            },
+            Err(error) => JobStatus::Failed {
+                reason: if self.checkout_review {
+                    checkout_error_code(&error)
+                } else {
+                    storage_error_code(&error)
+                },
+            },
         };
         JobResult {
             status,
@@ -218,13 +228,6 @@ impl ScanJob {
         error.code == devcoordinator2_api::ErrorCode::Busy
             || (error.code == devcoordinator2_api::ErrorCode::StorageUnavailable
                 && error.message == "storage_database_unavailable")
-    }
-
-    fn take_terminal_error(&self) -> Option<ProtocolError> {
-        self.terminal_error
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
     }
 }
 
@@ -1000,7 +1003,7 @@ impl StorageService {
                     .blocking(move |service| service.maintain_builds(discover))
                     .await
                     .unwrap_or_else(|error| {
-                        tracing::warn!(code=%error.message, "Build storage checks deferred");
+                        tracing::warn!(code=%storage_error_code(&error), "Build storage checks deferred");
                         60_000
                     });
                 next_build = now.saturating_add(delay);
@@ -1221,7 +1224,6 @@ impl StorageService {
                                     target_cursor: std::sync::Mutex::new(None),
                                     checkout_review: job.kind == "checkout_review",
                                     review_cursor: std::sync::Mutex::new(None),
-                                    terminal_error: std::sync::Mutex::new(None),
                                 });
                                 let mut continuation = None;
                                 let mut retry_events = scheduler.retry_events();
@@ -1288,13 +1290,7 @@ impl StorageService {
                                                 Some(due)
                                             }
                                             crate::maintenance::JobStatus::Failed { reason } => {
-                                                if let Some(error) = scan.take_terminal_error() {
-                                                    break Ok(Err(error));
-                                                }
-                                                break Ok(Err(ProtocolError::new(
-                                                devcoordinator2_api::ErrorCode::StorageUnavailable,
-                                                reason,
-                                            )));
+                                                break Ok(Err(unavailable(&reason)));
                                             }
                                         },
                                         Err(_) => {
@@ -1345,17 +1341,11 @@ impl StorageService {
                     let failed_job = job.clone();
                     let _ = self
                         .blocking(move |service| {
-                            let mut latest = service.job(&failed_job.job_id).unwrap_or(failed_job);
-                            latest.state = if latest.receipts.iter().any(|r| r.status == "removed")
-                            {
-                                api::JobState::Partial
-                            } else {
-                                api::JobState::Failed
+                            let latest = service.job(&failed_job.job_id).unwrap_or(failed_job);
+                            let failure = match result {
+                                Ok(Err(e)) => e,
+                                _ => unavailable("storage_worker_interrupted"),
                             };
-                            latest.error_code = Some(match result {
-                                Ok(Err(e)) => e.message,
-                                _ => "storage_worker_interrupted".into(),
-                            });
                             if latest.kind == "revalidate" {
                                 let value = service
                                     .database
@@ -1371,16 +1361,16 @@ impl StorageService {
                                 service.commit_revalidation(
                                     &latest.job_id,
                                     &request.bound,
-                                    Err(ProtocolError::new(
-                                        devcoordinator2_api::ErrorCode::StorageUnavailable,
-                                        latest
-                                            .error_code
-                                            .as_deref()
-                                            .unwrap_or("storage_worker_interrupted"),
-                                    )),
+                                    Err(failure),
                                 )
                             } else {
-                                service.finish(&latest.job_id, latest.state, latest.error_code)
+                                let state = if latest.receipts.iter().any(|r| r.status == "removed")
+                                {
+                                    api::JobState::Partial
+                                } else {
+                                    api::JobState::Failed
+                                };
+                                service.finish(&latest.job_id, state, Some(failure))
                             }
                         })
                         .await;
@@ -1419,7 +1409,7 @@ impl StorageService {
         failure: ProtocolError,
     ) -> Result<(), ProtocolError> {
         self.checkout_review(id)?;
-        self.finish(id, api::JobState::Failed, Some(failure.message))
+        self.finish(id, api::JobState::Failed, Some(failure))
     }
 
     /// Finite execution boundary used by the native worker and acceptance fixtures.
@@ -1512,7 +1502,7 @@ impl StorageService {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(error) => {
-                            self.finish(id, api::JobState::Failed, Some(error.message))?;
+                            self.finish(id, api::JobState::Failed, Some(error))?;
                             break;
                         }
                     }
@@ -1802,7 +1792,8 @@ impl StorageService {
                     return Ok(GroupOutcome::Settled);
                 }
                 Err(error) => {
-                    updated.blockers.push(error.message.clone());
+                    let code = storage_error_code(&error);
+                    updated.blockers.push(code.clone());
                     updated.artifact.verified_at_ms = None;
                     api::ItemReceipt {
                         artifact_id: id.clone(),
@@ -1814,7 +1805,7 @@ impl StorageService {
                             "blocked"
                         }
                         .into(),
-                        code: Some(error.message),
+                        code: Some(code),
                         measured_bytes_before: record.artifact.allocated_bytes,
                         removed_at_ms: None,
                         space_change: space_change.clone(),
@@ -2068,7 +2059,7 @@ impl StorageService {
         &self,
         id: &str,
         state: api::JobState,
-        error: Option<String>,
+        error: Option<ProtocolError>,
     ) -> Result<(), ProtocolError> {
         let id = id.to_owned();
         let now = self.now_ms();
@@ -2090,7 +2081,13 @@ impl StorageService {
                     Self::complete_cancellation(c, &mut job, now)?;
                 } else {
                     job.state = state;
-                    job.error_code = error;
+                    job.error_code = error.as_ref().map(|error| {
+                        if job.kind == "checkout_review" {
+                            checkout_error_code(error)
+                        } else {
+                            storage_error_code(error)
+                        }
+                    });
                     job.completed_at_ms.get_or_insert(now);
                     // A crash after the last receipt leaves no unfinished
                     // group whose guard could release the previous claim.
@@ -2208,6 +2205,40 @@ mod tests {
         mpsc,
     };
     use tokio::sync::oneshot;
+
+    impl StorageService {
+        // Run only the accepted observation. A concurrent scheduled scan
+        // could reconcile the missing output before the review reaches it.
+        pub(crate) async fn run_paced_observation_for_test(
+            &self,
+            job: api::Job,
+            uid: u32,
+            timeout: Duration,
+        ) {
+            let key = format!("storage:{}", job.job_id);
+            let scheduler =
+                Arc::new(crate::maintenance::Scheduler::new(self.database.clone(), 1, 4).unwrap());
+            self.set_maintenance_scheduler(Arc::downgrade(&scheduler));
+            let (_stop, shutdown) = watch::channel(false);
+            let result = tokio::time::timeout(timeout, self.run_job(job, uid, shutdown)).await;
+            scheduler.shutdown_and_join();
+            result.expect("a terminal refusal must finish the accepted job");
+            self.database
+                .read(|c| {
+                    assert!(
+                        !c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM coordinator_maintenance WHERE job_key=$1)",
+                            [&key],
+                            |r| r.get::<_, bool>(0),
+                        )?,
+                        "a terminal job must release its maintenance lease"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            self.recover_jobs().unwrap();
+        }
+    }
 
     #[derive(Default)]
     struct ScanDocker {
@@ -2981,11 +3012,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn permanent_discovery_error_finishes_scan_with_terminal_state() {
+        for (message, expected) in [
+            ("fixture_discovery_failed", "fixture_discovery_failed"),
+            ("private /fixture/output\nnot a code", "storage_unavailable"),
+        ] {
+            check_terminal_scan(message, expected).await;
+        }
+    }
+
+    async fn check_terminal_scan(message: &'static str, expected: &str) {
         let fixture = Fixture::new();
         let service = failure_scan_service(
             &fixture,
             devcoordinator2_api::ErrorCode::StorageUnavailable,
-            "fixture_discovery_failed",
+            message,
         );
         let caller = system_caller();
         let scan = service
@@ -2998,43 +3038,36 @@ mod tests {
                 &caller,
             )
             .unwrap();
-        let scheduler =
-            Arc::new(crate::maintenance::Scheduler::new(fixture.database.clone(), 1, 4).unwrap());
-        service.set_maintenance_scheduler(Arc::downgrade(&scheduler));
-        let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            service.run_job(scan.clone(), caller.uid, shutdown),
-        )
-        .await
-        .expect("permanent discovery failure must finish the accepted scan");
-        scheduler.shutdown_and_join();
+        service
+            .run_paced_observation_for_test(scan.clone(), caller.uid, Duration::from_secs(5))
+            .await;
+        let service = scan_service(&fixture, Arc::new(ScanDocker::default()));
         let job = service.job(&scan.job_id).unwrap();
         assert!(matches!(job.state, api::JobState::Failed));
-        assert_eq!(job.error_code.as_deref(), Some("fixture_discovery_failed"));
-        let key = format!("storage:{}", scan.job_id);
-        assert_eq!(
-            fixture
-                .database
-                .read(|connection| Ok(connection.query_row(
-                    "SELECT count(*) FROM coordinator_maintenance WHERE job_key=$1",
-                    [&key],
-                    |row| row.get::<_, u64>(0),
-                )?))
-                .unwrap(),
-            0,
-            "terminal scan failure must remove its maintenance cursor"
-        );
+        assert_eq!(job.job_id, scan.job_id);
+        assert!(job.completed_at_ms.is_some());
+        assert_eq!(job.error_code.as_deref(), Some(expected));
+        assert!(service.pending_jobs().unwrap().is_empty());
     }
 
     #[test]
     fn database_unavailable_scan_error_remains_retryable() {
-        let fixture = Fixture::new();
-        let service = failure_scan_service(
-            &fixture,
-            devcoordinator2_api::ErrorCode::StorageUnavailable,
+        use devcoordinator2_api::ErrorCode;
+        check_scan_retry(
+            ErrorCode::StorageUnavailable,
+            "storage_database_unavailable",
             "storage_database_unavailable",
         );
+        check_scan_retry(ErrorCode::Busy, "busy /fixture/private", "ownership_busy");
+    }
+
+    fn check_scan_retry(
+        code: devcoordinator2_api::ErrorCode,
+        message: &'static str,
+        expected: &str,
+    ) {
+        let fixture = Fixture::new();
+        let service = failure_scan_service(&fixture, code, message);
         let caller = system_caller();
         let scan = service
             .scan(
@@ -3055,7 +3088,8 @@ mod tests {
             );
             match result.status {
                 crate::maintenance::JobStatus::Continue { .. } => {}
-                crate::maintenance::JobStatus::Retry { .. } => {
+                crate::maintenance::JobStatus::Retry { reason } => {
+                    assert!(crate::maintenance::is_error_code(&reason));
                     saw_retry = true;
                     break;
                 }
@@ -3064,10 +3098,7 @@ mod tests {
         }
         assert!(saw_retry);
         let progress = service.job(&scan.job_id).unwrap().scan_progress.unwrap();
-        assert_eq!(
-            progress.retry_reason.as_deref(),
-            Some("storage_database_unavailable")
-        );
+        assert_eq!(progress.retry_reason.as_deref(), Some(expected));
         assert_eq!(progress.steps_completed, 1);
         assert!(progress.last_success_at_ms.is_some());
         assert!(matches!(

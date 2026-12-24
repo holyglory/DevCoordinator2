@@ -1790,6 +1790,27 @@ mod tests {
         assert!(!advice.retryable && !advice.waitable && advice.example.is_none());
         let steps = advice.options[0].prerequisites.join(" ");
         assert!(steps.contains("project.checkout.remove.plan") && steps.contains("new"));
+        for (reason, next) in [
+            ("checkout_nested_artifact_changed", "project.checkout.get"),
+            (
+                "checkout_artifact_identity_unverified",
+                "project.checkout.artifact.list",
+            ),
+            ("checkout_artifact_limit_exceeded", "project.checkout.get"),
+            ("checkout_git_inventory_incomplete", "project.refresh"),
+            ("checkout_review_failed", "project.checkout.get"),
+        ] {
+            job.error_code = Some(reason.into());
+            job.populate_recovery();
+            let recovery = job.recovery.as_ref().expect("specific review guidance");
+            assert_eq!(recovery.reason, reason);
+            assert_eq!(recovery.options[0].operation.as_deref(), Some(next));
+            assert!(!recovery.retryable && !recovery.waitable && recovery.example.is_none());
+            if reason == "checkout_nested_artifact_changed" {
+                let steps = recovery.options[0].prerequisites.join(" ");
+                assert!(steps.contains("storage.scan") && steps.contains("storage.job.status"));
+            }
+        }
         job.error_code = Some("unclassified native failure".into());
         job.populate_recovery();
         assert!(job.recovery.is_none());

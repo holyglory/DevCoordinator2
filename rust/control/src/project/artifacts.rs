@@ -54,18 +54,17 @@ pub(crate) fn active_records(
         .query_map(params![project_id,worktree_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)))?
         .collect::<crate::database::Result<Vec<_>>>()?;
     if rows.len() > 4096 {
-        return Err(unavailable_artifact(
-            "checkout artifact associations exceed their fixed inspection bound",
-        )
-        .into());
+        return Err(unavailable_artifact("checkout_artifact_limit_exceeded").into());
     }
-    rows.into_iter().map(|(id,device,inode,physical)| {
-        let record = record(connection,&id)?;
-        if !binding_valid(&record,&physical,&device,&inode) {
-            return Err(association_conflict("an associated artifact changed identity or is unavailable; review its ownership before cleanup").into());
-        }
-        Ok(record)
-    }).collect()
+    rows.into_iter()
+        .map(|(id, device, inode, physical)| {
+            let record = record(connection, &id)?;
+            if !binding_valid(&record, &physical, &device, &inode) {
+                return Err(association_conflict("checkout_artifact_identity_unverified").into());
+            }
+            Ok(record)
+        })
+        .collect()
 }
 
 /// The same bounded inventory as refresh, including contained allocations
@@ -95,10 +94,7 @@ pub(crate) fn checkout_records(
         )?
         .collect::<crate::database::Result<Vec<_>>>()?;
     if rows.len() > 4096 {
-        return Err(unavailable_artifact(
-            "checkout storage inventory exceeds its inspection bound",
-        )
-        .into());
+        return Err(unavailable_artifact("checkout_artifact_limit_exceeded").into());
     }
     for (id, raw) in rows {
         if !seen.insert(id.clone()) {
@@ -113,9 +109,7 @@ pub(crate) fn checkout_records(
             || !native_path(&record)?.starts_with(path)
             || !binding_valid(&record, physical, &device, &inode)
         {
-            return Err(
-                association_conflict("a nested allocation changed during checkout review").into(),
-            );
+            return Err(association_conflict("checkout_nested_artifact_changed").into());
         }
         records.push(record);
     }
