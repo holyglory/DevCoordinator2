@@ -16,6 +16,7 @@ const SIDECARS: &[(&str, &[u8])] = &[
     ("active.lock", b""),
     ("stdout.lines", b"1\n"),
     ("stderr.log", b"diagnostic\n"),
+    ("reports/logs/build.log", b"finished\n"),
 ];
 const LINK: &str = "tool/bin/ignored.bin";
 const BINARY: &str = "tool/library/ignored.bin";
@@ -31,7 +32,9 @@ fn prepare() -> (CheckoutFixture, PathBuf) {
         }
         fs::write(root.join(EVIDENCE), b"ok 1 - saved proof\n").unwrap();
         for &(name, bytes) in SIDECARS {
-            fs::write(root.join(EVIDENCE).with_file_name(name), bytes).unwrap();
+            let path = root.join(EVIDENCE).with_file_name(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
         }
         fs::write(root.join(BINARY), b"\x00fixture\n").unwrap();
         fs::set_permissions(root.join(BINARY), fs::Permissions::from_mode(0o750)).unwrap();
@@ -76,6 +79,36 @@ fn preserved(f: &CheckoutFixture) -> removal::RemovalPlan {
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn preserved_ignored_files_survive_review_and_verified_checkout_removal() {
     let (f, copy) = prepare();
+    let before = preserved(&f).targets[0].retained_ignored.clone().unwrap();
+    // Git's ignored-file list omits empty branches, including empty parents.
+    let tools = f.checkout.join(EVIDENCE).with_file_name("tools");
+    fs::create_dir(&tools).unwrap();
+    own_fixture_tree(&tools);
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o2770)).unwrap();
+    assert!(
+        Command::new("/usr/bin/setfacl")
+            .args(["-m", "u:0:r-x,d:u:0:r-x"])
+            .arg(&tools)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for path in ["pending", "tools/scratch/nested", "reports/logs/deferred"] {
+        let relative = Path::new(EVIDENCE).with_file_name(path);
+        fs::create_dir_all(f.checkout.join(&relative)).unwrap();
+        assert!(!copy.join(relative).exists());
+    }
+    own_fixture_tree(&f.checkout);
+    assert_eq!(
+        fs::metadata(&tools).unwrap().permissions().mode() & 0o7777,
+        0o2770
+    );
+    let attrs =
+        crate::repository::relocation::copy_attributes(&fs::File::open(&tools).unwrap(), None)
+            .unwrap();
+    for key in ["system.posix_acl_access", "system.posix_acl_default"] {
+        assert!(attrs.iter().any(|(name, _)| name == key.as_bytes()));
+    }
     assert!(crate::storage::fs::protected_metadata_name(
         copy.file_name().unwrap()
     ));
@@ -108,6 +141,9 @@ fn preserved_ignored_files_survive_review_and_verified_checkout_removal() {
             .any(|v| v == "protected_source_or_credentials")
     );
     let plan = preserved(&f);
+    let after = plan.targets[0].retained_ignored.as_ref().unwrap();
+    assert_eq!((after.files, after.bytes), (before.files, before.bytes));
+    assert_ne!(after.fingerprint, before.fingerprint);
     let result = f.execute(f.start(&plan, None));
     assert!(
         result.targets[0].fully_removed && result.targets[0].receipt_id.is_some(),
@@ -160,6 +196,49 @@ fn preserved_ignored_changed_copy_never_authorizes_loss_or_regeneration() {
     assert_eq!(fs::read(f.checkout.join(&trace)).unwrap(), b"\x00\x01\x02");
     assert_eq!(fs::read(copy.join(&trace)).unwrap(), b"\x00\x01\x03");
     assert_unverified(&f);
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn preserved_ignored_rechecks_empty_branches_at_the_final_guard() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for change in ["replacement", "file"] {
+        let (f, copy) = prepare();
+        let dir = f.checkout.join(EVIDENCE).with_file_name("tools/temp");
+        fs::create_dir_all(&dir).unwrap();
+        own_fixture_tree(&f.checkout);
+        let plan = preserved(&f);
+        let target = dir.clone();
+        let old = f.fixture._temporary.path().join("old");
+        CHECKOUT_MUTATION.set(Some((
+            "feature-checkout",
+            CheckoutStep::FinalCheck,
+            Box::new(move || {
+                if change == "replacement" {
+                    fs::rename(&target, old).unwrap();
+                    fs::create_dir(&target).unwrap();
+                } else {
+                    fs::write(target.join("late.trace"), b"keep").unwrap();
+                }
+                own_fixture_tree(&target);
+            }),
+        )));
+        let result = f.execute(f.start(&plan, None));
+        assert_mutation_reached(change, &result);
+        assert!(!result.targets[0].fully_removed && result.targets[0].receipt_id.is_none());
+        assert!(result.job.refreshed_plan_ids.is_empty());
+        assert_eq!(
+            result.job.receipts[0].code.as_deref(),
+            Some("checkout_retained_copy_changed")
+        );
+        assert!(
+            dir.is_dir() && f.checkout.join(EVIDENCE).is_file() && copy.join(EVIDENCE).is_file()
+        );
+        if change == "file" {
+            assert_eq!(fs::read(dir.join("late.trace")).unwrap(), b"keep");
+            assert_unverified(&f);
+        }
+    }
 }
 
 #[track_caller]
@@ -295,6 +374,47 @@ fn preserved_ignored_validation_reports_cannot_exempt_protected_inputs() {
         }
     }
     preserved(&f);
+    let run = f.checkout.join(EVIDENCE).parent().unwrap().to_owned();
+    for path in [
+        run.with_file_name("other-run"),
+        run.join("AUTH.JSON"),
+        run.join("messages"),
+        run.join("private"),
+        run.join(".devcoordinator"),
+        run.join("logs/runs/partial"),
+        run.join("logs/runs"),
+    ] {
+        fs::create_dir_all(&path).unwrap();
+        own_fixture_tree(&f.checkout);
+        assert_unverified(&f);
+        fs::remove_dir(&path).unwrap();
+    }
+    let empty = run.join("scratch");
+    fs::create_dir(&empty).unwrap();
+    // Let Git enumerate it so the independent ownership guard is exercised.
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_unverified(&f);
+    own_fixture_tree(&empty);
+    preserved(&f);
+    let extra = copy.join(EVIDENCE).with_file_name("scratch");
+    fs::create_dir(&extra).unwrap();
+    own_fixture_tree(&extra);
+    assert_unverified(&f);
+    fs::remove_dir(&extra).unwrap();
+    symlink("scratch", run.join("alias")).unwrap();
+    own_fixture_tree(&run);
+    assert_unverified(&f);
+    fs::remove_file(run.join("alias")).unwrap();
+    rustix::fs::setxattr(
+        &empty,
+        "user.data",
+        b"keep",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    assert_unverified(&f);
+    fs::remove_dir(&empty).unwrap();
+    preserved(&f);
     for root in roots {
         let run = root.join(".devcoordinator/test/logs/runs/isolated");
         fs::create_dir_all(&run).unwrap();
@@ -303,6 +423,50 @@ fn preserved_ignored_validation_reports_cannot_exempt_protected_inputs() {
     }
     own_fixture_tree(f.fixture._temporary.path());
     assert_unverified(&f);
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn preserved_ignored_refuses_mounted_empty_branches() {
+    const CASE: &str = "project::cleanup::tests::preserved_ignored_tests::preserved_ignored_refuses_mounted_empty_branches";
+    let ns = fs::read_link("/proc/self/ns/mnt").unwrap();
+    let Some(parent) = std::env::var_os("DC2_TEST_EMPTY_BRANCH_MOUNT") else {
+        let run = Command::new("/usr/bin/unshare")
+            .args(["--mount", "--propagation", "private"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", CASE, "--test-threads=1"])
+            .env("DC2_TEST_EMPTY_BRANCH_MOUNT", ns)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed; 0 failed"));
+        return;
+    };
+    assert_ne!(ns, PathBuf::from(parent));
+    assert_ne!(ns, fs::read_link("/proc/1/ns/mnt").unwrap());
+    let (f, _) = prepare();
+    let dir = f.checkout.join(EVIDENCE).with_file_name("tools/empty");
+    fs::create_dir_all(&dir).unwrap();
+    own_fixture_tree(&f.checkout);
+    preserved(&f);
+    assert!(
+        Command::new("/usr/bin/mount")
+            .arg("--bind")
+            .arg(&dir)
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_unverified(&f);
+    assert!(
+        Command::new("/usr/bin/umount")
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    preserved(&f);
 }
 
 #[test]
