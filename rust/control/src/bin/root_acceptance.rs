@@ -5363,6 +5363,64 @@ fn case_checkout_generations_and_rollback(world: &mut World) -> Result<(), Strin
     Ok(())
 }
 
+// A healthy process can answer HTTP before recovery finishes publishing its
+// route. A bounded status read can then report deployment_changed. Only wait
+// for a missing comparison, never for a particular comparison result.
+fn checked_deployment_status(world: &World, id: &str) -> Result<Value, String> {
+    let response = world.call("deployment.status", json!({"deployment_id":id}))?;
+    complete_source_check(id, data(&response)?, |params| {
+        let reply = world.call("deployment.wait", params)?;
+        data(&reply).cloned()
+    })
+}
+
+fn complete_source_check(
+    id: &str,
+    first: &Value,
+    wait: impl FnOnce(Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let limit = &first["readiness"]["source_check_limit"];
+    let generation = &first["current_generation"];
+    ensure!(
+        first["deployment_id"] == id && generation.is_u64(),
+        "status did not identify the deployed generation"
+    );
+    if limit.is_null() {
+        ensure!(
+            first["readiness"]["pending_apply"].is_boolean(),
+            "status omitted the source comparison without a limit"
+        );
+        return Ok(first.clone());
+    }
+    ensure!(
+        matches!(
+            limit.as_str(),
+            Some("busy" | "timed_out" | "deployment_changed")
+        ) && first["readiness"]["pending_apply"].is_null()
+            && first["readiness"]["ready"] == false,
+        "inconsistent bounded source comparison ({})",
+        limit
+    );
+    let deadline = (time::OffsetDateTime::now_utc() + time::Duration::seconds(20))
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| error.to_string())?;
+    let result = wait(json!({"deployment_id":id,"state":"source_checked","deadline_at":deadline}))
+        .map_err(|error| format!("source check after {limit}: {error}"))?;
+    let checked = &result["status"];
+    ensure!(
+        result["completed"] == true
+            && result["timed_out"] == false
+            && checked["deployment_id"] == id
+            && &checked["current_generation"] == generation
+            && checked["readiness"]["source_check_limit"].is_null()
+            && checked["readiness"]["pending_apply"].is_boolean(),
+        "source comparison after {} did not complete on generation {}",
+        limit,
+        generation
+    );
+    Ok(checked.clone())
+}
+
 fn case_exact_candidate_keeps_data_route_and_rollback(world: &mut World) -> Result<(), String> {
     setup_web(world, "v1", true)?;
     let first = data(&world.call(
@@ -5490,21 +5548,21 @@ fn case_exact_candidate_keeps_data_route_and_rollback(world: &mut World) -> Resu
         fs::read_to_string(world.repo.join("marker.txt")).map_err(|e| e.to_string())? == "v1\n",
         "candidate changed shared source"
     );
-    let current = data(&world.call("deployment.status", json!({"deployment_id":id}))?)?.clone();
+    let current = checked_deployment_status(world, &id)?;
     ensure!(
         current["readiness"]["ready"] == true && current["readiness"]["source_state"] == "current",
         "status by ID did not retain the distinct candidate origin"
     );
     world.stop_daemon(false)?;
     world.start_daemon(None, None, None)?;
-    let recovered = data(&world.call("deployment.status", json!({"deployment_id":id}))?)?.clone();
+    let recovered = checked_deployment_status(world, &id)?;
     ensure!(
         recovered["current_generation"] == 2 && recovered["readiness"]["ready"] == true,
         "daemon reconstruction lost the candidate source binding"
     );
     fs::write(candidate.join("marker.txt"), "unreviewed after apply\n")
         .map_err(|e| e.to_string())?;
-    let changed = data(&world.call("deployment.status", json!({"deployment_id":id}))?)?.clone();
+    let changed = checked_deployment_status(world, &id)?;
     ensure!(
         changed["readiness"]["pending_apply"] == true && changed["readiness"]["ready"] == false,
         "candidate edits were not detected after daemon reconstruction"
@@ -5524,8 +5582,7 @@ fn case_exact_candidate_keeps_data_route_and_rollback(world: &mut World) -> Resu
         "rollback lost the healthy source"
     );
     ensure!(
-        data(&world.call("deployment.status", json!({"deployment_id":id}))?)?["readiness"]["ready"]
-            == true,
+        checked_deployment_status(world, &id)?["readiness"]["ready"] == true,
         "rollback did not restore ordinary declared-source comparison"
     );
     ensure!(
@@ -6098,9 +6155,7 @@ fn exercise_compose_route_recovery(
             && routes(world)?["routes"] == json!([]),
         "the unavailable Compose route retained a public binding or lost its withdrawal evidence"
     );
-    let status = || -> Result<Value, String> {
-        Ok(data(&world.call("deployment.status", json!({"deployment_id":id}))?)?.clone())
-    };
+    let status = || checked_deployment_status(world, id);
     let unavailable = status()?;
     ensure!(
         unavailable["route_port"].is_null()
@@ -8976,6 +9031,59 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_checks_wait_only_for_incomplete_comparisons_of_the_same_generation() {
+        let id = "d0123456789abcdef";
+        let mut status = json!({
+            "deployment_id": id, "current_generation": 2,
+            "readiness":{"ready":false,"pending_apply":true,"source_state":"changed_since_apply"}
+        });
+        for pending in [true, false] {
+            status["readiness"]["pending_apply"] = json!(pending);
+            status["readiness"]["ready"] = json!(!pending);
+            status["readiness"]["source_state"] = json!(if pending {
+                "changed_since_apply"
+            } else {
+                "current"
+            });
+            assert_eq!(
+                complete_source_check(id, &status, |_| panic!("already checked")).unwrap(),
+                status
+            );
+            for limit in ["busy", "timed_out", "deployment_changed"] {
+                let mut first = status.clone();
+                first["readiness"] = json!({"ready":false,"pending_apply":null,
+                    "source_state":"unknown","source_check_limit":limit});
+                let result = json!({"completed":true,"timed_out":false,"status":status});
+                let checked = complete_source_check(id, &first, |params| {
+                    assert_eq!(params["state"], "source_checked");
+                    assert_eq!(params["deployment_id"], id);
+                    assert!(params["deadline_at"].is_string());
+                    Ok(result.clone())
+                })
+                .unwrap();
+                assert_eq!(checked, status);
+                for (field, invalid) in [
+                    ("/status/deployment_id", json!("dffffffffffffffff")),
+                    ("/status/current_generation", json!(3)),
+                    ("/status/readiness/pending_apply", Value::Null),
+                    ("/completed", json!(false)),
+                    ("/timed_out", json!(true)),
+                ] {
+                    let mut bad = result.clone();
+                    *bad.pointer_mut(field).unwrap() = invalid;
+                    assert!(
+                        complete_source_check(id, &first, |_| Ok(bad)).is_err(),
+                        "{field}"
+                    );
+                }
+                assert!(complete_source_check(id, &first, |_| Err("deadline".into())).is_err());
+            }
+        }
+        status["readiness"]["pending_apply"] = Value::Null;
+        assert!(complete_source_check(id, &status, |_| panic!("no limit")).is_err());
+    }
 
     #[test]
     fn failed_apply_requires_failure_evidence_after_complete_rollback() {

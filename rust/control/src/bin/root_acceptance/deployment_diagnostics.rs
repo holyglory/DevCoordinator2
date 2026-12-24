@@ -147,10 +147,16 @@ pub(super) fn assert_frozen_worktree_candidate(world: &mut World) -> Result<(), 
         },
     )?;
     world.write_config(&original_declaration)?;
-    let recovered = data(&world.call("deployment.status", json!({"deployment_id":id}))?)?.clone();
+    let recovered = checked_deployment_status(world, &id)?;
     ensure!(
-        recovered["current_generation"] == 2 && recovered["readiness"]["pending_apply"] == true,
-        "recovery lost the exact generation or stopped detecting candidate edits"
+        recovered["current_generation"] == 2,
+        "recovery lost the exact worktree generation"
+    );
+    ensure!(
+        recovered["readiness"]["pending_apply"] == true
+            && recovered["readiness"]["source_state"] == "changed_since_apply"
+            && recovered["readiness"]["ready"] == false,
+        "recovered worktree comparison missed the candidate edit"
     );
     fs::write(candidate.join("marker.txt"), "frozen-v2\n").map_err(|e| e.to_string())?;
     let commit = commit_candidate(world, &candidate, "frozen-v3")?;
