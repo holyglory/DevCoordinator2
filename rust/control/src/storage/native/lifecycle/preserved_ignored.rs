@@ -45,6 +45,7 @@ mod native {
     // Both sides together fit the normal checkout content budget. Larger
     // inputs retain the existing loss and evidence holds.
     const MAX_FILES: usize = 512;
+    const MAX_DIRECTORIES: usize = 1024;
     const MAX_BYTES: u64 = 32 * 1024 * 1024;
     const VALIDATION: &str = ".devcoordinator/agent-validation";
 
@@ -91,6 +92,9 @@ mod native {
     }
 
     fn eligible(path: &Path) -> bool {
+        if path.as_os_str().len() > 4096 || path.components().count() > 32 {
+            return false;
+        }
         let leaf = if let Ok(relative) = path.strip_prefix(VALIDATION) {
             // Report names are tool-specific. The executor owns the entire
             // logs/runs subtree, even after it releases its active.lock.
@@ -228,6 +232,31 @@ mod native {
         started.then_some(dest)
     }
 
+    // Git lists files, not empty directories. Unlisted entries are candidates
+    // only below a run containing a copied report. Each must still open as a
+    // directory, and every descendant must pass the same checks.
+    fn queue_unlisted(
+        dir: &File,
+        relative: &Path,
+        listed: &BTreeSet<&OsStr>,
+        pending: &mut BTreeSet<PathBuf>,
+        remaining: &mut usize,
+    ) -> Option<()> {
+        for entry in unix::Dir::read_from(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if name == "." || name == ".." || listed.contains(name) {
+                continue;
+            }
+            *remaining = remaining.checked_sub(1)?;
+            let path = relative.join(name);
+            if !eligible(&path) || !pending.insert(path) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn verify(
         host: &HostBackend,
         binding: &CheckoutBinding,
@@ -278,12 +307,7 @@ mod native {
         let mut directories = BTreeMap::<PathBuf, BTreeSet<&OsStr>>::new();
         for row in names[..names.len() - 1].split(|v| *v == 0) {
             let relative = Path::new(std::str::from_utf8(row).ok()?);
-            if row.len() > 4096
-                || relative.components().count() > 32
-                || !eligible(relative)
-                || !entries.insert(relative)
-                || entries.len() > MAX_FILES
-            {
+            if !eligible(relative) || !entries.insert(relative) || entries.len() > MAX_FILES {
                 return None;
             }
             for path in relative
@@ -294,13 +318,16 @@ mod native {
                     .entry(path.parent()?.to_owned())
                     .or_default()
                     .insert(path.file_name()?);
-                if directories.len() > 1024 {
+                if directories.len() > MAX_DIRECTORIES {
                     return None;
                 }
             }
         }
         // Verify the exact recovery tree, including absence of extra files.
+        let mut pending = BTreeSet::new();
+        let mut remaining = MAX_DIRECTORIES - directories.len();
         for (dir, mut children) in directories {
+            super::super::check_deadline(context).ok()?;
             let saved = if dir.as_os_str().is_empty() {
                 copy.try_clone().ok()?
             } else {
@@ -316,6 +343,12 @@ mod native {
                 }
                 if dir.starts_with(VALIDATION) || dir == Path::new(".devcoordinator") {
                     scope.allow_reviewed_entry(dir.clone(), (&st).into(), None);
+                }
+                if dir.starts_with(VALIDATION) && dir != Path::new(VALIDATION) {
+                    queue_unlisted(&current, &dir, &children, &mut pending, &mut remaining)?;
+                    if !same(&st, &unix::fstat(&current).ok()?) {
+                        return None;
+                    }
                 }
                 bind(&mut digest, &other);
                 saved
@@ -395,6 +428,32 @@ mod native {
             if !same(&st, &stat(&a)?) || !same(&saved, &stat(&b)?) {
                 return None;
             }
+        }
+        // Extend the existing fingerprint only for source-only directories.
+        // Pop parents before their children in deterministic component order.
+        while let Some(path) = pending.pop_first() {
+            super::super::check_deadline(context).ok()?;
+            let dir = child(&source, &path, true)?;
+            let st = unix::fstat(&dir).ok()?;
+            if st.st_uid != owner
+                || copy_attributes(&dir, None).ok()?.iter().any(|(key, _)| {
+                    !matches!(
+                        key.as_slice(),
+                        b"system.posix_acl_access" | b"system.posix_acl_default"
+                    )
+                })
+            {
+                return None;
+            }
+            queue_unlisted(&dir, &path, &BTreeSet::new(), &mut pending, &mut remaining)?;
+            if !same(&st, &unix::fstat(&dir).ok()?) {
+                return None;
+            }
+            digest.update(b"empty-directory\0");
+            digest.update(path.as_os_str().as_bytes());
+            digest.update([0]);
+            bind(&mut digest, &st);
+            scope.allow_reviewed_entry(path, (&st).into(), None);
         }
         if links.iter().any(|p| !regular.contains(p.as_path()))
             || fs::identity(&copy_path).ok()? != (copy_root.dev(), copy_root.ino())

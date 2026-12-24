@@ -426,7 +426,8 @@ A recreated output prevents confirmation even when its old receipt remains.
 A trusted local caller on Linux can keep the ignored files from a linked
 checkout before requesting its removal. The copy must already exist and
 be independently readable. The review does not create, repair or delete it.
-This option covers at most 512 entries and 32 MiB per checkout.
+This option covers at most 512 ignored files and links totaling 32 MiB and
+1,024 directories including the checkout root.
 
 1. Resolve the physical repository, its execution owner, the exact checkout
    and revision, and the project's single registered build root. Check the
@@ -448,6 +449,14 @@ This option covers at most 512 entries and 32 MiB per checkout.
    streams, line indexes and any partial run. A copy cannot release that
    hold. Elsewhere in a validation run the same filenames can qualify as
    ordinary reports.
+
+   Git omits empty directories. Leave them in the checkout and out of the
+   recovery copy. A validation run with an independently preserved report
+   can include extra nested directories if there are no files anywhere
+   below them. Each directory must belong to the registered owner and may
+   carry access and default ACLs. Other extended attributes, links, mounts,
+   protected names, separate empty runs and even an empty `logs/runs/` still
+   block removal.
 3. As the registered owner, create a new mode-0700 directory under
    `<build-root>/artifacts/checkout-recovery-<id>`. Generate the ID with
    `openssl rand -hex 16`. Keep the list and any verification reports outside
@@ -464,9 +473,22 @@ This option covers at most 512 entries and 32 MiB per checkout.
    the review. The operation rechecks both trees and the other removal
    conditions before deleting anything. No proof grants authority to discard
    unrelated files or to renew an expired approval.
+
+   To check the fingerprint independently, use the existing
+   [SHA-256 input](../rust/control/src/storage/native/lifecycle/preserved_ignored.rs)
+   through the last file or link. For each additional source directory
+   including intermediate parents, append `empty-directory` and a NUL byte,
+   the checkout-relative UTF-8 slash path and a NUL byte, then the source
+   stat fields in the same `bind` format. Sort paths by component bytes,
+   parents first. On Linux x86-64, encode device and inode as 8 bytes each,
+   UID, GID and mode as 4 each, then size, change time in seconds and its
+   nanosecond fraction as 8 each, all big-endian. Finalize once. With no
+   additional directories the fingerprint is unchanged.
 5. If `checkout_retained_copy_unverified` appears in the target's blockers,
    review could not establish a safe, complete copy. Check the other blockers,
    the full ignored set, protected names, file types and ownership privately.
+   Also inspect directories omitted by Git without following links. Check
+   their run, contents, mounts and attributes before requesting a new review.
    A `checkout_retained_copy_changed` receipt means the proof no longer
    matches at removal time. Keep both trees in either case. Compare them
    locally and request a new review after resolving the difference.
