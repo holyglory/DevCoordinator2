@@ -11,6 +11,8 @@ Wants=network-online.target
 [Service]
 Type=notify
 NotifyAccess=all
+# Allow a cold host to load the routes and bind both listeners before READY.
+TimeoutStartSec=5min
 User=devcoordinator2-edge
 Group=devcoordinator2-edge
 SupplementaryGroups=devcoordinator2-clients

@@ -4,7 +4,10 @@ Description=DevCoordinator2 PostgreSQL authority
 After=local-fs.target
 
 [Service]
-Type=exec
+# The daemon depends on a working database. PostgreSQL signals readiness
+# after recovery, which can take longer than the systemd default on boot.
+Type=notify
+TimeoutStartSec=10min
 User=devcoordinator2-pg
 Group=devcoordinator2-pg
 ExecStart=/usr/lib/postgresql/17/bin/postgres -D /var/lib/devcoordinator2-postgres/data
