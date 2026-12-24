@@ -103,11 +103,11 @@ fn preserved_ignored_files_survive_review_and_verified_checkout_removal() {
         fs::metadata(&tools).unwrap().permissions().mode() & 0o7777,
         0o2770
     );
-    let attrs =
-        crate::repository::relocation::copy_attributes(&fs::File::open(&tools).unwrap(), None)
-            .unwrap();
-    for key in ["system.posix_acl_access", "system.posix_acl_default"] {
-        assert!(attrs.iter().any(|(name, _)| name == key.as_bytes()));
+    {
+        let directory = fs::File::open(&tools).unwrap();
+        for key in ["system.posix_acl_access", "system.posix_acl_default"] {
+            assert!(rustix::fs::fgetxattr(&directory, key, &mut [0; 4096]).unwrap() > 0);
+        }
     }
     assert!(crate::storage::fs::protected_metadata_name(
         copy.file_name().unwrap()
