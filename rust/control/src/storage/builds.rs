@@ -447,7 +447,7 @@ impl StorageService {
                     action: Action::Begin,
                 };
                 if let Err(e) = self.bind_build(&request, "cargo-discovery", true) {
-                    tracing::debug!(code=%e.message,"Cargo target could not be adopted");
+                    tracing::debug!(code=%super::worker::storage_error_code(&e),"Cargo target could not be adopted");
                 }
             }
         }
@@ -526,7 +526,9 @@ impl StorageService {
             match self.schedule_build(&id, stale) {
                 Ok(true) => submitted += 1,
                 Ok(false) => {}
-                Err(e) => tracing::warn!(code=%e.message,"Cargo retirement deferred"),
+                Err(e) => {
+                    tracing::warn!(code=%super::worker::storage_error_code(&e),"Cargo retirement deferred")
+                }
             }
         }
         Ok(delay)

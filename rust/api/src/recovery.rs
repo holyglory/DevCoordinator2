@@ -173,15 +173,40 @@ pub(crate) fn next_operation(
             "Preserve the tracked source in this directory. Review it in its owning Git checkout.",
             "Leave tracked files and index protections intact. Exclude the directory from cleanup and review independent outputs separately.",
         ),
-        (StorageBlocked, "checkout_git_membership_changed" | "checkout_membership_changed")
-            if checkout =>
+        (StorageBlocked, "checkout_nested_artifact_changed") if checkout => (
+            Op::ProjectCheckoutGet,
+            "Keep the checkout. A build output or cache inside it is missing or no longer matches the recorded identity.",
+            "Compare the original checkout and repository with storage.inventory. Have an administrator run storage.scan for that repository and check storage.job.status. Confirm the affected records with storage.artifact.get before requesting a new project.checkout.remove.plan with the same selection and a new key. Never reuse approval.",
+        ),
+        (StorageBlocked, "checkout_artifact_identity_unverified") if checkout => (
+            Op::ProjectCheckoutArtifactList,
+            "Check the ownership and identity of the outputs linked to this checkout. Keep any replacement in place.",
+            "Compare the original links with project.checkout.get and storage.artifact.get. Resolve missing or changed ownership before requesting a new project.checkout.remove.plan with a new key. Never transfer an approval.",
+        ),
+        (StorageBlocked, "checkout_artifact_limit_exceeded") if checkout => (
+            Op::ProjectCheckoutGet,
+            "Keep the checkout. Its output inventory exceeded the inspection limit.",
+            "Verify the checkout and all recorded build outputs and caches with the storage administrator. Leave the review blocked until every item can be inspected.",
+        ),
+        (StorageBlocked, "checkout_review_failed")
+            if source == Some(Op::ProjectCheckoutRemovePlan) =>
         {
             (
-                Op::ProjectRefresh,
-                "Refresh the same project with a new idempotency key. Follow project.job.status until the checkout inventory is current.",
-                "Compare the original checkout IDs, owners and revisions with project.status and project.checkout.get. If the selection still matches, request a new project.checkout.remove.plan with a new key and the same grouping. Preserve unverified work and never reuse a loss approval.",
+                Op::ProjectCheckoutGet,
+                "Keep the checkout in place. The review stopped without a more specific reason.",
+                "Check the original checkout, current ownership, protections and outputs. Resolve the cause before requesting a new project.checkout.remove.plan with a new key. Never transfer an approval.",
             )
         }
+        (
+            StorageBlocked,
+            "checkout_git_membership_changed"
+            | "checkout_membership_changed"
+            | "checkout_git_inventory_incomplete",
+        ) if checkout => (
+            Op::ProjectRefresh,
+            "Refresh the same project with a new idempotency key. Follow project.job.status until the checkout inventory is current.",
+            "Compare the original checkout IDs, owners and revisions with project.status and project.checkout.get. If the selection still matches, request a new project.checkout.remove.plan with a new key and the same grouping. Preserve unverified work and never reuse a loss approval.",
+        ),
         (
             StorageBlocked,
             "checkout_retained_copy_changed" | "checkout_retained_copy_unverified",

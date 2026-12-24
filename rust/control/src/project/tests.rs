@@ -3116,7 +3116,23 @@ fn artifact_associations_bind_retry_intent_ownership_and_real_external_bytes() {
             Ok(())
         })
         .unwrap();
+    // The unlinked nested target disappears while its inventory row
+    // remains live. This refusal must survive the maintenance handoff.
+    let records = || {
+        fixture.database.read(|c| {
+            artifacts::checkout_records(c, &project, &feature.worktree_id, "project-alpha", &linked)
+        })
+    };
+    assert!(
+        records()
+            .unwrap()
+            .iter()
+            .any(|r| r.artifact.artifact_id == "nested-artifact")
+    );
     fs::remove_dir_all(&nested).unwrap();
+    assert!(matches!(
+        records(), Err(DatabaseError::Domain(error)) if error.message == "checkout_nested_artifact_changed"
+    ));
     let detach = Detach {
         project_id: project.clone(),
         worktree_id: feature.worktree_id.clone(),
@@ -3257,12 +3273,10 @@ fn artifact_associations_bind_retry_intent_ownership_and_real_external_bytes() {
         .unwrap();
     assert!(!associations.associations[0].identity_valid);
     assert_eq!(associations.associations[0].location.allocated_bytes, None);
-    assert!(
-        fixture
-            .database
-            .read(|c| artifacts::active_records(c, &project, &primary.worktree_id))
-            .is_err()
-    );
+    assert!(matches!(
+        fixture.database.read(|c| artifacts::active_records(c, &project, &primary.worktree_id)),
+        Err(DatabaseError::Domain(error)) if error.message == "checkout_artifact_identity_unverified"
+    ));
     drain(&service, &project, "replacement-output");
     let stale = service.status(reference(&project), &caller()).unwrap();
     assert_eq!(stale.storage.build_bytes, None);

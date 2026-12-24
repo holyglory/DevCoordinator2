@@ -215,7 +215,7 @@ impl StorageService {
                 return Ok(job);
             }
             let cancelled = matches!(job.state, api::JobState::Cancelling);
-            let mut code = result.as_ref().err().map(|error| error.message.clone());
+            let mut code = result.as_ref().err().map(super::worker::storage_error_code);
             let mut refreshed = result.is_ok();
             if !cancelled {
                 locks::ensure_tree_editable(connection, &bound.resource_key, &bound.ancestor_keys, Some(id))?;
@@ -586,6 +586,26 @@ mod tests {
         let receipt = service.job(&job.job_id).unwrap().receipts.remove(0);
         assert_eq!(receipt.status, "blocked");
         assert_eq!(receipt.artifact_id, "target");
+        assert_eq!(
+            receipt.code.as_deref(),
+            Some("docker_observation_incomplete")
+        );
+        let invalid = service
+            .revalidate(request(&failed, "private-error"), &caller())
+            .unwrap();
+        service
+            .commit_revalidation(
+                &invalid.job_id,
+                &failed,
+                Err(blocked("private /fixture/output").with_detail("private detail")),
+            )
+            .unwrap();
+        let held = service.job(&invalid.job_id).unwrap();
+        assert_eq!(held.error_code.as_deref(), Some("storage_blocked"));
+        assert_eq!(held.receipts[0].code, held.error_code);
+        assert!(!json(&held).unwrap().contains("private"));
+        let failed = service.record("target").unwrap();
+        assert!(!json(&failed).unwrap().contains("private /fixture/output"));
         let queued = service
             .revalidate(request(&failed, "queued-cancel"), &caller())
             .unwrap();

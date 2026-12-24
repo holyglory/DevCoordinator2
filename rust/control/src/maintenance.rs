@@ -15,6 +15,15 @@ use tokio::sync::{oneshot, watch};
 
 const CONTINUATION_DELAY: Duration = Duration::from_millis(100);
 
+/// Match coordinator_maintenance.last_error_code. Never turn arbitrary
+/// diagnostics into a plausible reason by truncating or rewriting them.
+pub(crate) fn is_error_code(reason: &str) -> bool {
+    (1..=96).contains(&reason.len())
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Wait for the same delay recorded for a successful, resumable step.
 pub(crate) async fn wait_for_continuation() {
     tokio::time::sleep(CONTINUATION_DELAY).await;
@@ -539,7 +548,7 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepRepl
             .flatten()
     });
     let cursor = request.cursor.clone().or(stored_cursor);
-    let result = if budget.cancelled() {
+    let mut result = if budget.cancelled() {
         JobResult {
             status: JobStatus::Continue {
                 cursor: cursor.clone().unwrap_or_default(),
@@ -559,6 +568,13 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepRepl
             bytes: 0,
         })
     };
+    // Both periodic and explicit jobs write their result before the latter
+    // release their cursor. Keep that transaction and the reply code-only.
+    if let JobStatus::Failed { reason } | JobStatus::Retry { reason } = &mut result.status
+        && !is_error_code(reason)
+    {
+        *reason = "job_failed".into();
+    }
     // An empty poll still completed. A cancelled or empty yield at the
     // same cursor leaves the retry count intact.
     let retries = match &result.status {
