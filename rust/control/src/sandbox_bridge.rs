@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tracing::{error, info};
 
-use crate::daemon::{App, PeerCredentials};
+use crate::daemon::{App, InstallationWatchError, PeerCredentials};
 
 pub const DEFAULT_DIR: &str = "/tmp/devcoordinator2-bridge";
 pub const DEFAULT_SOCKET: &str = "/run/devcoordinator2/daemon.sock";
@@ -173,6 +173,34 @@ fn scan_requests(
     Ok(claimed)
 }
 
+fn watcher_failure_cause(failure: &InstallationWatchError) -> String {
+    // Linux reuses these codes for inotify limits. Do not apply those
+    // meanings to marker inspection, signal reads or response persistence.
+    #[cfg(target_os = "linux")]
+    if let InstallationWatchError::Setup(error) = failure {
+        match error.raw_os_error() {
+            Some(code @ libc::EMFILE) => {
+                return format!(
+                    "watcher instance or open file descriptor limit reached, OS error {code}"
+                );
+            }
+            Some(code @ libc::ENOSPC) => {
+                return format!(
+                    "watch limit reached or kernel resources unavailable, OS error {code}"
+                );
+            }
+            _ => {}
+        }
+    }
+    // Preserve the OS cause without forwarding paths or arbitrary text.
+    let (InstallationWatchError::Setup(error) | InstallationWatchError::Observation(error)) =
+        failure;
+    error.raw_os_error().map_or_else(
+        || error.kind().to_string(),
+        |code| io::Error::from_raw_os_error(code).to_string(),
+    )
+}
+
 async fn process_claimed(
     directory: &Path,
     id: &str,
@@ -208,14 +236,18 @@ async fn process_claimed(
                             ),
                         )
                     }
-                    _ = app.wait_for_installation_fence() => {
-                        ResponseEnvelope::failure(
-                            id,
-                            crate::client::reconnectable_wait_error(
-                                &reconnect_request,
-                                "installation in progress; reconnect the same wait using its original identity",
-                            ),
-                        )
+                    observed = app.wait_for_installation_fence() => {
+                        let error = match observed {
+                            Ok(()) => crate::daemon::installation_wait_error(&reconnect_request),
+                            Err(error) => {
+                                let cause = watcher_failure_cause(&error);
+                                crate::client::reconnectable_wait_error(
+                                    &reconnect_request,
+                                    &format!("The installation watcher is unavailable ({cause}). When it recovers, reconnect the same wait using its original identity and deadline."),
+                                )
+                            }
+                        };
+                        ResponseEnvelope::failure(id, error)
                     }
                     response = app.dispatch(request, peer) => response,
                 }
@@ -443,7 +475,7 @@ mod tests {
             _: &crate::access::Caller,
             _: crate::daemon::WaitContext,
         ) -> Option<Result<crate::daemon::DeferredOperation, ProtocolError>> {
-            assert_eq!(operation, "event.wait");
+            assert!(matches!(operation, "event.wait" | "test.wait"));
             self.0.notify_one();
             Some(Ok(Box::pin(std::future::pending())))
         }
@@ -453,6 +485,9 @@ mod tests {
         let path = directory.join(format!("{id}.processing"));
         let params = match operation {
             "event.wait" => json!({"filters":[{"filter_id":"fixture","categories":["health"]}]}),
+            "test.wait" => json!({
+                "path":"/private-fixture","run_id":"accepted-run","deadline_at":"2099-01-01T00:00:00Z"
+            }),
             "task.create" => json!({"title":"fixture mutation","kind":"improvement"}),
             "storage.register" => {
                 json!({"artifact_id":"sa0123456789abcdef01234567","expected_revision":1,
@@ -475,6 +510,90 @@ mod tests {
         path
     }
 
+    fn wait_failure(directory: &Path, id: &str) -> devcoordinator2_api::ErrorBody {
+        assert!(!directory.join(format!("{id}.processing")).exists());
+        let response = directory.join(format!("{id}.response"));
+        let metadata = response.metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        let raw = fs::read(response).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("private-"));
+        let ResponseEnvelope::Failure {
+            id: actual, error, ..
+        } = serde_json::from_slice(&raw).unwrap()
+        else {
+            panic!("interrupted wait unexpectedly succeeded");
+        };
+        assert_eq!(actual, id);
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+        let guidance = error.recovery.as_ref().expect("wait recovery guidance");
+        assert_eq!(guidance.state.as_deref(), Some("reconnect_required"));
+        assert_eq!(guidance.reason, error.detail);
+        assert!(guidance.retryable && guidance.waitable);
+        *error
+    }
+
+    async fn start_observer(
+        directory: &Path,
+        id: &'static str,
+        operation: &str,
+        app: &Arc<App>,
+        executor: &PendingObserver,
+        shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<io::Result<()>> {
+        let processing = claimed_request(directory, id, operation);
+        let dir = directory.to_owned();
+        let observer_app = app.clone();
+        let mut observer = tokio::spawn(async move {
+            process_claimed(&dir, id, &processing, observer_app, shutdown).await
+        });
+        let started = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut observer => {
+                    result.unwrap().unwrap();
+                    let error = wait_failure(directory, id);
+                    panic!("bridge wait exited before dispatch ({:?}): {}", error.code, error.detail);
+                }
+                () = executor.0.notified() => {}
+            }
+        }).await;
+        if started.is_err() {
+            observer.abort();
+            panic!("bridge wait never entered dispatch");
+        }
+        observer
+    }
+
+    async fn rejected_wait(
+        directory: &Path,
+        id: &str,
+        app: &Arc<App>,
+    ) -> devcoordinator2_api::ErrorBody {
+        let processing = claimed_request(directory, id, "test.wait");
+        let (_stop, shutdown) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            process_claimed(directory, id, &processing, app.clone(), shutdown),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        wait_failure(directory, id)
+    }
+
+    async fn finish_observer(
+        directory: &Path,
+        id: &str,
+        mut observer: tokio::task::JoinHandle<io::Result<()>>,
+    ) -> devcoordinator2_api::ErrorBody {
+        let Ok(result) = tokio::time::timeout(Duration::from_secs(2), &mut observer).await else {
+            observer.abort();
+            panic!("bridge wait was not interrupted");
+        };
+        result.unwrap().unwrap();
+        wait_failure(directory, id)
+    }
+
     #[tokio::test]
     async fn bridge_observer_receives_cutover_and_can_reconnect_after_fence_removal() {
         let temporary = tempdir().unwrap();
@@ -483,46 +602,83 @@ mod tests {
         let executor = Arc::new(PendingObserver(tokio::sync::Notify::new()));
         let app =
             Arc::new(App::with_executor(None, executor.clone()).with_installation_fence(endpoint));
-        let (shutdown_tx, shutdown) = watch::channel(false);
-        let processing = claimed_request(directory, "abcdef", "event.wait");
-        let dir = directory.to_owned();
-        let observer_app = app.clone();
-        let observer = tokio::spawn(async move {
-            process_claimed(&dir, "abcdef", &processing, observer_app, shutdown).await
-        });
-        tokio::time::timeout(Duration::from_secs(2), executor.0.notified())
-            .await
-            .unwrap();
+        let (stop, _) = watch::channel(false);
+        let start = |id, operation| {
+            start_observer(directory, id, operation, &app, &executor, stop.subscribe())
+        };
+        let first = start("abcdef", "event.wait").await;
+        let second = start("abcdea", "test.wait").await;
+        assert_eq!(app.bridge_waiter_count(), 2);
         fs::write(directory.join("daemon.pre-cutover.sock"), "fixture fence").unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), observer).await;
-        // Ensure a failing baseline cannot leave an endless task behind.
-        let _ = shutdown_tx.send(true);
-        result
-            .expect("bridge observer was not interrupted by cutover")
-            .unwrap()
-            .unwrap();
-        let response: ResponseEnvelope =
-            serde_json::from_slice(&fs::read(directory.join("abcdef.response")).unwrap()).unwrap();
+        for (id, observer) in [("abcdef", first), ("abcdea", second)] {
+            let error = finish_observer(directory, id, observer).await;
+            assert!(error.detail.contains("installation in progress"));
+        }
+        assert_eq!(app.bridge_waiter_count(), 0);
+        // A newly arriving wait must not enter dispatch during cutover.
         assert!(
-            matches!(response, ResponseEnvelope::Failure { error, .. } if error.code == ErrorCode::DaemonUnavailable)
+            rejected_wait(directory, "abcdeb", &app)
+                .await
+                .detail
+                .contains("installation in progress")
         );
-        assert!(!directory.join("abcdef.processing").exists());
         fs::remove_file(directory.join("daemon.pre-cutover.sock")).unwrap();
-        let (stop, shutdown) = watch::channel(false);
-        let processing = claimed_request(directory, "abcdee", "event.wait");
-        let dir = directory.to_owned();
-        let reconnected = tokio::spawn(async move {
-            process_claimed(&dir, "abcdee", &processing, app, shutdown).await
-        });
-        tokio::time::timeout(Duration::from_secs(2), executor.0.notified())
-            .await
-            .unwrap();
+        let reconnected = start("abcdee", "event.wait").await;
         stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), reconnected)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let error = finish_observer(directory, "abcdee", reconnected).await;
+        assert!(error.detail.contains("restarting"));
+        assert_eq!(app.bridge_waiter_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn bridge_watcher_failure_preserves_wait_identity_and_recovers() {
+        let temporary = tempdir().unwrap();
+        let directory = temporary.path();
+        let runtime = directory.join("private-runtime");
+        let executor = Arc::new(PendingObserver(tokio::sync::Notify::new()));
+        let app = Arc::new(
+            App::with_executor(None, executor.clone())
+                .with_installation_fence(runtime.join("daemon.sock")),
+        );
+        let (stop, _) = watch::channel(false);
+        let check_failure = |error: devcoordinator2_api::ErrorBody| {
+            assert!(error.detail.contains("watcher is unavailable"));
+            assert!(!error.detail.contains("installation in progress"));
+            assert!(error.detail.contains("original identity and deadline"));
+            let guidance = error.recovery.unwrap();
+            assert_eq!(guidance.run_id.as_deref(), Some("accepted-run"));
+            assert_eq!(guidance.options.len(), 1);
+            assert_eq!(guidance.options[0].operation.as_deref(), Some("test.wait"));
+            assert_eq!(guidance.options[0].target.as_deref(), Some("accepted-run"));
+        };
+        check_failure(rejected_wait(directory, "aabbcc", &app).await);
+        assert_eq!(app.bridge_waiter_count(), 0);
+        fs::create_dir(&runtime).unwrap();
+        let start =
+            |id, shutdown| start_observer(directory, id, "test.wait", &app, &executor, shutdown);
+        let (cancel, shutdown) = watch::channel(false);
+        let first = start("aabbcd", shutdown).await;
+        let second = start("aabbce", stop.subscribe()).await;
+        let third = start("aabbcf", stop.subscribe()).await;
+        assert_eq!(app.bridge_waiter_count(), 3);
+        cancel.send(true).unwrap();
+        assert!(
+            finish_observer(directory, "aabbcd", first)
+                .await
+                .detail
+                .contains("restarting")
+        );
+        assert_eq!(app.bridge_waiter_count(), 2);
+        // A live watch on the old directory must not strand either waiter.
+        fs::rename(&runtime, directory.join("moved")).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        check_failure(finish_observer(directory, "aabbce", second).await);
+        check_failure(finish_observer(directory, "aabbcf", third).await);
+        assert_eq!(app.bridge_waiter_count(), 0);
+        let recovered = start("aabbca", stop.subscribe()).await;
+        fs::write(runtime.join("daemon.pre-cutover.sock"), "fixture fence").unwrap();
+        let error = finish_observer(directory, "aabbca", recovered).await;
+        assert!(error.detail.contains("installation in progress"));
     }
 
     struct CountingExecutor(std::sync::atomic::AtomicUsize);

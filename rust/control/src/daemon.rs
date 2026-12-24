@@ -1,5 +1,7 @@
 use std::future::Future;
-use std::path::Path;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,13 +138,117 @@ impl OperationExecutor for PingExecutor {
     }
 }
 
+fn socket_parent(socket: &Path) -> &Path {
+    socket
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn installation_wait_error(request: &RequestEnvelope) -> ProtocolError {
+    crate::client::reconnectable_wait_error(
+        request,
+        "Coordinator installation in progress. After recovery, reconnect the same wait using its original identity and deadline.",
+    )
+}
+
+struct InstallationFence {
+    endpoint: PathBuf,
+    marker: PathBuf,
+    bridge: std::sync::Mutex<std::sync::Weak<tokio::sync::Mutex<BridgeObservation>>>,
+}
+
+enum BridgeObservation {
+    Watching {
+        events: crate::socket_endpoint::SocketEvents,
+        directory: (u64, u64),
+    },
+    Interrupted(Result<(), InstallationWatchError>),
+}
+
+#[derive(Clone)]
+pub(crate) enum InstallationWatchError {
+    Setup(Arc<io::Error>),
+    Observation(Arc<io::Error>),
+}
+
+impl From<io::Error> for InstallationWatchError {
+    fn from(error: io::Error) -> Self {
+        Self::Observation(Arc::new(error))
+    }
+}
+
+impl InstallationFence {
+    fn directory_id(parent: &Path) -> io::Result<(u64, u64)> {
+        let metadata = parent.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    fn subscribe(
+        &self,
+        parent: &Path,
+    ) -> Result<Arc<tokio::sync::Mutex<BridgeObservation>>, InstallationWatchError> {
+        let mut current = self.bridge.lock().unwrap();
+        if let Some(active) = current.upgrade() {
+            return Ok(active);
+        }
+        let active = Arc::new(tokio::sync::Mutex::new(BridgeObservation::Watching {
+            directory: Self::directory_id(parent)?,
+            events: crate::socket_endpoint::SocketEvents::new(parent)
+                .map_err(|error| InstallationWatchError::Setup(Arc::new(error)))?,
+        }));
+        *current = Arc::downgrade(&active);
+        Ok(active)
+    }
+
+    async fn observe(
+        &self,
+        events: &mut crate::socket_endpoint::SocketEvents,
+        directory: (u64, u64),
+    ) -> io::Result<()> {
+        loop {
+            if self.marker.try_exists()? {
+                return Ok(());
+            }
+            // A watch on a renamed directory no longer covers the marker.
+            if Self::directory_id(socket_parent(&self.endpoint))? != directory {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            events.changed().await?;
+        }
+    }
+
+    async fn wait(&self) -> Result<(), InstallationWatchError> {
+        if self.marker.try_exists()? {
+            return Ok(());
+        }
+        // Subscribe before dispatch. One observer reads the descriptor. If it
+        // finishes its own request, the next takes over without a gap. The
+        // last observer drops the descriptor, even on cancellation.
+        let active = self.subscribe(socket_parent(&self.endpoint))?;
+        let mut observation = active.lock().await;
+        let result = match &mut *observation {
+            BridgeObservation::Interrupted(result) => return result.clone(),
+            BridgeObservation::Watching { events, directory } => self
+                .observe(events, *directory)
+                .await
+                .map_err(InstallationWatchError::from),
+        };
+        // Reconnecting callers need a fresh observation, even if other
+        // subscribers have yet to receive this fence or watcher failure.
+        *self.bridge.lock().unwrap() = Default::default();
+        *observation = BridgeObservation::Interrupted(result.clone());
+        result
+    }
+}
+
 #[derive(Clone)]
 pub struct App {
     #[cfg(feature = "test-fixtures")]
     fixture_image: Option<(u64, u64)>,
     edge_uid: Option<u32>,
     executor: Arc<dyn OperationExecutor>,
-    installation_endpoint: Option<std::path::PathBuf>,
+    installation_fence: Option<Arc<InstallationFence>>,
     request_slots: Arc<Semaphore>,
     read_slots: Arc<Semaphore>,
     action_slots: Arc<Semaphore>,
@@ -158,7 +264,7 @@ impl App {
             fixture_image: None,
             edge_uid: None,
             executor: Arc::new(PingExecutor { socket_display }),
-            installation_endpoint: None,
+            installation_fence: None,
             request_slots: Arc::new(Semaphore::new(16)),
             read_slots: Arc::new(Semaphore::new(16)),
             action_slots: Arc::new(Semaphore::new(4)),
@@ -173,7 +279,7 @@ impl App {
             fixture_image: None,
             edge_uid,
             executor,
-            installation_endpoint: None,
+            installation_fence: None,
             request_slots: Arc::new(Semaphore::new(16)),
             read_slots: Arc::new(Semaphore::new(16)),
             action_slots: Arc::new(Semaphore::new(4)),
@@ -191,22 +297,26 @@ impl App {
     }
 
     pub fn with_installation_fence(mut self, socket_path: std::path::PathBuf) -> Self {
-        self.installation_endpoint = Some(socket_path);
+        self.installation_fence = Some(Arc::new(InstallationFence {
+            marker: socket_path.with_file_name("daemon.pre-cutover.sock"),
+            endpoint: socket_path,
+            bridge: Default::default(),
+        }));
         self
     }
 
-    pub(crate) async fn wait_for_installation_fence(&self) -> std::io::Result<()> {
-        let Some(endpoint) = &self.installation_endpoint else {
+    pub(crate) async fn wait_for_installation_fence(&self) -> Result<(), InstallationWatchError> {
+        let Some(fence) = &self.installation_fence else {
             return std::future::pending().await;
         };
-        let parent = endpoint.parent().unwrap_or_else(|| Path::new("."));
-        let mut events = crate::socket_endpoint::SocketEvents::new(parent)?;
-        loop {
-            if endpoint.with_file_name("daemon.pre-cutover.sock").exists() {
-                return Ok(());
-            }
-            events.changed().await?;
-        }
+        fence.wait().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_waiter_count(&self) -> usize {
+        self.installation_fence
+            .as_ref()
+            .map_or(0, |fence| fence.bridge.lock().unwrap().strong_count())
     }
 
     pub async fn dispatch(
@@ -227,12 +337,12 @@ impl App {
         let registration_budget =
             (request.operation == "storage.register").then(|| registration::Deadline::new(age));
         let id = request.id.clone();
-        if self.installation_endpoint.as_ref().is_some_and(|path| {
+        if self.installation_fence.as_ref().is_some_and(|fence| {
             // Candidate reads support frozen-source comparisons. A path could
             // implicitly register a repository, so only exact-identity reads
             // are allowed before committing normal mutation admission.
-            path.with_file_name("daemon.pre-cutover.sock").exists()
-                && (!path.exists()
+            fence.marker.exists()
+                && (!fence.endpoint.exists()
                     || !devcoordinator2_api::operation(&request.operation)
                         .is_some_and(|op| op.policy.read_only() && !op.passive_wait())
                     || request
@@ -249,6 +359,9 @@ impl App {
                         "The installation is still in progress. No run was created.",
                     ),
                 );
+            }
+            if crate::client::is_passive_wait_operation(&request.operation) {
+                return ResponseEnvelope::failure(id, installation_wait_error(&request));
             }
             return ResponseEnvelope::failure(
                 id,
@@ -287,9 +400,9 @@ impl App {
         };
         if admission.is_some()
             && self
-                .installation_endpoint
+                .installation_fence
                 .as_ref()
-                .is_some_and(|path| path.with_file_name("daemon.pre-cutover.sock").exists())
+                .is_some_and(|fence| fence.marker.exists())
         {
             return ResponseEnvelope::failure(
                 id,
@@ -407,14 +520,11 @@ impl App {
             return Ok(None);
         }
         if self
-            .installation_endpoint
+            .installation_fence
             .as_ref()
-            .is_some_and(|path| path.with_file_name("daemon.pre-cutover.sock").exists())
+            .is_some_and(|fence| fence.marker.exists())
         {
-            return Err(ProtocolError::new(
-                ErrorCode::DaemonUnavailable,
-                "installation in progress; reconnect this wait after recovery",
-            ));
+            return Err(installation_wait_error(request));
         }
         let permit = Arc::clone(&self.wait_preparations)
             .try_acquire_owned()
@@ -530,7 +640,7 @@ pub struct DaemonEndpoint {
 
 impl DaemonEndpoint {
     pub async fn bind(socket_path: &Path) -> std::io::Result<Self> {
-        let parent = socket_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = socket_parent(socket_path);
         tokio::fs::create_dir_all(parent).await?;
         let changes = crate::socket_endpoint::SocketEvents::new(parent)?;
         let endpoint = crate::socket_endpoint::SocketEndpoint::bind(socket_path).await?;
@@ -1273,6 +1383,7 @@ mod tests {
 
     #[tokio::test]
     async fn installation_fence_accepts_the_replacement_endpoint() {
+        assert_eq!(socket_parent(Path::new("daemon.sock")), Path::new("."));
         let temporary = tempdir().unwrap();
         let socket = temporary.path().join("custom.sock");
         let fence = temporary.path().join("daemon.pre-cutover.sock");
@@ -1305,6 +1416,32 @@ mod tests {
             replacement.dispatch(ping(), peer).await,
             ResponseEnvelope::Success { .. }
         ));
+        // The socket prepares a wait directly. The bridge can also encounter
+        // the fence inside dispatch if it appears just after subscription.
+        let mut wait = ping();
+        wait.operation = "deployment.wait".into();
+        wait.params = serde_json::json!({
+            "deployment_id":"fixture", "state":"ready", "deadline_at":"2099-01-01T00:00:00Z"
+        });
+        let Err(direct) = replacement.deferred(&wait, peer).await else {
+            panic!("installation admitted a socket observer");
+        };
+        let ResponseEnvelope::Failure { error, .. } = replacement.dispatch(wait, peer).await else {
+            panic!("installation admitted a bridge observer");
+        };
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(direct.code, error.code);
+        assert_eq!(direct.recovery, error.recovery);
+        let recovery = error.recovery.unwrap();
+        assert_eq!(recovery.state.as_deref(), Some("reconnect_required"));
+        assert_eq!(recovery.deployment_id.as_deref(), Some("fixture"));
+        assert!(recovery.waitable && recovery.retryable);
+        assert_eq!(recovery.options.len(), 1);
+        assert_eq!(
+            recovery.options[0].operation.as_deref(),
+            Some("deployment.wait")
+        );
+        assert_eq!(recovery.options[0].target.as_deref(), Some("fixture"));
         let mut mutation = ping();
         mutation.operation = "repository.register".into();
         assert!(
