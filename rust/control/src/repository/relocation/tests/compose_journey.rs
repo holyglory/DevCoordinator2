@@ -183,9 +183,10 @@ fn compose(world: &World, labels: bool, external: Option<&Path>) -> String {
     for (name, mode) in [("isolated", "none"), ("bridge_worker", "bridge")] {
         value["services"][name] = serde_json::json!({"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["exec sleep 300"],"network_mode":mode});
     }
+    // Cover the image's VOLUME with the store that must survive disappearance.
+    // Only the isolated service needs an implicit volume for the rebind check.
     value["volumes"]["dormant"] = serde_json::json!({});
-    value["services"]["bridge_worker"]["volumes"] =
-        serde_json::json!([{"type":"volume","source":"dormant","target":"/stored"}]);
+    value["services"]["bridge_worker"]["volumes"] = serde_json::json!([{"type":"volume","source":"dormant","target":"/var/lib/postgresql/data"}]);
     if labels {
         for name in ["worker", "bootstrap", "isolated", "bridge_worker"] {
             value["services"][name]["labels"] = serde_json::json!({"devcoordinator2.deployment":"${DC2_DEPLOYMENT}","devcoordinator2.repository":world.registered.repository_id,"devcoordinator2.worktree":world.registered.worktree_id,"devcoordinator2.component":"${DC2_COMPONENT}","devcoordinator2.generation":"${DC2_GENERATION}"});
@@ -495,6 +496,16 @@ fn service_id(project: &str, service: &str) -> ExactContainerId {
         .collect::<Vec<_>>();
     assert_eq!(ids.len(), 1, "expected exactly one {service} container");
     ids[0].clone()
+}
+#[track_caller]
+fn data_volume(container: &ExactContainerId) -> String {
+    let info = DockerCli::system().inspect(container).unwrap();
+    let mounts = info["Mounts"].as_array().unwrap();
+    assert_eq!(mounts.len(), 1, "unexpected extra storage on the service");
+    let mount = &mounts[0];
+    assert_eq!(mount["Type"], "volume");
+    assert_eq!(mount["Destination"], "/var/lib/postgresql/data");
+    mount["Name"].as_str().unwrap().to_owned()
 }
 fn request(receipt: &api::Receipt, action: RebindAction) -> Rebind {
     Rebind {
@@ -884,12 +895,24 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
         if let Some(binding) = &binding {
             binding.assert_container(&world.old, &original);
         }
-        if missing {
-            exec(
-                &service_id(&original_project, "bridge_worker"),
-                "printf dormant > /stored/original-data",
+        let bridge = |project: &str| {
+            let container = service_id(project, "bridge_worker");
+            assert_eq!(
+                data_volume(&container),
+                format!("{original_project}_dormant")
             );
-        }
+            container
+        };
+        let implicit = missing.then(|| {
+            let name = data_volume(&service_id(&original_project, "isolated"));
+            assert_eq!(name.len(), 64);
+            assert!(name.bytes().all(|b| b.is_ascii_hexdigit()));
+            exec(
+                &bridge(&original_project),
+                "printf dormant > /var/lib/postgresql/data/original-data",
+            );
+            name
+        });
         deployments
             .control("stop", None, None, Some(&id), None, &world.caller)
             .unwrap();
@@ -1112,7 +1135,11 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
             devcoordinator2_api::ErrorCode::ConfigurationConflict
         );
         let replacement = one(&replacement_project);
-        if missing {
+        if let Some(name) = implicit {
+            assert_eq!(
+                data_volume(&service_id(&replacement_project, "isolated")),
+                name
+            );
             let ids = DockerCli::system()
                 .compose_container_ids(&replacement_project)
                 .unwrap();
@@ -1358,8 +1385,8 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
             assert_eq!(rolled.state, "running");
             if missing {
                 exec(
-                    &service_id(&replacement_project, "bridge_worker"),
-                    "test \"$(cat /stored/original-data)\" = dormant",
+                    &bridge(&replacement_project),
+                    "test \"$(cat /var/lib/postgresql/data/original-data)\" = dormant",
                 );
             }
 
