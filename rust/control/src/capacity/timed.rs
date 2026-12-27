@@ -91,7 +91,7 @@ impl CapacityBroker {
             Arc::new(TestUnit {
                 unit: unit.to_owned(),
                 checks: checks.iter().cloned().collect(),
-                systemd,
+                systemd: systemd.test_cpu_control().unwrap_or(systemd),
             }),
         );
         Ok(())

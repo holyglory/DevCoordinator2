@@ -53,8 +53,8 @@ Concurrent sibling checks in that service share the same cores. Other
 managed test services, including new arrivals, run on the remaining cores.
 System activity outside those services can still compete for CPU time.
 
-After the last timed permit ends, the services inherit their normal CPU
-access again, including on failure or cancellation. The reservation belongs
+After the last timed permit ends, Coordinator restores access to the full
+CPU list of the parent slice, including on failure or cancellation. The reservation belongs
 to the transient services and ends with their removal on restart recovery.
 Remote and supervised runs cannot request it. A host needs working systemd
 CPU placement and at least five available whole cores. If placement cannot

@@ -96,6 +96,15 @@ pub(super) fn exercise(world: &mut World) -> Result<(), String> {
     ] {
         config.push_str(&check_toml(name, &command, &[], requires, "process", &[])?);
     }
+    // Hold a real process inside a check that will then return a failure.
+    let mut fail = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        r#""$@" && exit 7"#.into(),
+        "fixture".into(),
+    ];
+    fail.extend(command);
+    config.push_str(&format!("[test.fail]\ntimeout_seconds=120\n[[test.fail.check]]\nname='exit'\ntier='release'\ncommand={}\n",command_json(&fail)?));
     world.write_config(&config)?;
     world.git(&["add", "."])?;
     world.git(&["commit", "-qm", "held checks for CPU reservation"])?;
@@ -186,8 +195,53 @@ pub(super) fn exercise(world: &mut World) -> Result<(), String> {
             deadline,
         )?;
         restore(&ordinary, &all)?;
+
+        let failing = world.start_fresh(
+            json!({"path":measured,"test":"fail","timed_checks":["exit"]}),
+            Some(test_run_id(&cancel)?),
+        )?;
+        let timed_failure = Check::ready(&listener)?;
+        ensure!(
+            timed_failure.cpus()? == timed && ordinary.cpus()? == other,
+            "failed check was not placed"
+        );
+        timed_failure.finish()?;
+        world.wait_status_for(
+            &measured,
+            Some(test_run_id(&failing)?),
+            &["failed"],
+            deadline,
+        )?;
+        restore(&ordinary, &all)?;
     }
     ordinary.finish()?;
     world.wait_run_status(&ordinary_run, &["passed"], deadline)?;
+    world.wait_units_empty(deadline)?;
+    if available.len() > 4 {
+        let crash = world.start_fresh(
+            json!({"path":world.repo,"test":"unit","timed_checks":["main"]}),
+            Some(test_run_id(&ordinary_run)?),
+        )?;
+        let active = Check::ready(&listener)?;
+        ensure!(
+            cores(&active.cpus()?)?.len() == 4,
+            "missing reservation before restart"
+        );
+        world.stop_daemon(true)?;
+        world.start_daemon(None, None, None)?;
+        world.wait_run_status(&crash, &["interrupted"], deadline)?;
+        world.wait_units_empty(deadline)?;
+        let after = world.start_fresh(
+            json!({"path":world.repo,"test":"unit"}),
+            Some(test_run_id(&crash)?),
+        )?;
+        let unreserved = Check::ready(&listener)?;
+        ensure!(
+            unreserved.cpus()? == all,
+            "CPU reservation survived restart"
+        );
+        unreserved.finish()?;
+        world.wait_run_status(&after, &["passed"], deadline)?;
+    }
     world.wait_units_empty(deadline)
 }

@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -133,13 +134,19 @@ pub trait SystemdControl: Send + Sync + 'static {
     fn stop_unit(&self, unit: &str) -> Result<(), SystemdError>;
     fn reset_failed(&self, unit: &str) -> Result<(), SystemdError>;
     fn control_group_path(&self, unit: &str) -> Result<Option<PathBuf>, SystemdError>;
+    /// Keep ownership of runtime CPU writes local to one registered test,
+    /// including any outstanding recovery, without retaining past runs.
+    fn test_cpu_control(&self) -> Option<Arc<dyn SystemdControl>> {
+        None
+    }
     /// Return the timed and ordinary CPU lists for this live test's parent slice.
     fn test_cpu_partition(&self, _unit: &str) -> Result<(String, String), SystemdError> {
         Err(SystemdError::Operation(
             "test CPU partitioning unavailable".into(),
         ))
     }
-    /// Empty means inherit. A matching request is idempotent. Only a gone
+    /// Empty means the full parent CPU set. For busy units this requires
+    /// writing the explicit list. Only our own writes are reusable. Only a gone
     /// test returns false. Invalid arguments and precondition conflicts return
     /// `SystemdError::Invalid` before any write. Other errors may follow a
     /// write, so include this unit when restoring the previous masks.
@@ -189,10 +196,10 @@ impl Default for SystemdCli {
 impl SystemdCli {
     pub fn for_tests(config: &crate::config::Config) -> Self {
         Self {
-            test_units: Some(cpus::TestUnits {
-                prefix: config.unit_prefix.clone(),
-                slice: config.slice_name.clone(),
-            }),
+            test_units: Some(cpus::TestUnits::new(
+                &config.unit_prefix,
+                &config.slice_name,
+            )),
             ..Self::default()
         }
     }
@@ -224,6 +231,14 @@ impl SystemdCli {
 }
 
 impl SystemdControl for SystemdCli {
+    fn test_cpu_control(&self) -> Option<Arc<dyn SystemdControl>> {
+        let scope = self.test_units.as_ref()?;
+        Some(Arc::new(Self {
+            test_units: Some(cpus::TestUnits::new(&scope.prefix, &scope.slice)),
+            ..self.clone()
+        }))
+    }
+
     fn test_cpu_partition(&self, unit: &str) -> Result<(String, String), SystemdError> {
         cpus::partition(self, unit, Path::new("/sys/devices/system/cpu"))
     }

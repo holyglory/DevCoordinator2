@@ -28,8 +28,9 @@ case "$1" in
         echo "$*" >> actions
         sed -i "s/^AllowedCPUs=.*/$4/" "units/$3"
         value=${4#AllowedCPUs=}
+        # A busy cgroup can reject an empty mask despite manager success.
+        if test -z "$value"; then exit 0; fi
         echo "$value" > "$group/cpuset.cpus"
-        if test -z "$value"; then value=$(cat "$group/../cpuset.cpus.effective"); fi
         if test ! -f stale; then echo "$value" > "$group/cpuset.cpus.effective"; fi ;;
     reset-failed|stop)
         echo "$1 $2" >> actions
@@ -286,10 +287,8 @@ fn test_cpu_partition_and_release_follow_the_actual_parent_and_unit() {
     let slice = "devcoordinator2-tests.slice";
     let prefix = fixture.unit_prefix();
     let unit = crate::ids::unit_name(&prefix, "w0123456789abcdef", "20261227T234501Z-a1b2c3");
-    cli.test_units = Some(TestUnits {
-        prefix: prefix.clone(),
-        slice: slice.into(),
-    });
+    cli.test_units = Some(TestUnits::new(&prefix, slice));
+    let registration = cli.test_cpu_control().unwrap();
     let path = slice_path(slice).join(&unit);
     let group = cli.cgroup_root.join(path.strip_prefix("/").unwrap());
     fs::create_dir_all(&group).unwrap();
@@ -331,8 +330,8 @@ fn test_cpu_partition_and_release_follow_the_actual_parent_and_unit() {
     fs::write(root.join("cpu8/topology/thread_siblings_list"), "8").unwrap();
     assert!(partition().is_err());
 
-    let apply = || cli.set_test_cpus(&unit, &timed, "");
-    let reset = || cli.set_test_cpus(&unit, "", &timed);
+    let apply = || registration.set_test_cpus(&unit, &timed, "");
+    let reset = || registration.set_test_cpus(&unit, "", &timed);
     let actions = base.join("actions");
     for invalid in [
         unit.replace(&prefix, "other-test"),
@@ -340,13 +339,13 @@ fn test_cpu_partition_and_release_follow_the_actual_parent_and_unit() {
         slice.to_owned(),
     ] {
         assert!(matches!(
-            cli.set_test_cpus(&invalid, &timed, ""),
+            registration.set_test_cpus(&invalid, &timed, ""),
             Err(SystemdError::Invalid(_))
         ));
     }
     for mask in ["-3", "4-1", "1,1", "2;echo", "0-999999999", "15"] {
         assert!(matches!(
-            cli.set_test_cpus(&unit, mask, ""),
+            registration.set_test_cpus(&unit, mask, ""),
             Err(SystemdError::Invalid(_))
         ));
     }
@@ -359,6 +358,19 @@ fn test_cpu_partition_and_release_follow_the_actual_parent_and_unit() {
         fs::write(&service, foreign).unwrap();
         assert!(matches!(apply(), Err(SystemdError::Invalid(_))));
     }
+    // No registration may adopt an identical operator mask, even to restore it.
+    for mask in [timed.as_str(), "0-14"] {
+        fs::write(
+            &service,
+            properties.replace("AllowedCPUs=", &format!("AllowedCPUs={mask}")),
+        )
+        .unwrap();
+        fs::write(group.join("cpuset.cpus"), mask).unwrap();
+        fs::write(group.join("cpuset.cpus.effective"), mask).unwrap();
+        assert!(matches!(apply(), Err(SystemdError::Invalid(_))));
+        assert!(matches!(reset(), Err(SystemdError::Invalid(_))));
+    }
+    fs::remove_file(group.join("cpuset.cpus.effective")).unwrap();
     fs::write(&service, &properties).unwrap();
     // A direct operator limit also matters when systemd has no setting.
     fs::write(group.join("cpuset.cpus"), "0-2").unwrap();
@@ -368,15 +380,36 @@ fn test_cpu_partition_and_release_follow_the_actual_parent_and_unit() {
     assert!(reset().unwrap());
     assert!(apply().unwrap());
     assert!(apply().unwrap());
-    assert!(cli.set_test_cpus(&unit, "", &ordinary).is_err());
+    assert!(registration.set_test_cpus(&unit, "", &ordinary).is_err());
     assert!(reset().unwrap());
     assert!(reset().unwrap());
     assert_eq!(
         fs::read_to_string(&actions).unwrap(),
         format!(
-            "set-property --runtime {unit} AllowedCPUs={timed}\nset-property --runtime {unit} AllowedCPUs=\n"
+            "set-property --runtime {unit} AllowedCPUs={timed}\nset-property --runtime {unit} AllowedCPUs=0-14\n"
         )
     );
+
+    // A later timed check can reuse our own verified full list, but only
+    // within the same registration, invocation and effective parent.
+    let other = cli.test_cpu_control().unwrap();
+    assert!(matches!(
+        other.set_test_cpus(&unit, &timed, ""),
+        Err(SystemdError::Invalid(_))
+    ));
+    let restored = fs::read_to_string(&service).unwrap();
+    fs::write(
+        &service,
+        restored.replace("InvocationID=one", "InvocationID=two"),
+    )
+    .unwrap();
+    assert!(matches!(apply(), Err(SystemdError::Invalid(_))));
+    assert!(matches!(reset(), Err(SystemdError::Invalid(_))));
+    fs::write(&service, &restored).unwrap();
+    fs::write(&parent, "0-13").unwrap();
+    assert!(matches!(apply(), Err(SystemdError::Invalid(_))));
+    fs::write(&parent, "0-14").unwrap();
+    assert_eq!(fs::read_to_string(&actions).unwrap().lines().count(), 2);
 
     // The manager accepted a change but the kernel kept the old effective
     // mask. Signal rollback even though the manager's property matches.

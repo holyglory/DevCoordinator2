@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CORES: usize = 4;
@@ -19,6 +20,26 @@ type Mask = BTreeSet<u16>;
 pub(super) struct TestUnits {
     pub prefix: String,
     pub slice: String,
+    writes: Arc<Mutex<Writes>>,
+}
+
+impl TestUnits {
+    pub fn new(prefix: &str, slice: &str) -> Self {
+        Self {
+            prefix: prefix.into(),
+            slice: slice.into(),
+            writes: Arc::default(),
+        }
+    }
+}
+
+// One registration, never a global unit cache. Keep both sides of an
+// uncertain transition until manager and kernel have confirmed the write.
+#[derive(Debug, Default)]
+struct Writes {
+    identity: Option<(String, String)>,
+    assigned: Option<Mask>,
+    restored: Option<Mask>,
 }
 
 struct TestUnit {
@@ -236,20 +257,29 @@ fn inspect(cli: &SystemdCli, unit: &str) -> Result<Option<TestUnit>, SystemdErro
     }))
 }
 
-fn verified(cli: &SystemdCli, path: &Path, requested: &Mask) -> Result<bool, SystemdError> {
+fn verified(
+    cli: &SystemdCli,
+    path: &Path,
+    target: &Mask,
+    release: bool,
+) -> Result<bool, SystemdError> {
     let raw = mask_file(&path.join("cpuset.cpus"))?;
     let effective = mask_file(&path.join("cpuset.cpus.effective"))?;
-    if requested.is_empty() {
-        // Clearing the last managed limit can remove both controller files.
-        // An explicitly empty cpuset must recover *all* currently inherited CPUs.
+    if release {
         let parent = inherited(&cli.cgroup_root, path)?;
-        return Ok(match (raw, effective) {
-            (None, None) => path.is_dir(),
-            (Some(current), Some(actual)) => current.is_empty() && actual == parent,
-            _ => false,
-        });
+        if target.is_empty() {
+            // No write reached this service. The controller may not yet be enabled.
+            return Ok(match (raw, effective) {
+                (None, None) => path.is_dir(),
+                (Some(current), Some(actual)) => current.is_empty() && actual == parent,
+                _ => false,
+            });
+        }
+        if *target != parent {
+            return Ok(false);
+        }
     }
-    Ok(raw.as_ref() == Some(requested) && effective.as_ref() == Some(requested))
+    Ok(raw.as_ref() == Some(target) && effective.as_ref() == Some(target))
 }
 
 pub(super) fn set(
@@ -258,26 +288,72 @@ pub(super) fn set(
     requested: &str,
     expected: &str,
 ) -> Result<bool, SystemdError> {
-    let requested = parse(requested)?;
+    let mut requested = parse(requested)?;
     let expected = parse(expected)?;
+    let release = requested.is_empty();
+    let conflict = || SystemdError::Invalid("test CPU settings changed independently".into());
+    let scope = cli.test_units.as_ref().ok_or_else(conflict)?;
+    let mut writes = scope
+        .writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(before) = inspect(cli, unit)? else {
         return Ok(false);
     };
-    let conflict = || SystemdError::Invalid("test CPU settings changed independently".into());
-    if before.allowed != requested {
-        if before.allowed != expected {
-            return Err(conflict());
-        }
-        let raw = mask_file(&before.path.join("cpuset.cpus"))?.unwrap_or_default();
-        if !raw.is_empty() && raw != expected {
-            return Err(conflict());
-        }
-        if !requested.is_empty()
-            && !requested.is_subset(&inherited(&cli.cgroup_root, &before.path)?)
+    let raw = mask_file(&before.path.join("cpuset.cpus"))?.unwrap_or_default();
+    let ours = |mask: &Mask| {
+        mask.is_empty()
+            || writes.assigned.as_ref() == Some(mask)
+            || writes.restored.as_ref() == Some(mask)
+    };
+    if writes
+        .identity
+        .as_ref()
+        .is_some_and(|(name, id)| name != unit || *id != before.invocation)
+        || !ours(&before.allowed)
+        || !ours(&raw)
+    {
+        return Err(conflict());
+    }
+    let parent = inherited(&cli.cgroup_root, &before.path)?;
+    if release {
+        if writes
+            .assigned
+            .as_ref()
+            .is_some_and(|mask| *mask != expected)
         {
+            return Err(conflict());
+        }
+        if !before.allowed.is_empty() || !raw.is_empty() {
+            // Linux can reject an empty cpuset on a populated service even
+            // when systemd accepted the request. Restore all parent CPUs.
+            requested = parent;
+        }
+    } else {
+        let initial = expected.is_empty()
+            && writes.assigned.is_none()
+            && ((before.allowed.is_empty() && raw.is_empty())
+                || (writes.restored.as_ref() == Some(&parent)
+                    && before.allowed == parent
+                    && verified(cli, &before.path, &parent, true)?));
+        let assigned = writes.assigned.as_ref() == Some(&before.allowed)
+            && (before.allowed == expected || before.allowed == requested)
+            && raw == before.allowed;
+        if !initial && !assigned {
+            return Err(conflict());
+        }
+        if !requested.is_subset(&parent) {
             return Err(SystemdError::Invalid(
                 "requested test CPUs are unavailable".into(),
             ));
+        }
+    }
+    if before.allowed != requested || raw != requested {
+        writes.identity = Some((unit.to_owned(), before.invocation.clone()));
+        if release {
+            writes.restored = Some(requested.clone());
+        } else {
+            writes.assigned = Some(requested.clone());
         }
         let output = run_bounded(
             &cli.systemctl,
@@ -304,9 +380,17 @@ pub(super) fn set(
     // configured value alone, even for an idempotent call or a release.
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        if verified(cli, &before.path, &requested)
+        if verified(cli, &before.path, &requested, release)
             .map_err(|_| error("test CPU verification failed"))?
         {
+            if release {
+                writes.assigned = None;
+                if requested.is_empty() {
+                    writes.restored = None;
+                }
+            } else {
+                writes.restored = None;
+            }
             return Ok(true);
         }
         if !before.path.is_dir() || Instant::now() >= deadline {
