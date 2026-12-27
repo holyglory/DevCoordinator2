@@ -53,6 +53,7 @@ fn run_with_clock(world: &World, nested: &Path, clock: std::sync::Arc<dyn crate:
     lifecycle
         .start(
             devcoordinator2_api::params::StartTest {
+                timed_checks: Vec::new(),
                 supervised_check: None,
                 path: nested.to_string_lossy().into_owned(),
                 test: Some("quick".into()),

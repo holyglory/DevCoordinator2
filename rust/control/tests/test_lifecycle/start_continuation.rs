@@ -481,8 +481,9 @@ fn cli_cancels_or_preserves_the_original_test_through_contention_and_drain() {
     assert_eq!(world.wait_status(TestStatus::Running).run_id, owner.run_id);
 
     let deadline = deadline_after(time::Duration::seconds(60));
-    let child = start(json!({"deadline_at":deadline}));
+    let child = start(json!({"deadline_at":deadline,"timed_checks":["other"]}));
     let mut original = probe.next("test.start");
+    assert_eq!(original["timed_checks"], json!(["other"]));
     assert_eq!(probe.next("test.wait")["run_id"], owner.run_id);
     let lease = begin_drain(
         world.config.socket_path.parent().unwrap(),
@@ -508,6 +509,7 @@ fn cli_cancels_or_preserves_the_original_test_through_contention_and_drain() {
     let launched = &answer["data"];
     assert_eq!(launched["test"], "all");
     assert_eq!(launched["selection"], json!(["other"]));
+    assert_eq!(launched["timed_checks"], json!(["other"]));
     assert_eq!(launched["proof"], "selected");
     assert_eq!(launched["readiness_eligible"], false);
     assert_eq!(world.systemd.starts.load(Ordering::SeqCst), 2);

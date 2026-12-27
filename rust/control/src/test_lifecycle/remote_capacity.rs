@@ -229,6 +229,7 @@ impl TestLifecycle {
             .registry
             .ensure_test_input_execution_available(path)?;
         let params = StartTest {
+            timed_checks: Vec::new(),
             supervised_check: None,
             path: preview.path.clone(),
             test: preview.test,

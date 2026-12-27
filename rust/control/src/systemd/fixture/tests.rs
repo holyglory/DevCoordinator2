@@ -21,6 +21,16 @@ case "$1" in
             if test -f "$file"; then echo "${file#units/} loaded"; fi
         done ;;
     show) cat "units/$2" ;;
+    set-property)
+        test "$2" = --runtime
+        test "$4" = "AllowedCPUs=${4#AllowedCPUs=}"
+        group="cgroup$(sed -n 's/^ControlGroup=//p' "units/$3")"
+        echo "$*" >> actions
+        sed -i "s/^AllowedCPUs=.*/$4/" "units/$3"
+        value=${4#AllowedCPUs=}
+        echo "$value" > "$group/cpuset.cpus"
+        if test -z "$value"; then value=$(cat "$group/../cpuset.cpus.effective"); fi
+        if test ! -f stale; then echo "$value" > "$group/cpuset.cpus.effective"; fi ;;
     reset-failed|stop)
         echo "$1 $2" >> actions
         test ! -f hold
@@ -258,4 +268,132 @@ fn stops_only_a_bound_root_service_and_detects_a_failed_reset() {
         .unwrap_err();
     assert!(error.contains(&build));
     assert!(files.join(build).exists());
+}
+
+// The real acceptance path inspects the running processes. Here the same
+// manager adapter can also see topologies and readback failures that we
+// cannot create on the shared host.
+#[test]
+fn test_cpu_partition_and_release_follow_the_actual_parent_and_unit() {
+    use crate::systemd::{
+        SystemdError,
+        cpus::{self, TestUnits},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let fixture = FixtureUnits::reserve(driver(base), base, 1000, Some("a123c456")).unwrap();
+    let mut cli = fixture.systemd.clone();
+    let slice = "devcoordinator2-tests.slice";
+    let prefix = fixture.unit_prefix();
+    let unit = crate::ids::unit_name(&prefix, "w0123456789abcdef", "20261227T234501Z-a1b2c3");
+    cli.test_units = Some(TestUnits {
+        prefix: prefix.clone(),
+        slice: slice.into(),
+    });
+    let path = slice_path(slice).join(&unit);
+    let group = cli.cgroup_root.join(path.strip_prefix("/").unwrap());
+    fs::create_dir_all(&group).unwrap();
+    let service = base.join("units").join(&unit);
+    let properties = format!(
+        "Id={unit}\nLoadState=loaded\nActiveState=active\nTransient=yes\nSlice={slice}\nControlGroup={}\nInvocationID=one\nAllowedCPUs=\n",
+        path.display()
+    );
+    fs::write(&service, &properties).unwrap();
+    fs::write(group.join("cgroup.events"), "populated 1").unwrap();
+    fs::write(cli.cgroup_root.join("cpuset.cpus.effective"), "0-15").unwrap();
+    let root = base.join("cpu");
+    for cpu in 0..16 {
+        let dir = root.join(format!("cpu{cpu}/topology"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("physical_package_id"), (cpu % 2).to_string()).unwrap();
+        fs::write(
+            dir.join("thread_siblings_list"),
+            format!("{},{}", cpu % 8, cpu % 8 + 8),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("online"), "0-15").unwrap();
+    let partition = || cpus::partition(&cli, &unit, &root);
+    // No cpuset files below the root before first activation. Two sockets
+    // are interleaved, with non-adjacent siblings and a usable non-boot set.
+    assert_eq!(
+        partition().unwrap(),
+        ("1,3,5,7,9,11,13,15".into(), "0,2,4,6,8,10,12,14".into())
+    );
+    let parent = group.parent().unwrap().join("cpuset.cpus.effective");
+    fs::write(&parent, "0-11").unwrap();
+    assert!(partition().is_err());
+    fs::write(&parent, "0-14").unwrap();
+    fs::write(root.join("online"), "0-13").unwrap();
+    let (timed, ordinary) = partition().unwrap();
+    assert_eq!(timed, "2-5,10-13");
+    assert_eq!(ordinary, "0-1,6-9");
+    fs::write(root.join("cpu8/topology/thread_siblings_list"), "8").unwrap();
+    assert!(partition().is_err());
+
+    let apply = || cli.set_test_cpus(&unit, &timed, "");
+    let reset = || cli.set_test_cpus(&unit, "", &timed);
+    let actions = base.join("actions");
+    for invalid in [
+        unit.replace(&prefix, "other-test"),
+        unit.replace("w0123", "w*"),
+        slice.to_owned(),
+    ] {
+        assert!(matches!(
+            cli.set_test_cpus(&invalid, &timed, ""),
+            Err(SystemdError::Invalid(_))
+        ));
+    }
+    for mask in ["-3", "4-1", "1,1", "2;echo", "0-999999999", "15"] {
+        assert!(matches!(
+            cli.set_test_cpus(&unit, mask, ""),
+            Err(SystemdError::Invalid(_))
+        ));
+    }
+    for foreign in [
+        properties.replace("Transient=yes", "Transient=no"),
+        properties.replace("Slice=devcoordinator2-tests.slice", "Slice=other.slice"),
+        properties.replace("ControlGroup=/", "ControlGroup=/../"),
+        properties.replace("AllowedCPUs=", "AllowedCPUs=0-3"),
+    ] {
+        fs::write(&service, foreign).unwrap();
+        assert!(matches!(apply(), Err(SystemdError::Invalid(_))));
+    }
+    fs::write(&service, &properties).unwrap();
+    // A direct operator limit also matters when systemd has no setting.
+    fs::write(group.join("cpuset.cpus"), "0-2").unwrap();
+    assert!(matches!(apply(), Err(SystemdError::Invalid(_))));
+    assert!(!actions.exists());
+    fs::remove_file(group.join("cpuset.cpus")).unwrap();
+    assert!(reset().unwrap());
+    assert!(apply().unwrap());
+    assert!(apply().unwrap());
+    assert!(cli.set_test_cpus(&unit, "", &ordinary).is_err());
+    assert!(reset().unwrap());
+    assert!(reset().unwrap());
+    assert_eq!(
+        fs::read_to_string(&actions).unwrap(),
+        format!(
+            "set-property --runtime {unit} AllowedCPUs={timed}\nset-property --runtime {unit} AllowedCPUs=\n"
+        )
+    );
+
+    // The manager accepted a change but the kernel kept the old effective
+    // mask. Signal rollback even though the manager's property matches.
+    fs::write(base.join("stale"), "").unwrap();
+    assert!(matches!(apply(), Err(SystemdError::Operation(_))));
+    fs::remove_file(base.join("stale")).unwrap();
+    assert!(reset().unwrap());
+    assert!(apply().unwrap());
+    fs::write(base.join("stale"), "").unwrap();
+    assert!(matches!(reset(), Err(SystemdError::Operation(_))));
+    // Recovery can confirm the late kernel update without a second write.
+    fs::write(group.join("cpuset.cpus.effective"), "0-14").unwrap();
+    assert!(reset().unwrap());
+    fs::write(&service, "").unwrap();
+    assert!(reset().is_err());
+    fs::write(&service, format!("Id={unit}\nLoadState=not-found\n")).unwrap();
+    assert!(reset().is_err());
+    fs::write(group.join("cgroup.events"), "populated 0").unwrap();
+    assert!(!reset().unwrap());
 }

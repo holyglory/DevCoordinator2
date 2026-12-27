@@ -159,6 +159,8 @@ mod storage_upstream_cases;
 mod supervised;
 #[path = "root_acceptance/terminal_ipc.rs"]
 mod terminal_ipc;
+#[path = "root_acceptance/timed_cpus.rs"]
+mod timed_cpus;
 
 impl World {
     fn new(harness: &Harness, name: &str) -> Result<Self, String> {
@@ -8396,6 +8398,10 @@ fn cases() -> Vec<Case> {
         (
             "remote_capacity_keeps_local_limits_and_collects_under_load",
             remote_capacity::under_load,
+        ),
+        (
+            "timed_checks_reserve_whole_cores_and_release_them",
+            timed_cpus::exercise,
         ),
         (
             "deployment_events_follow_successful_owned_mutations",

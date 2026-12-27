@@ -319,13 +319,14 @@ impl TestLifecycle {
         logs: TestLogService,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ProtocolError> {
+        let systemd = Arc::new(SystemdCli::for_tests(&config));
         Self::with_adapters(
             config,
             database,
             registry,
             capacity,
             logs,
-            Arc::new(SystemdCli::default()),
+            systemd,
             Arc::new(DockerCli::default()),
             Arc::new(HostTestCommand),
             TestRunStore,
@@ -756,6 +757,7 @@ impl TestLifecycle {
     pub fn retry(&self, params: RetryTest, caller: &Caller) -> Result<TestStarted, ProtocolError> {
         self.start_inner(
             StartTest {
+                timed_checks: Vec::new(),
                 supervised_check: params.supervised_check,
                 path: params.path,
                 expected_worktree_id: params.expected_worktree_id,
@@ -886,6 +888,7 @@ impl TestLifecycle {
             selected_closure(&specification.checks, &normal_requested, requested_tier)
                 .map_err(invalid_selection)?
         };
+        let timed_checks = launch::timed_checks(params, &specification, &selected)?;
         for check in &selected {
             for case in check.cases.iter().flatten() {
                 if let Some(branch) = &case.postgres {
@@ -933,6 +936,7 @@ impl TestLifecycle {
             test: specification.name.clone(),
             targets: specification.targets.clone(),
             case_selection,
+            timed_checks,
             requested_tier,
             selection: requested.to_vec(),
             proof: if requested.is_empty() {
@@ -1158,6 +1162,12 @@ impl TestLifecycle {
             &unit,
             &environment,
         )?;
+        if !coverage.timed_checks.is_empty() && remote.is_some() {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "timed_checks requires a local run without remote capacity",
+            ));
+        }
         if let Some(input) = &self.supervised {
             if remote.is_some()
                 || crate::local_project::transport::image(&self.inner.executor).is_none()
@@ -1178,6 +1188,14 @@ impl TestLifecycle {
             .store
             .check_start_storage(&worktree)
             .map_err(state_start_error)?;
+        // Keep the cross-worktree admission guard from the conflict check
+        // through registration so a competing timed start cannot win after
+        // we have stopped the exact run named for replacement.
+        if !coverage.timed_checks.is_empty() {
+            self.inner
+                .capacity
+                .validate_timing(params.replace_run_id.as_deref())?;
+        }
         let superseded_run_id = self.supersede_prior(
             &worktree,
             &registered.worktree_id,
@@ -1221,14 +1239,25 @@ impl TestLifecycle {
             self.cleanup_unstarted(&worktree, &run_id);
             return Err(admission_error(error));
         }
-        drop(admission);
         if let Err(error) = self.inner.capacity.register_run(&run_id, execution_uid) {
-            let _ = self.inner.admission.finished(&run_id);
+            let _ = admission.finished(&run_id);
+            drop(admission);
             self.cleanup_unstarted(&worktree, &run_id);
             return Err(error);
         }
-
+        let timing = self.inner.capacity.register_timing(
+            &run_id,
+            &unit,
+            &coverage.timed_checks,
+            self.inner.systemd.clone(),
+        );
+        drop(admission);
         let containers = Vec::new();
+        if let Err(error) = timing {
+            self.rollback_accepted_start(&worktree, &run_id, &containers);
+            return Err(error);
+        }
+
         let mut executor_command = vec![
             self.inner.executor.as_os_str().to_owned(),
             OsString::from("run"),
@@ -3021,6 +3050,9 @@ impl TestLifecycle {
                 handle.caller_gid,
             )
             .is_ok();
+        // A superseding start can register as soon as it sees final_status.
+        // Release the prior capacity ownership first, outside the state lock.
+        let _ = self.inner.capacity.unregister_run(&handle.run_id);
         let mut state = handle
             .state
             .lock()
@@ -3041,7 +3073,6 @@ impl TestLifecycle {
         // superseding start already holds the admission state lock; notifying
         // it first avoids a lock inversion while still keeping the prior run
         // in the activity receipt until that guard advances the successor.
-        let _ = self.inner.capacity.unregister_run(&handle.run_id);
         let _ = self.inner.admission.finished(&handle.run_id);
         self.inner
             .logs
