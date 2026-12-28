@@ -2220,6 +2220,7 @@ fn task_mutation(
     elaboration_requests: Vec<ElaborationRequest>,
 ) -> Result<TaskMutation, ProtocolError> {
     Ok(TaskMutation {
+        review_workflows: None,
         task_id: row.task_id,
         repository_id: row.repository_id,
         seq: row.seq,

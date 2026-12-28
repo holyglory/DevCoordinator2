@@ -3458,6 +3458,8 @@ pub struct Task {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskMutation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_workflows: Option<crate::review::WorkflowPage>,
     pub task_id: String,
     pub repository_id: String,
     pub seq: u32,

@@ -1118,13 +1118,17 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     self.repository_by_id(repository_id, false)?;
                 }
                 let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
-                self.agent_routing.instruction(
-                    p.repository_id,
+                let mut instruction = self.agent_routing.instruction(
+                    p.repository_id.clone(),
                     caller.client_kind,
                     caller.model.clone(),
                     caller.effort.clone(),
                     now_ms,
-                )
+                )?;
+                if let Some(repo)=p.repository_id {
+                    self.reviews.append_workflow_guidance(repo,&mut instruction)?;
+                }
+                Ok(instruction)
             };
     ConfigGet => {
 
@@ -1907,7 +1911,13 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 Ok(result)
             };
     TaskUpdate => {
-                let result = self.plan.update_task(params, &actor, &now)?;
+                let mut result = self.plan.update_task(params, &actor, &now)?;
+                // A failed advisory read must never make a committed edit look unsuccessful.
+                if matches!(enum_text(&result.status).as_deref(),Some("in_progress"|"done")) {
+                    result.review_workflows=self.reviews.workflows(devcoordinator2_api::review::Workflows{
+                        repository_id:result.repository_id.clone(),after_cause:None
+                    }).ok().filter(|p|!p.actions.is_empty());
+                }
                 self.publish_planning(
                     "task.updated",
                     &result.repository_id,
@@ -2052,13 +2062,17 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                         .unix_timestamp_nanos()
                         .div_euclid(1_000_000) as u64,
                 );
-    ReviewRecord => self.reviews.record(
+    ReviewSnapshot => self.reviews.snapshot(params,(self.clock.now_utc().unix_timestamp_nanos()/1_000_000) as u64);
+    ReviewWorkflows => self.reviews.workflows(params);
+    ReviewUse => self.reviews.record_use(params,&actor,(self.clock.now_utc().unix_timestamp_nanos()/1_000_000) as u64);
+    ReviewRecord => self.reviews.record_for(
                     params,
                     &actor,
                     self.clock
                         .now_utc()
                         .unix_timestamp_nanos()
                         .div_euclid(1_000_000) as u64,
+                    caller.work.as_ref().and_then(|w|w.context.as_ref()),
                 );
     ReviewShow => self.reviews.show(params);
     ReviewReceipt => self.reviews.receipt(params);

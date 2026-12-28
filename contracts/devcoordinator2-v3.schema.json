@@ -64818,6 +64818,86 @@
             ],
             "type": "object"
           },
+          "EvidenceKind": {
+            "enum": [
+              "usage",
+              "outcome",
+              "decision",
+              "run",
+              "release"
+            ],
+            "type": "string"
+          },
+          "EvidenceRef": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/EvidenceKind"
+              },
+              "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference"
+            ],
+            "type": "object"
+          },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
+          "StepComparison": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "before_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "evidence": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "before_ms",
+              "after_ms",
+              "evidence"
+            ],
+            "type": "object"
+          },
           "TaskKind": {
             "enum": [
               "goal",
@@ -64835,6 +64915,170 @@
               "dropped"
             ],
             "type": "string"
+          },
+          "Workflow": {
+            "additionalProperties": false,
+            "properties": {
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Matched start and quality evidence for the original verified outcome."
+              },
+              "cause": {
+                "type": "string"
+              },
+              "comparable_work": {
+                "type": "string"
+              },
+              "deferred_windows": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "escalation": {
+                "type": "boolean"
+              },
+              "last_use": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowUse"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "method": {
+                "type": "string"
+              },
+              "next_measurement": {
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "reassessment": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reference": {
+                "type": "string"
+              },
+              "stage": {
+                "type": "string"
+              },
+              "verified_outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Most recently verified task with actual use, independent of later starts."
+              },
+              "workstream_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "cause",
+              "reference",
+              "stage",
+              "method",
+              "comparable_work",
+              "owner",
+              "next_measurement",
+              "deferred_windows",
+              "escalation"
+            ],
+            "type": "object"
+          },
+          "WorkflowPage": {
+            "additionalProperties": false,
+            "properties": {
+              "actions": {
+                "items": {
+                  "$ref": "#/$defs/Workflow"
+                },
+                "type": "array"
+              },
+              "next_after_cause": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "actions"
+            ],
+            "type": "object"
+          },
+          "WorkflowUse": {
+            "additionalProperties": false,
+            "description": "Evidence that the changed method was actually used on a specific task.",
+            "properties": {
+              "cause": {
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "A distinct decision documenting the execution and its evidence.",
+                "type": "string"
+              },
+              "note": {
+                "description": "A task history note documenting execution of this action.",
+                "type": "string"
+              },
+              "outcome_id": {
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "skipped_reason": {
+                "description": "Record a missed opportunity without claiming execution or closing the action.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StepComparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "For an experiment on a repeated step, record both observed durations."
+              }
+            },
+            "required": [
+              "repository_id",
+              "reference",
+              "cause",
+              "outcome_id",
+              "note",
+              "decision_id"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -64882,6 +65126,16 @@
           },
           "repository_id": {
             "type": "string"
+          },
+          "review_workflows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkflowPage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "seq": {
             "format": "uint32",
@@ -67630,6 +67884,17 @@
       "name": "performance.reviews",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
           "AgentEfficiency": {
             "additionalProperties": false,
             "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
@@ -67687,6 +67952,41 @@
               "comparableWork",
               "owner",
               "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -67770,6 +68070,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -67919,6 +68255,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {
@@ -68165,6 +68512,17 @@
       "name": "performance.review",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
           "ActivityPage": {
             "additionalProperties": false,
             "properties": {
@@ -68242,6 +68600,41 @@
               "comparableWork",
               "owner",
               "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -68430,6 +68823,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -68915,6 +69344,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {
@@ -70966,6 +71406,17 @@
       "name": "review.prepare",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
           "ActivityPage": {
             "additionalProperties": false,
             "properties": {
@@ -71069,6 +71520,41 @@
               "alarm_namespace",
               "capability_revision",
               "lease_expires_at"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -71207,6 +71693,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -71659,6 +72181,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {
@@ -72817,13 +73350,172 @@
         "routes": [
           {
             "dispatch": "protocol",
-            "route": "call review.record"
+            "route": "call review.snapshot"
           }
         ]
       },
-      "description": "Record a version 2 agent workflow review. Measure applied changes on comparable verified outcomes by wall time first, then official API cost.",
+      "description": "Collect one reusable project review with separate bulk evidence, decision, activity and outcome pages.",
       "inputSchema": {
         "$defs": {
+          "SnapshotSection": {
+            "enum": [
+              "evidence",
+              "decisions",
+              "activities",
+              "outcomes"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Omit snapshot_id to collect the project once. Read each section independently.",
+        "properties": {
+          "offset": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "section": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SnapshotSection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snapshot_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "window_end_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_start_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository_id",
+          "window_start_ms",
+          "window_end_ms"
+        ],
+        "title": "SnapshotRequest",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "SnapshotSection": {
+                "enum": [
+                  "evidence",
+                  "decisions",
+                  "activities",
+                  "outcomes"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Omit snapshot_id to collect the project once. Read each section independently.",
+            "properties": {
+              "offset": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "section": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SnapshotSection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "snapshot_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "window_end_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "window_start_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "repository_id",
+              "window_start_ms",
+              "window_end_ms"
+            ],
+            "title": "SnapshotRequest",
+            "type": "object"
+          },
+          "name": "review_snapshot",
+          "transform": "identity"
+        }
+      ],
+      "name": "review.snapshot",
+      "outputSchema": {
+        "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
+          "ActivityPage": {
+            "additionalProperties": false,
+            "properties": {
+              "offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_rows": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "total_rows"
+            ],
+            "type": "object"
+          },
           "AgentEfficiency": {
             "additionalProperties": false,
             "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
@@ -72881,6 +73573,2796 @@
               "comparableWork",
               "owner",
               "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "AlarmCapability": {
+            "additionalProperties": false,
+            "properties": {
+              "alarm_namespace": {
+                "type": "string"
+              },
+              "capability_revision": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "lease_expires_at": {
+                "description": "Absolute UTC lease expiry in Unix milliseconds.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "alarm_namespace",
+              "capability_revision",
+              "lease_expires_at"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
+            ],
+            "type": "object"
+          },
+          "Baseline": {
+            "additionalProperties": false,
+            "properties": {
+              "evidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "interpretation": {
+                "type": "string"
+              },
+              "missingMeasurements": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "evidenceRefs",
+              "interpretation",
+              "missingMeasurements"
+            ],
+            "type": "object"
+          },
+          "Comparison": {
+            "additionalProperties": false,
+            "properties": {
+              "inputChangeReason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "narrative": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "narrative"
+            ],
+            "type": "object"
+          },
+          "CoverageState": {
+            "enum": [
+              "complete",
+              "partial",
+              "unavailable",
+              "unobserved"
+            ],
+            "type": "string"
+          },
+          "Disposition": {
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
+            "enum": [
+              "proposed",
+              "applied",
+              "retained",
+              "reverted",
+              "inconclusive",
+              "unchanged"
+            ],
+            "type": "string"
+          },
+          "Evidence": {
+            "additionalProperties": false,
+            "properties": {
+              "config_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "source_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "work": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkAttribution"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "source",
+              "title",
+              "state",
+              "detail"
+            ],
+            "type": "object"
+          },
+          "EvidenceKind": {
+            "enum": [
+              "usage",
+              "outcome",
+              "decision",
+              "run",
+              "release"
+            ],
+            "type": "string"
+          },
+          "EvidenceRef": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/EvidenceKind"
+              },
+              "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
+            ],
+            "type": "object"
+          },
+          "MeasuredTime": {
+            "additionalProperties": false,
+            "properties": {
+              "measured_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unknown_intervals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "measured_ms",
+              "unknown_intervals"
+            ],
+            "type": "object"
+          },
+          "Observation": {
+            "additionalProperties": false,
+            "properties": {
+              "evidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "interpretation": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ObservationKind"
+              }
+            },
+            "required": [
+              "kind",
+              "interpretation",
+              "evidenceRefs"
+            ],
+            "type": "object"
+          },
+          "ObservationKind": {
+            "enum": [
+              "user_wait",
+              "intentional_validation",
+              "avoidable_work",
+              "other"
+            ],
+            "type": "string"
+          },
+          "OptimizationExperiment": {
+            "additionalProperties": false,
+            "properties": {
+              "alternatives": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "baseline": {
+                "$ref": "#/$defs/Baseline"
+              },
+              "chosenAction": {
+                "type": "string"
+              },
+              "comparison": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "disposition": {
+                "$ref": "#/$defs/Disposition"
+              },
+              "evidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "hypothesis": {
+                "type": "string"
+              },
+              "observations": {
+                "items": {
+                  "$ref": "#/$defs/Observation"
+                },
+                "type": "array"
+              },
+              "preservesQuality": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "resultEvidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "rollbackCondition": {
+                "type": "string"
+              },
+              "scopeRepoId": {
+                "type": "string"
+              },
+              "successCriteria": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "hypothesis",
+              "evidenceRefs",
+              "alternatives",
+              "chosenAction",
+              "baseline",
+              "successCriteria",
+              "rollbackCondition",
+              "disposition",
+              "resultEvidenceRefs",
+              "scopeRepoId",
+              "preservesQuality",
+              "reason",
+              "observations"
+            ],
+            "type": "object"
+          },
+          "OutcomeEffort": {
+            "properties": {
+              "activeAgentMs": {
+                "$ref": "#/$defs/OutcomeMeasurement"
+              },
+              "activities": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/OutcomeMeasurement"
+                },
+                "type": "object"
+              },
+              "cost": {
+                "$ref": "#/$defs/UsageCost"
+              },
+              "elapsedExecutionMs": {
+                "$ref": "#/$defs/OutcomeMeasurement"
+              },
+              "operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "providerTotalTokens": {
+                "$ref": "#/$defs/OutcomeMeasurement"
+              },
+              "recordedWaitMs": {
+                "$ref": "#/$defs/OutcomeMeasurement"
+              },
+              "retryOperations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reworkOperations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operations",
+              "retryOperations",
+              "reworkOperations",
+              "providerTotalTokens",
+              "activeAgentMs",
+              "elapsedExecutionMs",
+              "recordedWaitMs"
+            ],
+            "type": "object"
+          },
+          "OutcomeMeasurement": {
+            "description": "A measured token or millisecond quantity. `unknown` counts missing/incomplete\nobservations or intervals, not an estimate of the missing quantity.",
+            "properties": {
+              "exact": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "measured": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unknown": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "measured",
+              "unknown"
+            ],
+            "type": "object"
+          },
+          "OutcomeReport": {
+            "properties": {
+              "attributed": {
+                "$ref": "#/$defs/OutcomeEffort"
+              },
+              "basis": {
+                "type": "string"
+              },
+              "coverage": {
+                "type": "string"
+              },
+              "kinds": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/OutcomeMeasurement"
+                },
+                "type": "object"
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rows": {
+                "items": {
+                  "$ref": "#/$defs/OutcomeRow"
+                },
+                "type": "array"
+              },
+              "schemaVersion": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "totalRows": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "totals": {
+                "$ref": "#/$defs/OutcomeEffort"
+              },
+              "unattributed": {
+                "$ref": "#/$defs/OutcomeEffort"
+              },
+              "unattributedReasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "schemaVersion",
+              "coverage",
+              "totals",
+              "attributed",
+              "unattributed",
+              "unattributedReasons",
+              "rows",
+              "totalRows",
+              "basis"
+            ],
+            "type": "object"
+          },
+          "OutcomeRow": {
+            "properties": {
+              "effort": {
+                "$ref": "#/$defs/OutcomeEffort"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outcomeId": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workstreamId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "outcomeId",
+              "effort"
+            ],
+            "type": "object"
+          },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
+          "PhaseTime": {
+            "additionalProperties": false,
+            "properties": {
+              "measured_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "unknown_intervals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "measured_ms",
+              "unknown_intervals"
+            ],
+            "type": "object"
+          },
+          "Prepared": {
+            "additionalProperties": false,
+            "properties": {
+              "coverage_gaps": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "evidence": {
+                "items": {
+                  "$ref": "#/$defs/Evidence"
+                },
+                "type": "array"
+              },
+              "generated_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "interpretation_rules": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "next_before_decision_seq": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "next_offset": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pending_follow_up": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Revision"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Apply the measured result to this exact record. A separate review\nciting it can defer the measurement without closing the action."
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "source_refs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "standing_decisions": {
+                "items": {
+                  "$ref": "#/$defs/Evidence"
+                },
+                "type": "array"
+              },
+              "usage": {
+                "$ref": "#/$defs/ReviewUsage"
+              },
+              "window_end_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "window_start_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workstream_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "repository_id",
+              "window_start_ms",
+              "window_end_ms",
+              "generated_at_ms",
+              "source_refs",
+              "coverage_gaps",
+              "usage",
+              "evidence",
+              "standing_decisions",
+              "interpretation_rules"
+            ],
+            "type": "object"
+          },
+          "RateCard": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "default": true,
+                "type": "boolean"
+              },
+              "cache_write_usd_micros_per_million": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cached_input_usd_micros_per_million": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "card_id": {
+                "type": "string"
+              },
+              "context_tier": {
+                "type": "string"
+              },
+              "effective_from_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "effective_to_ms": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "input_usd_micros_per_million": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "model_pattern": {
+                "type": "string"
+              },
+              "output_usd_micros_per_million": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "processing_tier": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "source_ref": {
+                "type": "string"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "card_id",
+              "version",
+              "provider",
+              "model_pattern",
+              "processing_tier",
+              "context_tier",
+              "effective_from_ms",
+              "input_usd_micros_per_million",
+              "cached_input_usd_micros_per_million",
+              "cache_write_usd_micros_per_million",
+              "output_usd_micros_per_million",
+              "source_ref"
+            ],
+            "type": "object"
+          },
+          "ReviewRecord": {
+            "additionalProperties": false,
+            "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
+              "experiment": {
+                "$ref": "#/$defs/OptimizationExperiment"
+              },
+              "outcomeId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projectId": {
+                "type": "string"
+              },
+              "repositoryId": {
+                "type": "string"
+              },
+              "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "windowEndMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "windowStartMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workstreamId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "version",
+              "repositoryId",
+              "projectId",
+              "windowStartMs",
+              "windowEndMs",
+              "experiment"
+            ],
+            "type": "object"
+          },
+          "ReviewUsage": {
+            "additionalProperties": false,
+            "properties": {
+              "activities": {
+                "description": "With no activity_page these are all repository activities, repeated\non each outcome page. For a slice, append by offset and follow\noutcomes.nextCursor until it is null, including pages without outcomes.",
+                "items": {
+                  "$ref": "#/$defs/UsageActivity"
+                },
+                "type": "array"
+              },
+              "activity_page": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ActivityPage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "coverage": {
+                "$ref": "#/$defs/UsageCoverage"
+              },
+              "outcomes": {
+                "$ref": "#/$defs/OutcomeReport"
+              },
+              "semantics": {
+                "$ref": "#/$defs/UsageSemantics"
+              },
+              "time": {
+                "$ref": "#/$defs/UsageTime"
+              },
+              "tools": {
+                "$ref": "#/$defs/UsageTools"
+              },
+              "totals": {
+                "$ref": "#/$defs/UsageTotals"
+              }
+            },
+            "required": [
+              "coverage",
+              "totals",
+              "activities",
+              "time",
+              "tools",
+              "semantics",
+              "outcomes"
+            ],
+            "type": "object"
+          },
+          "Revision": {
+            "additionalProperties": false,
+            "properties": {
+              "completed": {
+                "type": "boolean"
+              },
+              "record": {
+                "$ref": "#/$defs/ReviewRecord"
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "recorded_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "reference",
+              "record_id",
+              "revision",
+              "recorded_at_ms",
+              "completed",
+              "record"
+            ],
+            "type": "object"
+          },
+          "SnapshotSection": {
+            "enum": [
+              "evidence",
+              "decisions",
+              "activities",
+              "outcomes"
+            ],
+            "type": "string"
+          },
+          "ToolFamily": {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "family": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "family",
+              "count"
+            ],
+            "type": "object"
+          },
+          "ToolOutcome": {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "count"
+            ],
+            "type": "object"
+          },
+          "UsageActivity": {
+            "additionalProperties": false,
+            "properties": {
+              "activity": {
+                "type": "string"
+              },
+              "cost": {
+                "$ref": "#/$defs/UsageCost"
+              },
+              "operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "type": "string"
+              },
+              "provenance": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "retry_operations": {
+                "description": "Observed operation links. Absence means the producer did not supply\nthat breakdown, and a recorded zero does not rule out unlinked work.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "rework_operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "share": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "timing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageActivityTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "total_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "activity",
+              "total_tokens",
+              "provenance"
+            ],
+            "type": "object"
+          },
+          "UsageActivityTiming": {
+            "additionalProperties": false,
+            "description": "Time measured for this repository category only. Different categories\nmay overlap. Their durations cannot be added to recover time to outcome.",
+            "properties": {
+              "active_agent_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Sum of independently measured agent activity."
+              },
+              "elapsed_execution_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of execution intervals. Overlapping source unions have no exact total."
+              },
+              "recorded_wait_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of observed waits. Unobserved waits have no exact duration."
+              },
+              "unknown_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "active_agent_ms",
+              "elapsed_execution_ms",
+              "recorded_wait_ms"
+            ],
+            "type": "object"
+          },
+          "UsageCost": {
+            "additionalProperties": false,
+            "properties": {
+              "basis": {
+                "type": "string"
+              },
+              "cache_write_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cache_write_usd_micros": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cached_input_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cached_input_usd_micros": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "currency": {
+                "type": "string"
+              },
+              "estimated_usd": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "estimated_usd_micros": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "input_tokens": {
+                "description": "Provider-reported token components used by the cost/detail popover.\nUnavailable components remain null; they are never inferred as zero.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "input_usd_micros": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "matched_rate_cards": {
+                "items": {
+                  "$ref": "#/$defs/RateCard"
+                },
+                "type": "array"
+              },
+              "model_requests": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "output_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "output_usd_micros": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priced_observations": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priced_requests": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "processing_tier": {
+                "default": "",
+                "type": "string"
+              },
+              "rate_card_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rate_card_refs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reasoning_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": "string"
+              },
+              "unavailable_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "uncached_input_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "unknown_observations": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "unknown_requests": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "unknown_tokens": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "status",
+              "basis",
+              "currency"
+            ],
+            "type": "object"
+          },
+          "UsageCoverage": {
+            "additionalProperties": false,
+            "properties": {
+              "available_collectors": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "configured_collectors": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "contributing_collectors": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "database_schemas": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "events": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "freshest_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "has_gaps": {
+                "type": "boolean"
+              },
+              "loading": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageLoading"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "snapshot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "sources": {
+                "items": {
+                  "$ref": "#/$defs/UsageSourceSnapshot"
+                },
+                "type": "array"
+              },
+              "state": {
+                "$ref": "#/$defs/CoverageState"
+              },
+              "taxonomy_versions": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "token_observations": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "unavailable_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "state",
+              "has_gaps",
+              "configured_collectors",
+              "available_collectors",
+              "contributing_collectors",
+              "events",
+              "token_observations",
+              "unavailable_reasons",
+              "database_schemas",
+              "taxonomy_versions"
+            ],
+            "type": "object"
+          },
+          "UsageLoading": {
+            "additionalProperties": false,
+            "description": "Bounded progress metadata for an owned usage-source read. An estimate is\nabsent until comparable completed reads exist; it is never inferred from\nthe source deadline or publication backlog.",
+            "properties": {
+              "elapsed_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "estimate_basis": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "estimate_samples": {
+                "default": 0,
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "estimated_remaining_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "elapsed_ms"
+            ],
+            "type": "object"
+          },
+          "UsageSemantics": {
+            "additionalProperties": false,
+            "properties": {
+              "coverage": {
+                "type": "string"
+              },
+              "time": {
+                "type": "string"
+              },
+              "tokens": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tokens",
+              "time",
+              "coverage"
+            ],
+            "type": "object"
+          },
+          "UsageSnapshot": {
+            "additionalProperties": false,
+            "properties": {
+              "progress_completed": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "progress_stage": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "progress_total": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "refresh_failed": {
+                "type": "boolean"
+              },
+              "refreshing": {
+                "type": "boolean"
+              },
+              "updated_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "refreshing",
+              "refresh_failed"
+            ],
+            "type": "object"
+          },
+          "UsageSourceSnapshot": {
+            "additionalProperties": false,
+            "description": "A privacy-safe source label and the exact producer frontiers used by a report.",
+            "properties": {
+              "contract_version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "format_version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "freshness": {
+                "type": "string"
+              },
+              "generated_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "journal_watermark": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "measured_execution_interval_sum_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pending_corrections": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pending_entries": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "refresh_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_watermark": {
+                "type": "string"
+              },
+              "updated_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "watermark": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "watermark_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "source",
+              "contract_version",
+              "format_version",
+              "source_watermark",
+              "generated_at_ms",
+              "generation",
+              "watermark",
+              "journal_watermark",
+              "watermark_at_ms",
+              "updated_at_ms",
+              "freshness",
+              "pending_entries",
+              "pending_corrections"
+            ],
+            "type": "object"
+          },
+          "UsageTime": {
+            "additionalProperties": false,
+            "properties": {
+              "execution_wall": {
+                "$ref": "#/$defs/MeasuredTime"
+              },
+              "phases": {
+                "items": {
+                  "$ref": "#/$defs/PhaseTime"
+                },
+                "type": "array"
+              },
+              "request_to_delivery": {
+                "$ref": "#/$defs/MeasuredTime"
+              },
+              "summed_agent_active": {
+                "$ref": "#/$defs/MeasuredTime"
+              }
+            },
+            "required": [
+              "request_to_delivery",
+              "execution_wall",
+              "summed_agent_active",
+              "phases"
+            ],
+            "type": "object"
+          },
+          "UsageTools": {
+            "additionalProperties": false,
+            "properties": {
+              "families": {
+                "items": {
+                  "$ref": "#/$defs/ToolFamily"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "items": {
+                  "$ref": "#/$defs/ToolOutcome"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "outcomes",
+              "families"
+            ],
+            "type": "object"
+          },
+          "UsageTotals": {
+            "additionalProperties": false,
+            "properties": {
+              "cached_input_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cost": {
+                "$ref": "#/$defs/UsageCost"
+              },
+              "input_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "model_requests": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "output_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reasoning_tokens": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "tool_calls": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "total_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "WorkAttribution": {
+            "additionalProperties": false,
+            "properties": {
+              "context": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkContext"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "diagnostic": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkDiagnostic"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "$ref": "#/$defs/WorkSource"
+              }
+            },
+            "required": [
+              "source"
+            ],
+            "type": "object"
+          },
+          "WorkContext": {
+            "additionalProperties": false,
+            "properties": {
+              "alarm": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AlarmCapability"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "experiment_ref": {
+                "maxLength": 256,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "native_project_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "maxLength": 256,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outcome_id": {
+                "maxLength": 256,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "turn_id": {
+                "maxLength": 256,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "format": "uint8",
+                "maximum": 1,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workstream_id": {
+                "maxLength": 256,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "version",
+              "native_project_id",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          "WorkDiagnostic": {
+            "enum": [
+              "work_context_invalid",
+              "work_context_too_large",
+              "work_context_session_conflict"
+            ],
+            "type": "string"
+          },
+          "WorkSource": {
+            "enum": [
+              "environment",
+              "request"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "activity_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "decision_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evidence_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_offset": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "items": true,
+            "type": "array"
+          },
+          "section": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SnapshotSection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snapshot_id": {
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Prepared"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "First response only. Row arrays are in the four sections."
+          }
+        },
+        "required": [
+          "snapshot_id",
+          "evidence_count",
+          "decision_count",
+          "activity_count",
+          "outcome_count",
+          "offset",
+          "rows"
+        ],
+        "title": "SnapshotPage",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 20
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call review.workflows"
+          }
+        ]
+      },
+      "description": "Read open trials, measurement obligations and retained methods across this repository's workstreams before starting a task.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "after_cause": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id"
+        ],
+        "title": "Workflows",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "after_cause": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id"
+            ],
+            "title": "Workflows",
+            "type": "object"
+          },
+          "name": "review_workflows",
+          "transform": "identity"
+        }
+      ],
+      "name": "review.workflows",
+      "outputSchema": {
+        "$defs": {
+          "EvidenceKind": {
+            "enum": [
+              "usage",
+              "outcome",
+              "decision",
+              "run",
+              "release"
+            ],
+            "type": "string"
+          },
+          "EvidenceRef": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/EvidenceKind"
+              },
+              "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference"
+            ],
+            "type": "object"
+          },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
+          "StepComparison": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "before_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "evidence": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "before_ms",
+              "after_ms",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "Workflow": {
+            "additionalProperties": false,
+            "properties": {
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Matched start and quality evidence for the original verified outcome."
+              },
+              "cause": {
+                "type": "string"
+              },
+              "comparable_work": {
+                "type": "string"
+              },
+              "deferred_windows": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "escalation": {
+                "type": "boolean"
+              },
+              "last_use": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowUse"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "method": {
+                "type": "string"
+              },
+              "next_measurement": {
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "reassessment": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reference": {
+                "type": "string"
+              },
+              "stage": {
+                "type": "string"
+              },
+              "verified_outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Most recently verified task with actual use, independent of later starts."
+              },
+              "workstream_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "cause",
+              "reference",
+              "stage",
+              "method",
+              "comparable_work",
+              "owner",
+              "next_measurement",
+              "deferred_windows",
+              "escalation"
+            ],
+            "type": "object"
+          },
+          "WorkflowUse": {
+            "additionalProperties": false,
+            "description": "Evidence that the changed method was actually used on a specific task.",
+            "properties": {
+              "cause": {
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "A distinct decision documenting the execution and its evidence.",
+                "type": "string"
+              },
+              "note": {
+                "description": "A task history note documenting execution of this action.",
+                "type": "string"
+              },
+              "outcome_id": {
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "skipped_reason": {
+                "description": "Record a missed opportunity without claiming execution or closing the action.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StepComparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "For an experiment on a repeated step, record both observed durations."
+              }
+            },
+            "required": [
+              "repository_id",
+              "reference",
+              "cause",
+              "outcome_id",
+              "note",
+              "decision_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/$defs/Workflow"
+            },
+            "type": "array"
+          },
+          "next_after_cause": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "title": "WorkflowPage",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 20
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call review.use"
+          }
+        ]
+      },
+      "description": "Record task-bound evidence of using a workflow change or measuring a repeated step.",
+      "inputSchema": {
+        "$defs": {
+          "StepComparison": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "before_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "evidence": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "before_ms",
+              "after_ms",
+              "evidence"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Evidence that the changed method was actually used on a specific task.",
+        "properties": {
+          "cause": {
+            "type": "string"
+          },
+          "decision_id": {
+            "description": "A distinct decision documenting the execution and its evidence.",
+            "type": "string"
+          },
+          "note": {
+            "description": "A task history note documenting execution of this action.",
+            "type": "string"
+          },
+          "outcome_id": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "skipped_reason": {
+            "description": "Record a missed opportunity without claiming execution or closing the action.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StepComparison"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an experiment on a repeated step, record both observed durations."
+          }
+        },
+        "required": [
+          "repository_id",
+          "reference",
+          "cause",
+          "outcome_id",
+          "note",
+          "decision_id"
+        ],
+        "title": "WorkflowUse",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "StepComparison": {
+                "additionalProperties": false,
+                "properties": {
+                  "after_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "before_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "evidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "before_ms",
+                  "after_ms",
+                  "evidence"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Evidence that the changed method was actually used on a specific task.",
+            "properties": {
+              "cause": {
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "A distinct decision documenting the execution and its evidence.",
+                "type": "string"
+              },
+              "note": {
+                "description": "A task history note documenting execution of this action.",
+                "type": "string"
+              },
+              "outcome_id": {
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "skipped_reason": {
+                "description": "Record a missed opportunity without claiming execution or closing the action.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StepComparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "For an experiment on a repeated step, record both observed durations."
+              }
+            },
+            "required": [
+              "repository_id",
+              "reference",
+              "cause",
+              "outcome_id",
+              "note",
+              "decision_id"
+            ],
+            "title": "WorkflowUse",
+            "type": "object"
+          },
+          "name": "review_use",
+          "transform": "identity"
+        }
+      ],
+      "name": "review.use",
+      "outputSchema": {
+        "$defs": {
+          "EvidenceKind": {
+            "enum": [
+              "usage",
+              "outcome",
+              "decision",
+              "run",
+              "release"
+            ],
+            "type": "string"
+          },
+          "EvidenceRef": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/EvidenceKind"
+              },
+              "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference"
+            ],
+            "type": "object"
+          },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
+          "StepComparison": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "before_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "evidence": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "before_ms",
+              "after_ms",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "WorkflowUse": {
+            "additionalProperties": false,
+            "description": "Evidence that the changed method was actually used on a specific task.",
+            "properties": {
+              "cause": {
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "A distinct decision documenting the execution and its evidence.",
+                "type": "string"
+              },
+              "note": {
+                "description": "A task history note documenting execution of this action.",
+                "type": "string"
+              },
+              "outcome_id": {
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "skipped_reason": {
+                "description": "Record a missed opportunity without claiming execution or closing the action.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StepComparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "For an experiment on a repeated step, record both observed durations."
+              }
+            },
+            "required": [
+              "repository_id",
+              "reference",
+              "cause",
+              "outcome_id",
+              "note",
+              "decision_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OutcomeTiming"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Matched start and quality evidence for the original verified outcome."
+          },
+          "cause": {
+            "type": "string"
+          },
+          "comparable_work": {
+            "type": "string"
+          },
+          "deferred_windows": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "escalation": {
+            "type": "boolean"
+          },
+          "last_use": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkflowUse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "next_measurement": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "reassessment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reference": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "verified_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OutcomeTiming"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most recently verified task with actual use, independent of later starts."
+          },
+          "workstream_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cause",
+          "reference",
+          "stage",
+          "method",
+          "comparable_work",
+          "owner",
+          "next_measurement",
+          "deferred_windows",
+          "escalation"
+        ],
+        "title": "Workflow",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "append",
+        "idempotent": false,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 20
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call review.record"
+          }
+        ]
+      },
+      "description": "Record a project assessment and address each avoidable cause. Measure verified outcomes by wall time first, then official API cost.",
+      "inputSchema": {
+        "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -72964,6 +76446,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -73113,6 +76631,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {
@@ -73204,6 +76733,17 @@
         {
           "inputSchema": {
             "$defs": {
+              "Action": {
+                "enum": [
+                  "apply",
+                  "trial",
+                  "instrument",
+                  "reject",
+                  "link",
+                  "reassess"
+                ],
+                "type": "string"
+              },
               "AgentEfficiency": {
                 "additionalProperties": false,
                 "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
@@ -73261,6 +76801,41 @@
                   "comparableWork",
                   "owner",
                   "nextMeasurement"
+                ],
+                "type": "object"
+              },
+              "Assessment": {
+                "additionalProperties": false,
+                "properties": {
+                  "criticalPath": {
+                    "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                    "type": "string"
+                  },
+                  "development": {
+                    "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                    "type": "string"
+                  },
+                  "findings": {
+                    "description": "One response for each avoidable_work observation, indexed from zero.",
+                    "items": {
+                      "$ref": "#/$defs/Finding"
+                    },
+                    "type": "array"
+                  },
+                  "outcomes": {
+                    "description": "What all participating agents delivered, and what is still outstanding.",
+                    "type": "string"
+                  },
+                  "priorEffect": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "outcomes",
+                  "criticalPath",
+                  "development",
+                  "priorEffect",
+                  "findings"
                 ],
                 "type": "object"
               },
@@ -73344,6 +76919,42 @@
                 "required": [
                   "kind",
                   "reference"
+                ],
+                "type": "object"
+              },
+              "Finding": {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "$ref": "#/$defs/Action"
+                  },
+                  "cause": {
+                    "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                    "type": "string"
+                  },
+                  "observation": {
+                    "format": "uint8",
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "previous": {
+                    "description": "Current action reference for linking, reassessing or promoting a trial.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "response": {
+                    "description": "Concrete method or evidence-based reason for rejection.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "observation",
+                  "cause",
+                  "action",
+                  "response"
                 ],
                 "type": "object"
               },
@@ -73493,6 +77104,17 @@
               "ReviewRecord": {
                 "additionalProperties": false,
                 "properties": {
+                  "assessment": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Assessment"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Project-wide assessment. Absent only on historical records and drafts."
+                  },
                   "efficiency": {
                     "anyOf": [
                       {
@@ -73586,6 +77208,17 @@
       "name": "review.record",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
           "AgentEfficiency": {
             "additionalProperties": false,
             "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
@@ -73643,6 +77276,41 @@
               "comparableWork",
               "owner",
               "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -73726,6 +77394,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -73875,6 +77579,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {
@@ -74074,6 +77789,17 @@
       "name": "review.show",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
           "AgentEfficiency": {
             "additionalProperties": false,
             "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
@@ -74131,6 +77857,41 @@
               "comparableWork",
               "owner",
               "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -74214,6 +77975,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -74363,6 +78160,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {
@@ -74545,6 +78353,17 @@
       "name": "review.receipt",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "apply",
+              "trial",
+              "instrument",
+              "reject",
+              "link",
+              "reassess"
+            ],
+            "type": "string"
+          },
           "AgentEfficiency": {
             "additionalProperties": false,
             "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
@@ -74602,6 +78421,41 @@
               "comparableWork",
               "owner",
               "nextMeasurement"
+            ],
+            "type": "object"
+          },
+          "Assessment": {
+            "additionalProperties": false,
+            "properties": {
+              "criticalPath": {
+                "description": "Elapsed time drivers, including upstream decisions and overlap.",
+                "type": "string"
+              },
+              "development": {
+                "description": "Agent choices across development stages, delays, cost and uncertainty.",
+                "type": "string"
+              },
+              "findings": {
+                "description": "One response for each avoidable_work observation, indexed from zero.",
+                "items": {
+                  "$ref": "#/$defs/Finding"
+                },
+                "type": "array"
+              },
+              "outcomes": {
+                "description": "What all participating agents delivered, and what is still outstanding.",
+                "type": "string"
+              },
+              "priorEffect": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcomes",
+              "criticalPath",
+              "development",
+              "priorEffect",
+              "findings"
             ],
             "type": "object"
           },
@@ -74685,6 +78539,42 @@
             "required": [
               "kind",
               "reference"
+            ],
+            "type": "object"
+          },
+          "Finding": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cause": {
+                "description": "Stable repository-local cause, reused across reviews and workstreams.",
+                "type": "string"
+              },
+              "observation": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "description": "Current action reference for linking, reassessing or promoting a trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "response": {
+                "description": "Concrete method or evidence-based reason for rejection.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation",
+              "cause",
+              "action",
+              "response"
             ],
             "type": "object"
           },
@@ -74834,6 +78724,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "assessment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Assessment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Project-wide assessment. Absent only on historical records and drafts."
+              },
               "efficiency": {
                 "anyOf": [
                   {

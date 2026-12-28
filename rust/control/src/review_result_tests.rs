@@ -127,6 +127,20 @@ fn applied_with_prices(prices: Option<(u64, u64)>) -> (Fixture, Record, u64) {
         result: None,
     });
     request.record.experiment.disposition = Disposition::Applied;
+    request
+        .record
+        .assessment
+        .as_mut()
+        .unwrap()
+        .findings
+        .push(Finding {
+            cause: "repeat-discovery".into(),
+            observation: 0,
+            action: Action::Apply,
+            previous: None,
+            response: "Reuse the identical configuration read while still checking input identity."
+                .into(),
+        });
     request.record.experiment.hypothesis = "Reusing unchanged configuration removes a redundant tool read from the same bounded workload.".into();
     request.record.experiment.chosen_action =
         "Reuse parsed configuration for identical inputs while preserving all required validation."
@@ -148,12 +162,41 @@ pub(super) fn measured_fixture() -> (Fixture, Record, u64) {
 }
 
 fn measured_with_prices(prices: Option<(u64, u64)>) -> (Fixture, Record, u64) {
+    comparison_fixture(prices, None)
+}
+
+fn comparison_fixture(
+    prices: Option<(u64, u64)>,
+    skipped_reason: Option<String>,
+) -> (Fixture, Record, u64) {
     let (fixture, mut request, now) = applied_with_prices(prices);
     let applied = fixture
         .service
         .record(request.clone(), "fixture", now - 49_999)
         .unwrap();
     request.expected_revision = applied.revision;
+    let when = timestamp(now - 21_000).unwrap();
+    fixture.database.call(|c|{
+        c.execute("INSERT INTO decisions(decision_id,repository_id,seq,aspect,title,body,created_at,created_by) VALUES('use-decision','project-alpha',2,'process','Configuration read','Used repeat-discovery on next with matching inputs.',$1,'fixture')",[when])?;
+        Ok(())
+    }).unwrap();
+    fixture
+        .service
+        .record_use(
+            WorkflowUse {
+                repository_id: "project-alpha".into(),
+                reference: applied.reference.clone(),
+                cause: "repeat-discovery".into(),
+                outcome_id: "next".into(),
+                note: "Used the original configuration after checking identical inputs.".into(),
+                decision_id: "use-decision".into(),
+                skipped_reason,
+                step: None,
+            },
+            "fixture",
+            now - 20_500,
+        )
+        .unwrap();
     request.record_id = Some(applied.record_id);
     let efficiency = request.record.efficiency.as_mut().unwrap();
     efficiency.follow_up_of = Some(applied.reference);
@@ -227,6 +270,22 @@ fn change_run(fixture: &Fixture, file: &str, field: &str, value: serde_json::Val
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     data["runs"][1][field] = value;
     std::fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+}
+
+#[test]
+fn review_skipped_method_cannot_claim_measured_improvement() {
+    let (fixture, request, now) = comparison_fixture(
+        None,
+        Some("The agent could not establish matching configuration before working.".into()),
+    );
+    assert!(
+        fixture
+            .service
+            .record(request, "fixture", now)
+            .unwrap_err()
+            .message
+            .contains("review.use")
+    );
 }
 
 #[test]
@@ -619,6 +678,47 @@ fn review_result_delivery_receipts_require_actual_timely_qualification() {
             connection.execute("INSERT INTO release_evidence VALUES('delivery-result','release-result','project-alpha',$1)", [encoded])?;
             Ok(())
         }).unwrap();
+        if scenario == 0 {
+            // Moving off the release after qualification preserves the historical association.
+            let moved = timestamp(observed + 1).unwrap();
+            fixture.database.call(move |c| {
+                c.execute("INSERT INTO plan_events(repository_id,subject_kind,subject_id,event,from_value,actor,at) VALUES('project-alpha','task','next','release_move','release-result','fixture',$1)", [&moved])?;
+                Ok(())
+            }).unwrap();
+            let mut sample = request
+                .record
+                .efficiency
+                .as_ref()
+                .unwrap()
+                .result
+                .clone()
+                .unwrap();
+            sample.verified_at_ms = observed;
+            sample.quality = EvidenceRef {
+                kind: EvidenceKind::Release,
+                reference: "delivery-result".into(),
+            };
+            assert!(
+                fixture
+                    .service
+                    .timed_input(&request.record, &sample)
+                    .is_ok()
+            );
+            let moved = timestamp(observed + 2).unwrap();
+            fixture.database.call(move |c| {
+                c.execute("UPDATE tasks SET release_id='release-result' WHERE task_id='next'",[])?;
+                c.execute("INSERT INTO plan_events(repository_id,subject_kind,subject_id,event,to_value,actor,at) VALUES('project-alpha','task','next','release_move','release-result','fixture',$1)", [&moved])?;
+                Ok(())
+            }).unwrap();
+            // A later link cannot make a release valid during the gap between moves.
+            sample.verified_at_ms += 1;
+            assert!(
+                fixture
+                    .service
+                    .timed_input(&request.record, &sample)
+                    .is_err()
+            );
+        }
         request
             .record
             .experiment

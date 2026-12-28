@@ -18,6 +18,13 @@ fn prepare() -> Prepare {
 pub(super) fn record(fixture: &Fixture) -> Record {
     let packet = fixture.service.prepare(prepare(), START + WEEK).unwrap();
     Record { record_id: None, expected_revision: 0, record: ReviewRecord {
+        assessment:Some(Assessment{
+            outcomes:"Specification collected, owner approval outstanding.".into(),
+            critical_path:"Acceptance depends on the owner confirming the proposed change.".into(),
+            development:"Discovery and implementation have no proven redundant steps yet.".into(),
+            prior_effect:"No previous workflow change was applied in this project.".into(),
+            findings:vec![],
+        }),
         version: 2, repository_id: "project-alpha".into(), project_id: "project-alpha".into(), workstream_id: Some("spec".into()),
         window_start_ms: START, window_end_ms: START + WEEK, outcome_id: Some("spec".into()),
         efficiency: Some(AgentEfficiency {
@@ -100,7 +107,7 @@ fn review_performance_only_week_has_no_delivery_side_effects() {
 fn review_requires_interpretation_and_honest_missing_measurements() {
     let fixture = Fixture::new();
     let original = record(&fixture);
-    for mode in 0..11 {
+    for mode in 0..12 {
         let mut invalid_record = original.clone();
         match mode {
             0 => invalid_record.record.experiment.observations.clear(),
@@ -146,6 +153,11 @@ fn review_requires_interpretation_and_honest_missing_measurements() {
                     kind: EvidenceKind::Outcome,
                     reference: "spec".into(),
                 }),
+            11 => {
+                invalid_record.record.experiment.disposition = Disposition::Inconclusive;
+                invalid_record.record.experiment.observations[0].kind =
+                    ObservationKind::AvoidableWork;
+            }
             _ => unreachable!(),
         }
         assert!(
@@ -707,6 +719,9 @@ fn review_applied_advances_cadence_but_survives_deferral_until_measured() {
     deferred.record.experiment.baseline.evidence_refs = packet.source_refs;
     deferred.record.experiment.baseline.missing_measurements = packet.coverage_gaps;
     deferred.record.efficiency.as_mut().unwrap().baseline = None;
+    let finding = &mut deferred.record.assessment.as_mut().unwrap().findings[0];
+    finding.action = Action::Link;
+    finding.previous = Some(applied_ref.clone());
     for link in [None, Some("different@1".to_owned())] {
         deferred.record.efficiency.as_mut().unwrap().follow_up_of = link;
         let error = service
@@ -751,11 +766,26 @@ fn review_applied_advances_cadence_but_survives_deferral_until_measured() {
     let due = status();
     assert_eq!(due.last_completed_receipt, Some(deferred_receipt.reference));
     assert!(due.due);
+    fixture
+        .database
+        .call(|c| {
+            c.execute(
+                "UPDATE review_policies SET active=0 WHERE repository_id='project-alpha'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        protected(),
+        "retiring the stream must preserve the baseline"
+    );
+    let retired = status();
     let measured = service.record(result, "fixture", now).unwrap();
     assert!(measured.completed);
     assert_eq!(
         status(),
-        due,
+        retired,
         "measuring an earlier action must leave the new review due"
     );
     assert!(
@@ -775,7 +805,7 @@ fn review_applied_advances_cadence_but_survives_deferral_until_measured() {
 #[test]
 fn review_follow_up_requires_the_exact_applied_record_and_measurement_plan() {
     let (fixture, result, now) = super::result_tests::measured_fixture();
-    for mode in 0..7 {
+    for mode in 0..8 {
         let mut invalid = result.clone();
         let efficiency = invalid.record.efficiency.as_mut().unwrap();
         match mode {
@@ -799,6 +829,12 @@ fn review_follow_up_requires_the_exact_applied_record_and_measurement_plan() {
                 efficiency.workflow_change = "Change to a different workflow mid-experiment.".into()
             }
             6 => invalid.record.outcome_id = Some("next".into()),
+            7 => {
+                let mut extra = invalid.record.experiment.observations[0].clone();
+                extra.interpretation =
+                    "This additional avoidable delay has no assigned intervention.".into();
+                invalid.record.experiment.observations.push(extra);
+            }
             _ => unreachable!(),
         }
         assert!(

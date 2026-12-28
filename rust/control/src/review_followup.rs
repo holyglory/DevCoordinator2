@@ -88,6 +88,7 @@ pub(super) fn validate(connection: &Connection, revision: &Revision) -> Result<(
     }
 
     if !measured
+        || applied.record.assessment != record.assessment
         || efficiency
             .result
             .as_ref()
@@ -96,6 +97,20 @@ pub(super) fn validate(connection: &Connection, revision: &Revision) -> Result<(
         return Err(invalid("An applied action needs a retained or reverted measurement from work started after application").into());
     }
     let original = &applied.record.experiment;
+    // Comparison revisions inherit the original findings. Newly discovered
+    // causes need their own assessment, even if they appeared during a trial.
+    let causes = |experiment: &OptimizationExperiment| {
+        experiment
+            .observations
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.kind == ObservationKind::AvoidableWork)
+            .map(|(i, o)| (i, o.interpretation.clone()))
+            .collect::<Vec<_>>()
+    };
+    if causes(original) != causes(&record.experiment) {
+        return Err(invalid("Preserve the original avoidable observations. Address new findings in a separate review").into());
+    }
     expected.follow_up_of = Some(applied.reference);
     expected.result = efficiency.result.clone();
     if efficiency != &expected

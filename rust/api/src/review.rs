@@ -70,10 +70,151 @@ pub struct ReviewRecord {
     pub window_start_ms: u64,
     pub window_end_ms: u64,
     pub outcome_id: Option<String>,
+    /// Project-wide assessment. Absent only on historical records and drafts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<Assessment>,
     /// Required for version 2. Absent on historical version 1 receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efficiency: Option<AgentEfficiency>,
     pub experiment: OptimizationExperiment,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Assessment {
+    /// What all participating agents delivered, and what is still outstanding.
+    pub outcomes: String,
+    /// Elapsed time drivers, including upstream decisions and overlap.
+    pub critical_path: String,
+    /// Agent choices across development stages, delays, cost and uncertainty.
+    pub development: String,
+    pub prior_effect: String,
+    /// One response for each avoidable_work observation, indexed from zero.
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Finding {
+    pub observation: u8,
+    /// Stable repository-local cause, reused across reviews and workstreams.
+    pub cause: String,
+    pub action: Action,
+    /// Concrete method or evidence-based reason for rejection.
+    pub response: String,
+    /// Current action reference for linking, reassessing or promoting a trial.
+    pub previous: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Apply,
+    Trial,
+    Instrument,
+    Reject,
+    Link,
+    Reassess,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workflows {
+    pub repository_id: String,
+    pub after_cause: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowPage {
+    pub actions: Vec<Workflow>,
+    pub next_after_cause: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workflow {
+    pub cause: String,
+    pub reference: String,
+    pub stage: String,
+    pub workstream_id: Option<String>,
+    pub method: String,
+    pub comparable_work: String,
+    pub owner: String,
+    pub next_measurement: String,
+    pub deferred_windows: u64,
+    pub reassessment: Option<String>,
+    pub escalation: bool,
+    pub last_use: Option<WorkflowUse>,
+    /// Matched start and quality evidence for the original verified outcome.
+    pub baseline: Option<OutcomeTiming>,
+    /// Most recently verified task with actual use, independent of later starts.
+    pub verified_outcome: Option<OutcomeTiming>,
+}
+
+/// Evidence that the changed method was actually used on a specific task.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowUse {
+    pub repository_id: String,
+    pub reference: String,
+    pub cause: String,
+    pub outcome_id: String,
+    /// A task history note documenting execution of this action.
+    pub note: String,
+    /// A distinct decision documenting the execution and its evidence.
+    pub decision_id: String,
+    /// Record a missed opportunity without claiming execution or closing the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+    /// For an experiment on a repeated step, record both observed durations.
+    pub step: Option<StepComparison>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepComparison {
+    pub before_ms: u64,
+    pub after_ms: u64,
+    pub evidence: String,
+}
+
+/// Omit snapshot_id to collect the project once. Read each section independently.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRequest {
+    pub repository_id: String,
+    pub window_start_ms: u64,
+    pub window_end_ms: u64,
+    pub snapshot_id: Option<String>,
+    pub section: Option<SnapshotSection>,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotSection {
+    Evidence,
+    Decisions,
+    Activities,
+    Outcomes,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotPage {
+    pub snapshot_id: String,
+    /// First response only. Row arrays are in the four sections.
+    pub summary: Option<Prepared>,
+    pub evidence_count: usize,
+    pub decision_count: usize,
+    pub activity_count: usize,
+    pub outcome_count: usize,
+    pub section: Option<SnapshotSection>,
+    pub offset: usize,
+    pub next_offset: Option<usize>,
+    pub rows: Vec<serde_json::Value>,
 }
 
 /// Optimize the agent's wall time to a verified result first, then the

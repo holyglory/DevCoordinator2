@@ -527,6 +527,73 @@ allocate repository totals to an individual workstream or task.
 Retained history can expire and reads disclose bounded/truncated coverage.
 User waits and intentional repeated release validation are not inferred waste.
 
+## One project assessment and durable changes
+
+The responsible agent gathers one repository-wide assessment across task
+owners. Check the active schedule and registered owner before collecting it.
+A project receipt without a workstream advances all active, fully covered
+windows in that repository. It preserves partial windows, other repositories,
+and pending changes. The live project registration takes precedence, followed
+by the earliest covered registered stream. Use explicit transfer for handoff.
+Keep separate evidence and authorizations for other repositories in the project.
+
+Call `review.snapshot` with `repository_id`, `window_start_ms`, `window_end_ms`.
+The summary contains the shared totals, gaps and evidence references. Keep the
+same three values, add the returned `snapshot_id` and select each `section`
+(`activities`, `outcomes`, `evidence`, `decisions`). Start at `offset: 0` and
+append `rows` at each `next_offset` through null. Check the four counts. Empty
+sections need no read. This bulk path includes all task rows and registered
+worktrees. Decisions are excerpts with references to the original history.
+Use scoped `review.prepare` to validate any separate stream receipt. Snapshots
+expire after 15 minutes or earlier on eviction or restart. Restart on expiry
+without mixing results. Recollect pending usage after refresh.
+
+For each new completed review include `record.assessment`. Describe verified
+and unfinished `outcomes`, elapsed delays in `criticalPath`, cross-stage agent
+choices and cost in `development`, and the effect of prior trials in
+`priorEffect`. Supply four distinct explanations of 24–1200 bytes each.
+In `findings` cover every `avoidable_work` observation exactly once. Cite
+non-total evidence on the observation. Each entry has this shape.
+
+```json
+{"observation":0,"cause":"repeat-discovery","action":"trial","response":"Reuse parsed configuration after checking its digest and settings.","previous":null}
+```
+
+Use the zero-based observation index and a stable repository-local cause
+(3–100 lowercase ASCII letters, digits, dot, dash or underscore). Give the
+specific response in 32–800 bytes. Reuse the current workflow reference as
+`previous` whenever the cause is already tracked. Choose one `apply` for an
+`applied` review. Other causes can start an owned `trial` or `instrument` a
+missing measurement even during inconclusive work. Choose `link` to cite a
+tracked action, or `reject` with an evidence-based reason of at least 64 bytes
+for an uncommitted proposal. Use an empty array when nothing was avoidable.
+After two later nonoverlapping project or matching stream intervals, reassess
+escalated actions. A third deferral requires progress on the oldest cause.
+Use `reassess` for an applied
+change and preserve its original method and criteria. Promotion to `apply`
+requires a verified baseline. Use a separate record to promote a trial.
+
+Before each task read `review.workflows` with `repository_id`. Pass
+`next_after_cause` as `after_cause` until absent. Inspect all streams, even
+retired schedules. Match the method and workload against the task and current
+authority. `agent.instruction.current` highlights actions and `task.update`
+returns `review_workflows` on work and completion when available. Record a
+specific execution decision for the actual change and task, including the
+cause and task ID as separate whitespace-delimited words. During work use
+`review.use` with `repository_id`, `reference`, `cause`, `outcome_id`,
+`decision_id` and a 32–500 byte `note`. For a repeated step supply
+`step: {before_ms, after_ms, evidence}`. If a matching opportunity was missed,
+give a 32–500 byte `skipped_reason` instead of step times. This appends task
+history once for each skip or use. The same evidence can be retried. A later
+use can follow a skip. A skip never counts as proof of use. Record actual use
+between task start and verification. The workflow shows `baseline` and
+`verified_outcome` together for comparison, even if a later task has started.
+Step measurements alone cannot establish
+an end-to-end gain. A retained or reverted revision needs use on its exact
+result task. Keep the original assessment unchanged on measurement. An older
+applied record without one keeps that absence. Existing open changes and
+retained methods use their record ID as the initial cause.
+
 ## Record and revisions
 
 `review.record` accepts
@@ -642,13 +709,12 @@ explaining the deferral. Keep the original `owner` and `nextMeasurement`.
 It cannot replace or retire the applied action.
 Measuring the original action leaves the later review clock intact. Unchanged
 requires a specific reason and observations. Review completion never marks an outcome or
-release delivered. Text/reference counts are bounded; each record is at most
-8 KiB. Keep the applied decision concise to leave room for the later result.
-This database bound covers only the decision. Activity breakdowns are served
-from the canonical report independently. `review.show` takes
+release delivered. Field and protocol limits apply to the decision. Activity
+breakdowns are served independently with no report size target. `review.show` takes
 `{repository_id, record_id?, offset:0, limit:10}`; CLI
 `call review.show --params-file FILE`. Pages are at most ten
-revisions and 24 KiB of record bodies, ordered append-first, with `next_offset`.
+revisions, ordered append-first, with `next_offset`. The usual 24 KiB page
+budget expands to fit one larger decision.
 
 ## Delivery evidence
 

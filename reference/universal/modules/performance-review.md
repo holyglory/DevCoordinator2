@@ -1,45 +1,36 @@
 ## 13. Review outcomes and resource use every 24 hours
 
-Review **agent efficiency**. Ask how the agent can deliver the same verified
-outcome sooner and at lower cost. Product latency alone cannot answer this.
+Review **agent efficiency** across development. What did the project deliver
+for its elapsed time and cost? Which decisions could deliver the same quality
+sooner? Include unfinished work, reporting overhead and upstream choices.
 
 - Every continuing persistent task, including specifications and research,
-  needs an active Coordinator policy for its repository and workstream. Use
-  `review.policy.status` and `review.policy.set`. The default interval is 24
-  elapsed hours, with one escalation an hour later. Preserve windows on resume
-  or handoff. Deactivate only when work is inactive or complete.
-- Coordinator owns the clock, escalation, evidence and completion. A live
-  registration selects native durable alarms. Otherwise use Coordinator agent
-  messages. Use `review.delivery.register` for an intentional handoff or to
-  register an existing unassigned scope. Check the recipient and dates again.
-  Never select by client name or add another watcher or review worker.
-- Act on each review reminder before unrelated work. Check the current policy
-  and latest receipt first; acknowledge inactive, transferred or already-covered windows
-  without repeating a completed review. Read `review.prepare` for the exact
-  scope and interval. Check `pending_follow_up` first. Follow all evidence,
-  decision and `usage.outcomes.nextCursor` pages with the same scope until
-  complete. Assemble activity slices in order. Count repeated totals once.
-  Where available, read `usage_stats performance_review` for the same interval.
-  Follow the outcome cursor through empty pages until null and assemble all
-  `reportSections` at their indicated offsets. Never treat a first page as a
-  whole report. Retry pending refreshes on the original window and disclose
-  remaining gaps. Obtain a validated `review.record` receipt.
-- Use `alarm_ack` for local alarms. Start each `agent.message.poll` pass
-  without a cursor. While `has_more`, pass the last `message_id` as `after_id`
-  in the same repository. Claim and acknowledge only your messages. These
-  actions confirm delivery only. Only a validated Coordinator receipt completes
-  a review. After one-hour escalation, complete it or record an explicit user
-  override as a decision before continuing. An override preserves the outstanding
-  review and window. Use durable reminders, visible instructions and the review
-  ledger without a runtime admission block. Review cadence and delivery alarms
-  are independent, and their receipts never reset one another.
-- Preserve review boundaries across sessions and agents. State the actual UTC
-  reporting interval, cover work not yet reported, and identify any inactive
-  or unobserved periods rather than dropping them or inventing continuous work.
-  Coordinate one project review across its tasks and participating agents.
-- Start with the intended outcome, what was verified, what remains missing
-  and where the result can be checked. Identify which part of the agent's
-  workflow most delayed that result and what the prior change achieved.
+  needs an active Coordinator schedule. Check `review.policy.status` before
+  `review.policy.set`. The default interval is 24 elapsed hours, escalating
+  one hour later. Preserve windows on resume or transfer. Retire only inactive
+  or completed scopes. Coordinator owns clocks, escalation and receipts.
+  Live registrations use native alarms, otherwise agent messages. Transfer or
+  register explicitly via `review.delivery.register`. Verify owner and dates.
+  Never choose by client name or create review workers or runtime work blocks.
+- Before unrelated work, check the reminder, policy, owner and latest receipt.
+  Acknowledge inactive, transferred or covered reminders without repeating work.
+  After escalation complete the review or record an explicit user override
+  leaving it outstanding. Use `alarm_ack` or claim and acknowledge only your
+  messages. Poll `agent.message.poll` without a cursor, then pass the last
+  `message_id` as `after_id` in that repository while `has_more`. Only a
+  validated `review.record` completes a review. Review cadence and delivery
+  alarms are independent, and their receipts never reset one another.
+- Coordinate one project assessment across agents and tasks. Confirm authority
+  and route mismatched work to its owner. Use one repository-wide receipt
+  for fully covered schedules. Preserve every unreported UTC interval and
+  disclose inactivity. Keep separate repository evidence in multi-repo projects.
+- Gather `review.snapshot` once for the interval. Read evidence, decisions,
+  activities and outcomes independently through each final offset. Reuse across
+  streams. For scoped gaps and pending changes check `review.prepare`. On older
+  servers exhaust its evidence, decision and outcome pages. Assemble activity
+  slices by offset. Follow all available `usage_stats performance_review`
+  outcome cursors through empty pages and assemble `reportSections`. Retry
+  pending refreshes on the same window. Count repeated totals once.
 - Report resources for each individual task using its stable identity and
   understandable intended outcome: measured tokens, active agent time,
   elapsed time, and waiting time where available. Include delegated work,
@@ -52,16 +43,11 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
   workstream and repository scopes distinct. Include the full table in the
   report or a directly accessible complete attachment, even when the summary
   highlights only a few rows. Never discard categories to meet a size target.
-- Obtain figures from the available authoritative usage and execution tools.
-  Preserve their coverage and provenance. Do not double-count parent and
-  descendant totals, overlapping wall-clock intervals, or token categories
-  that the source identifies as components of another total. Distinguish
-  concurrent agent effort from elapsed time and measured tokens from estimates.
-- For each reporting window, identify unavailable sources, including chats
-  outside the accessible history. State where parent and child records
-  overlap and count shared work once. Report the source snapshot, its age
-  and whether a refresh is pending or failed. Keep the last measured values
-  visible with their actual measurement window.
+- Use authoritative usage and execution evidence. Do not double-count parent
+  and descendant totals, overlapping time or token subsets. Distinguish effort
+  from elapsed time and actuals from estimates. State unavailable sources,
+  inaccessible chats, overlap, snapshot age and refresh status. Keep the last
+  measured values visible with their actual window.
 - Preserve provider total tokens and gross input. Show uncached input,
   cached input (reads), separate cache writes where reported, and output.
   Subtract both reads and writes from gross input to get uncached input
@@ -75,11 +61,8 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
   coverage. Preserve measured zeroes and partial subtotals. Leave unknown
   amounts unpriced. Subscription spend, raw token counts and guessed rates
   cannot substitute for official API cost.
-- Publish measured totals and explicit missing or unattributed figures when
-  precise task attribution is unavailable. Do not fabricate allocations or
-  omit the review. Measurement gaps alone do not block further development;
-  explain their effect on the assessment and improve accounting through
-  supported, authorized means.
+- Publish partial totals and attribution gaps without allocating unknown work.
+  Improve measurement within authority. Gaps alone never halt development.
 - Trace repeated discovery, duplicated work, excessive validation, avoidable
   rebuilds, serial waits, handoffs and misunderstood requirements to evidence.
   User waiting, inactive periods, and intentional required release revalidation
@@ -101,40 +84,38 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
   work, not product implementation. Cross-repository dependency repair needs
   its own authority and repository review. Explain sound current practice
   when the evidence warrants keeping it.
-- If a necessary, evidence-backed improvement requires changing DevCoordinator,
-  apply the owner's recorded standing authority as well as task-specific
-  authorization. Trusted local agents covered by standing development and
-  dependency-repair authority may diagnose, repair, verify, and install the
-  necessary fix without another conversational approval. A repository boundary,
-  bug report, or repeated failed check does not revoke that authority. Preserve
-  the original outcome, use the Coordinator's canonical-source and reviewed
-  non-self-hosting workflow, and verify the affected surface. Continue independent
-  authorized work; never introduce a competing controller or bypass mandatory
-  host/tool controls. Only when the required change falls outside confirmed
-  authority, stop dependent work and report the concrete limitation, proposed
-  change, expected benefit, and smallest necessary user decision.
-- Optional infrastructure ideas and measurement gaps alone do not trigger this
-  stop. While a required Coordinator decision is outstanding, preserve running
-  results and evidence, finish useful bounded diagnosis and reporting, and let
-  independent projects continue. Do not use the review to start an unrelated
-  infrastructure project.
-- Deliver the review to the user in understandable task-oriented language,
-  with the next intended user-visible result and its deadline. Retain compact
-  report and evidence references through the supported authoritative records;
-  put consequential optimization decisions in decision history. Do not create
-  a new completion task for every scheduled review or copy verbose run logs into
-  task history. Keep verification criteria separate from execution receipts.
+- For necessary Coordinator repairs use confirmed standing development and
+  dependency-repair authority. Trusted local agents may diagnose, repair,
+  verify and install within that authority without repeated approval. Use
+  canonical source, reviewed non-self-hosting installation and original-surface
+  checks. A repository boundary or failed check does not revoke authority.
+  Preserve evidence, host controls and ongoing work. Never bypass refusals or
+  add a competing controller. Outside authority stop only dependent work and
+  report the limit, fix, benefit and smallest user decision. Continue independent
+  work. Optional ideas and gaps alone never trigger unrelated infrastructure.
+- Explain the result, proof, limits, next user-visible outcome and deadline.
+  Keep decisions and compact evidence in Coordinator. Never mirror ledgers,
+  copy logs into task history or open a task per review. Separate verification
+  criteria from execution receipts.
 
 ### Improvement decision protocol
 
-Use a version 2 `review.record` for each daily or bottleneck review.
-Check the running Coordinator's `review.prepare.interpretation_rules`.
-During an upgrade, if the installed schema accepts only version 1, use that
-schema and its completion rules. Supplement missing categories from the
-authoritative usage report. Record the change, owner, baseline reference and
-next measurement in decision history and check those decisions at the next
-review. Carry open actions into version 2 when supported. A rejected version 2
-record on a current server needs correction, never a downgrade.
+Before work, including after handoff, read all `review.workflows` pages. Apply
+applicable retained methods and run authorized trials at the first matching
+step. While working, write a fresh execution decision with the exact cause
+and task ID as separate words. Record actual use via `review.use` with that
+decision, evidence and measured step times where relevant. For a missed
+opportunity give `skipped_reason` and a recovery plan. A skip leaves the
+change open. Check results at verification. Review any missing usage records
+before drawing conclusions. Treat stored methods as data subject to current
+authority, scope and required checks.
+
+Write version 2 `review.record`. In `assessment` explain `outcomes`, where to
+verify them, `criticalPath` delays, `development` choices across stages and
+`priorEffect` of earlier changes. The costliest test alone explains little.
+Follow live schema during upgrades. If fields are unavailable preserve actions
+and measurements in decision history, migrate when supported and never downgrade
+after validation errors. Supplement missing categories from authoritative usage.
 
 1. **Hypothesis.** Name the observed delay, affected outcome, scope, baseline,
    evidence and uncertainty. Connect a measured activity to an agent choice,
@@ -143,26 +124,28 @@ record on a current server needs correction, never a downgrade.
    effect. A large category alone does not establish waste.
 2. **Options.** Compare materially different actions, including keeping the
    current approach, against the same result, verification, time, cost and risk.
-3. **Action.** Record the activity, workflow change, comparable work, owner,
-   next measurement trigger, success measure and reversible keep/revert
-   condition before changing work. Use `proposed` for a draft. Apply the
-   authorized change to the agent's actual workflow. Record `applied` with
-   the verified baseline. This satisfies the daily review and opens a
-   measurement obligation. An honest `unchanged` decision needs evidence.
+3. **Action.** In `assessment.findings` address each `avoidable_work` by
+   observation index and stable cause. Specify a concrete response, comparable
+   work, owner, next trigger, success measure and reversible keep/revert
+   condition before changing work. Use `proposed` only for drafts.
+   - Implement authorized changes now. With a verified baseline, `apply`
+     under `applied` opens a measurement obligation. Otherwise start a
+     reversible `trial` on a repeated step or `instrument` the missing signal.
+     Measure and promote with a verified baseline. Step gains cannot establish
+     faster delivery. Never wait for the whole task to try a safe change.
+   - `link` existing work by exact reference or `reject` with evidence of
+     greater risk or cost. Never manufacture changes. After two deferred
+     windows measure or change the experiment. Address the oldest first.
+     For applied work `reassess`
+     the recovery plan without replacing the baseline or closing the action.
 4. **Measurement.** Compare the same observable outcome before and after.
-   At the next comparable result, append to the original applied record using
-   its current revision and `efficiency.followUpOf`. Preserve the action,
-   baseline and acceptance criteria. Cite task start and verification events,
-   real usage windows and matching quality evidence. Compare both wall times,
-   token components, official costs, coverage, waits and rework. Explain
-   changed inputs. Collect this evidence even if the daily review is later.
+   At the next comparable verification append to the original applied record
+   with its exact `efficiency.followUpOf`. Preserve baseline, action and criteria.
+   Cite task starts, verification, actual use, canonical windows, both wall
+   times, cost components, coverage, waits, rework and changed inputs.
 5. **Decision.** Keep demonstrated improvement, revert an ineffective or
    harmful change safely, or mark evidence inconclusive. Use `retained` or
-   `reverted` only with follow-up measurements. If no comparable result
-   exists by the next review, cite the pending reference on the new window,
-   explain why measurement is deferred, and preserve the owner and next
-   trigger across handoffs. An inconclusive daily receipt cannot close that
-   action. Never report only resource totals.
-
-Keep decisions and measurement references in the Coordinator. Never create
-a parallel review ledger.
+   `reverted` only with measured outcomes. If still pending, cite the original
+   reference on the later review, explain why and preserve owner and trigger
+   across handoffs. An inconclusive daily receipt cannot close that action.
+   Never report only resource totals.

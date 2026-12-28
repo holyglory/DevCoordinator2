@@ -107,7 +107,7 @@ impl ReviewService {
             let mut records = Vec::new(); let mut bytes = 0; let mut last = None; let mut more = false;
             while let Some(row) = rows.next()? {
                 let encoded: String = row.get(4)?;
-                if records.len() == usize::from(p.limit) || bytes + encoded.len() > 24_576 { more = true; break; }
+                if records.len() == usize::from(p.limit) || (!records.is_empty() && bytes + encoded.len() > 24_576) { more = true; break; }
                 let record: ReviewRecord = serde_json::from_str(&encoded).map_err(|_| invalid("Stored review is invalid"))?;
                 let record_id: String = row.get(1)?; let revision: u32 = row.get(2)?;
                 let review = Revision { reference: format!("{record_id}@{revision}"), record_id, revision,

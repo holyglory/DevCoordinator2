@@ -1529,6 +1529,32 @@ fn oversized_activity_matrices_continue_without_duplicate_or_missing_categories(
         );
     }
 
+    // The bulk snapshot must return the same whole matrix with no repeated totals.
+    let mut params = json!({"repository_id":"project-alpha","window_start_ms":START+3,"window_end_ms":START+WEEK});
+    let head = plane
+        .execute("review.snapshot", params.clone(), &caller)
+        .unwrap();
+    assert_eq!(head["activity_count"], 450);
+    assert_eq!(head["summary"]["usage"]["totals"]["total_tokens"], 9000);
+    params["section"] = json!("activities");
+    params["snapshot_id"] = head["snapshot_id"].clone();
+    let mut names = std::collections::BTreeSet::new();
+    let mut sum = 0;
+    loop {
+        let rows = plane
+            .execute("review.snapshot", params.clone(), &caller)
+            .unwrap();
+        for row in rows["rows"].as_array().unwrap() {
+            assert!(names.insert(row["activity"].as_str().unwrap().to_owned()));
+            sum += row["total_tokens"].as_u64().unwrap();
+        }
+        if rows["next_offset"].is_null() {
+            break;
+        }
+        params["offset"] = rows["next_offset"].clone();
+    }
+    assert_eq!((names.len(), sum), (450, 9000));
+
     // The full table fits beside the first outcome. A larger second row
     // must continue without repeating the table or losing its own mix.
     let mut params = serde_json::to_value(input()).unwrap();
@@ -5141,5 +5167,289 @@ fn source_rpc_failure_retains_measured_review_clears_loading_and_recovers() {
         assert_eq!(request["params"]["fromAt"], START);
         assert_eq!(request["params"]["toAt"], START + WEEK);
         assert_eq!(request["params"]["includeReview"], true);
+    }
+}
+
+#[test]
+fn review_snapshot_freezes_all_sections_and_bulk_pages_independently() {
+    let fixture = Fixture::new();
+    fixture.database.call(|c|{
+        c.execute_batch("INSERT INTO decisions(decision_id,repository_id,seq,aspect,title,body,created_at,created_by)
+            SELECT 'd'||i,'project-alpha',i,'process','Method '||i,repeat('e',390),'1970-01-01T00:16:40Z','fixture' FROM generate_series(2,2291) i;
+            INSERT INTO tasks(task_id,repository_id,seq,position,title,outcome,kind,status,created_at,created_by,updated_at)
+            SELECT 'p'||i,'project-alpha',i,i,'Work '||i,repeat('a',380),'goal','done','1970-01-01T00:16:40Z','fixture','1970-01-01T00:16:40Z' FROM generate_series(2,471) i;")?;
+        Ok(())
+    }).unwrap();
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let caller = caller();
+    let mut params =
+        json!({"repository_id":"project-alpha","window_start_ms":START,"window_end_ms":START+WEEK});
+    let started = Instant::now();
+    let head = plane
+        .execute("review.snapshot", params.clone(), &caller)
+        .unwrap();
+    assert_eq!(head["decision_count"], 2291);
+    assert_eq!(head["evidence_count"], 471);
+    params["snapshot_id"] = head["snapshot_id"].clone();
+    fixture.database.call(|c|{
+        c.execute("INSERT INTO decisions(decision_id,repository_id,seq,aspect,title,body,created_at,created_by) VALUES('extra','project-alpha',2292,'process','Later','Not part of this snapshot','1970-01-01T00:16:41Z','fixture')",[])?;
+        Ok(())
+    }).unwrap();
+    let mut calls = 1;
+    for (name, count) in [
+        ("decisions", "decision_count"),
+        ("evidence", "evidence_count"),
+        ("outcomes", "outcome_count"),
+        ("activities", "activity_count"),
+    ] {
+        params["section"] = json!(name);
+        params["offset"] = json!(0);
+        let mut rows = vec![];
+        loop {
+            let page = plane
+                .execute("review.snapshot", params.clone(), &caller)
+                .unwrap();
+            calls += 1;
+            assert!(page["summary"].is_null());
+            assert_eq!(page["offset"], rows.len());
+            assert!(
+                serde_json::to_vec(&page).unwrap().len() < devcoordinator2_api::MAX_RESPONSE_BYTES
+            );
+            rows.extend_from_slice(page["rows"].as_array().unwrap());
+            if page["next_offset"].is_null() {
+                break;
+            }
+            assert_eq!(page["next_offset"], rows.len());
+            params["offset"] = page["next_offset"].clone();
+        }
+        assert_eq!(head[count], rows.len());
+        if name == "decisions" || name == "evidence" {
+            let ids = rows
+                .iter()
+                .map(|r| r["source"]["reference"].as_str().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(ids.len(), rows.len());
+            assert!(!ids.contains("extra"));
+        }
+    }
+    eprintln!(
+        "project snapshot: 471 evidence, 2291 decisions, {calls} calls in {:?}",
+        started.elapsed()
+    );
+    assert!(calls < 24);
+    params["window_start_ms"] = json!(START + 1);
+    assert!(plane.execute("review.snapshot", params, &caller).is_err());
+}
+
+#[test]
+fn review_trial_reaches_real_dispatch_task_history_and_verified_result() {
+    let fixture = Fixture::new();
+    let build = || {
+        ControlPlane::with_adapters(
+            fixture.config.clone(),
+            fixture.database.clone(),
+            Arc::new(|_: &RouteAccessSection| Ok(())),
+            Arc::new(FixtureClock),
+        )
+        .unwrap()
+    };
+    let plane = build();
+    let caller = caller();
+    let mut request = super::tests::record(&fixture);
+    request.record.experiment.disposition = Disposition::Inconclusive;
+    request.record.experiment.observations[0].kind = ObservationKind::AvoidableWork;
+    request.record.experiment.observations[0].interpretation =
+        "Discovery read the same unchanged input on four consecutive invocations.".into();
+    let record =
+        |r: &Record| plane.execute("review.record", serde_json::to_value(r).unwrap(), &caller);
+    assert!(record(&request).is_err());
+    request
+        .record
+        .assessment
+        .as_mut()
+        .unwrap()
+        .findings
+        .push(Finding {
+            observation: 0,
+            cause: "repeat-read".into(),
+            action: Action::Trial,
+            response: "Check the configuration identity and reuse the previously parsed result."
+                .into(),
+            previous: None,
+        });
+    let receipt = record(&request).unwrap();
+    assert_eq!(receipt["completed"], true);
+    assert!(
+        record(&request).is_err(),
+        "duplicate cause must cite the original"
+    );
+    drop(plane);
+    let next = build();
+    let list = || {
+        next.execute(
+            "review.workflows",
+            json!({"repository_id":"project-alpha"}),
+            &caller,
+        )
+        .unwrap()
+    };
+    assert_eq!(list()["actions"][0]["stage"], "trial");
+    let start = next
+        .execute(
+            "agent.instruction.current",
+            json!({"repository_id":"project-alpha"}),
+            &caller,
+        )
+        .unwrap();
+    assert!(start["text"].as_str().unwrap().contains("repeat-read"));
+    let mut used = json!({"repository_id":"project-alpha","reference":receipt["reference"],"cause":"repeat-read","outcome_id":"spec",
+        "decision_id":"decision-quality","note":"Reused the previously parsed result after comparing both configuration digests.",
+        "step":{"before_ms":920,"after_ms":104,"evidence":"Three identical reads with matching digest and output."}});
+    assert!(
+        next.execute("review.use", used.clone(), &caller).is_err(),
+        "stale decision"
+    );
+    fixture.database.call(|c|{
+        c.execute("INSERT INTO decisions(decision_id,repository_id,seq,aspect,title,body,created_at,created_by) VALUES('use','project-alpha',2,'process','Read reuse','Used repeat-read on spec after matching digest.',$1,'fixture'),('other','project-alpha',3,'process','Another change','Unrelated decision for spec.',$1,'fixture')",[timestamp(START+WEEK).unwrap()])?;
+        Ok(())
+    }).unwrap();
+    used["decision_id"] = json!("other");
+    assert!(next.execute("review.use", used.clone(), &caller).is_err());
+    used["decision_id"] = json!("use");
+    let mut skipped = used.clone();
+    skipped["skipped_reason"] =
+        json!("Configuration inputs are still being compared before attempting reuse.");
+    assert!(
+        next.execute("review.use", skipped.clone(), &caller)
+            .is_err()
+    );
+    skipped.as_object_mut().unwrap().remove("step");
+    next.execute("review.use", skipped, &caller).unwrap();
+    assert!(list()["actions"][0]["verified_outcome"].is_null());
+    for _ in 0..2 {
+        let response = next.execute("review.use", used.clone(), &caller).unwrap();
+        assert_eq!(response["last_use"], used);
+    }
+    let history = next
+        .execute("task.history", json!({"task_id":"spec"}), &caller)
+        .unwrap();
+    assert_eq!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "workflow_used")
+            .count(),
+        1
+    );
+    let done=next.execute("task.update",json!({"task_id":"spec","status":"done","verification":"Reviewed specification passed the full acceptance check."}),&caller).unwrap();
+    assert_eq!(
+        done["review_workflows"]["actions"][0]["verified_outcome"]["outcomeId"],
+        "spec"
+    );
+    assert_eq!(
+        list()["actions"][0]["stage"],
+        "trial",
+        "step timing is not proof of end-to-end benefit"
+    );
+    // Daily receipts cannot quietly forget a trial, or consume multiple
+    // deferrals from one interval. A changed intervention can unblock it.
+    let mut later = super::tests::record(&fixture);
+    let mut end = START + WEEK;
+    for window in 1..=3 {
+        let start = end;
+        end += 1000;
+        later.record.window_start_ms = start;
+        later.record.window_end_ms = end;
+        later.record.experiment.baseline.evidence_refs =
+            vec![usage_ref("project-alpha", start, end)];
+        let save = |r: Record| fixture.service.record(r, "fixture", end);
+        if window < 3 {
+            save(later.clone()).unwrap();
+            save(later.clone()).unwrap();
+            assert_eq!(list()["actions"][0]["deferred_windows"], window);
+            assert_eq!(list()["actions"][0]["escalation"], window == 2);
+        } else {
+            assert!(
+                save(later.clone())
+                    .unwrap_err()
+                    .message
+                    .contains("Repeated deferral")
+            );
+            let mut revised = request.clone();
+            revised.record.window_start_ms = start;
+            revised.record.window_end_ms = end;
+            revised.record.experiment.baseline = later.record.experiment.baseline.clone();
+            let finding = &mut revised.record.assessment.as_mut().unwrap().findings[0];
+            finding.previous = Some(receipt["reference"].as_str().unwrap().into());
+            assert!(
+                save(revised.clone()).is_err(),
+                "an identical trial cannot reset escalation"
+            );
+            let finding = &mut revised.record.assessment.as_mut().unwrap().findings[0];
+            finding.action = Action::Instrument;
+            finding.response =
+                "Record the config digest alongside the before and after read times.".into();
+            save(revised).unwrap();
+            assert_eq!(list()["actions"][0]["stage"], "instrument");
+            assert_eq!(list()["actions"][0]["deferred_windows"], 0);
+        }
+    }
+}
+
+#[test]
+fn project_review_uses_one_owner_and_only_advances_fully_covered_clocks() {
+    let fixture = Fixture::new();
+    let mut project = super::tests::record(&fixture);
+    project.record.workstream_id = None;
+    let now = START + WEEK;
+    fixture.database.call(|c|{
+        c.execute("INSERT INTO review_policies(repository_id,workstream_key,interval_ms,escalation_ms,active,window_start_ms,window_end_ms,owner_thread_id,lease_expires_at)
+          VALUES ('project-alpha','\"spec\"',100,10,1,$1,$2,'fixture-thread',$3),
+                 ('project-alpha','\"other\"',100,10,1,$1,$2,'second',$3),
+                 ('project-alpha','\"partial\"',100,10,1,$1,$3,'second',$3)",
+          crate::database::params![START,START+WEEK,START+WEEK+1])?;
+        Ok(())
+    }).unwrap();
+    let caller = caller();
+    let mut context = caller.work.unwrap().context.unwrap();
+    let save = |w: &WorkContext| {
+        fixture
+            .service
+            .record_for(project.clone(), "fixture", now, Some(w))
+    };
+    // Earliest complete interval, then workstream key, chooses "other".
+    assert!(
+        fixture
+            .service
+            .record(project.clone(), "fixture", now)
+            .is_err()
+    );
+    context.thread_id = "fixture-thread".into();
+    assert!(save(&context).unwrap_err().message.contains("owner"));
+    context.thread_id = "second".into();
+    let receipt = save(&context).unwrap();
+    for stream in ["spec", "other", "partial"] {
+        let status = fixture
+            .service
+            .policy_status(
+                devcoordinator2_api::review_policy::Scope {
+                    repository_id: "project-alpha".into(),
+                    workstream_id: Some(stream.into()),
+                },
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.last_completed_receipt,
+            (stream != "partial").then(|| receipt.reference.clone())
+        );
     }
 }

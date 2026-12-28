@@ -544,6 +544,37 @@ fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
 }
 
 #[test]
+fn review_upgrade_preserves_only_current_methods_and_unmeasured_changes() {
+    let cluster = FixtureCluster::start().unwrap();
+    let db = origin_upgrade_fixture(&cluster, "review_upgrade", 42);
+    db.transaction::<_, Error, _>(|tx| {
+        tx.execute_batch(
+            "INSERT INTO review_records(record_id,revision,repository_id,window_start_ms,window_end_ms,record_json,actor,recorded_at_ms)
+             SELECT id,rev,'origin-a',1,5,
+                    jsonb_build_object('version',2,'experiment',jsonb_build_object('disposition',stage),
+                      'efficiency',jsonb_build_object('workflowChange','test method','owner','owner','nextMeasurement','next work')),
+                    'agent',10
+             FROM (VALUES ('open',1,'applied'),('keep',1,'applied'),('keep',2,'retained'),
+                          ('drop',1,'applied'),('drop',2,'reverted'),('draft',1,'proposed')) entries(id,rev,stage)"
+        )
+    }).unwrap();
+    db.migrate().unwrap();
+    let restarted = Persistence::connect(db.config()).unwrap();
+    restarted.migrate().unwrap();
+    let methods = restarted
+        .read::<_, Error, _>(|c| {
+            c.query_row(
+                "SELECT string_agg(reference||':'||stage,',' ORDER BY cause),
+                    (SELECT count(*) FROM review_records) FROM review_workflows",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(methods, ("keep@2:retained,open@1:applied".into(), 6));
+}
+
+#[test]
 fn maintenance_upgrade_preserves_deadlines_leases_and_known_failures() {
     let cluster = FixtureCluster::start().unwrap();
     let db = origin_upgrade_fixture(&cluster, "maintenance_retries", 41);

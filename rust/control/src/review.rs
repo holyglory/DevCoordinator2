@@ -23,6 +23,10 @@ mod pages;
 mod performance;
 #[path = "review_schedule.rs"]
 mod schedule;
+#[path = "review_snapshot.rs"]
+mod snapshot;
+#[path = "review_workflows.rs"]
+mod workflows;
 pub(crate) use schedule::RegistrationMode;
 
 #[derive(Clone)]
@@ -30,6 +34,7 @@ pub(crate) struct ReviewService {
     database: Database,
     usage: UsageService,
     snapshots: pages::Snapshots,
+    evidence_snapshots: snapshot::Cache,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,6 +51,7 @@ impl ReviewService {
             database,
             usage,
             snapshots: pages::Snapshots::default(),
+            evidence_snapshots: snapshot::Cache::default(),
         }
     }
 
@@ -64,7 +70,7 @@ impl ReviewService {
 
     pub(crate) fn prepare(&self, params: Prepare, now_ms: u64) -> Result<Prepared, ProtocolError> {
         let (prepared, window) =
-            self.prepare_until(params, now_ms, Instant::now() + REVIEW_USAGE_BUDGET)?;
+            self.prepare_until(params, now_ms, Instant::now() + REVIEW_USAGE_BUDGET, false)?;
         self.usage_page(prepared, window, |p| &mut p.usage)
     }
 
@@ -73,6 +79,7 @@ impl ReviewService {
         params: Prepare,
         now_ms: u64,
         deadline: Instant,
+        bulk: bool,
     ) -> Result<(Prepared, pages::Window), ProtocolError> {
         page(params.offset, params.limit)?;
         window(params.window_start_ms, params.window_end_ms)?;
@@ -113,7 +120,7 @@ impl ReviewService {
         let end = timestamp(params.window_end_ms)?;
         let (mut evidence, worktrees, decisions, next_decision, pending_follow_up) = self.database.read(|connection| {
             let pending = followup::pending(connection, &repository_id, params.workstream_id.as_deref())?;
-            let mut tasks = connection.prepare("SELECT task_id,title,status,outcome FROM tasks WHERE repository_id=$1 AND created_at<$2 ORDER BY seq LIMIT 1001")?;
+            let mut tasks = connection.prepare(if bulk {"SELECT task_id,title,status,outcome FROM tasks WHERE repository_id=$1 AND created_at<$2 ORDER BY seq"} else {"SELECT task_id,title,status,outcome FROM tasks WHERE repository_id=$1 AND created_at<$2 ORDER BY seq LIMIT 1001"})?;
             let evidence = tasks.query_map(crate::database::params![repository_id,end], |row| Ok(Evidence {
                 work: None,
                 source: EvidenceRef { kind: EvidenceKind::Outcome, reference: row.get(0)? },
@@ -121,29 +128,32 @@ impl ReviewService {
                 title: row.get::<_, String>(1)?.chars().take(120).collect(), state: row.get(2)?,
                 detail: row.get::<_, String>(3)?.chars().take(400).collect(),
             }))?.collect::<Result<Vec<_>, _>>()?;
-            let mut paths = connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 ORDER BY worktree_id LIMIT 21")?;
+            let mut paths = connection.prepare(if bulk {"SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 ORDER BY worktree_id"} else {"SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 ORDER BY worktree_id LIMIT 21"})?;
             let worktrees = paths.query_map([&repository_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
             let mut query = connection.prepare("SELECT decision_id,seq,title,body,superseded_by FROM decisions WHERE repository_id=$1 AND ($2::bigint IS NULL OR seq<$2) ORDER BY seq DESC LIMIT $3")?;
-            let mut decisions = query.query_map(crate::database::params![repository_id,params.before_decision_seq,u32::from(params.limit)+1], |row| Ok((row.get::<_, u32>(1)?, Evidence {
+            let mut decisions = query.query_map(crate::database::params![repository_id,params.before_decision_seq,(!bulk).then_some(u32::from(params.limit)+1)], |row| Ok((row.get::<_, u32>(1)?, Evidence {
                 work: None,
                 source: EvidenceRef { kind: EvidenceKind::Decision, reference: row.get(0)? },
                 source_sha256: None, config_sha256: None,
                 title: row.get(2)?, state: row.get::<_, Option<String>>(4)?.map_or_else(|| "standing".into(), |next| format!("superseded_by:{next}")),
                 detail: row.get::<_, String>(3)?.chars().take(400).collect(),
             })))?.collect::<Result<Vec<_>, _>>()?;
-            let has_more = decisions.len() > usize::from(params.limit);
-            decisions.truncate(usize::from(params.limit));
+            let has_more = !bulk && decisions.len() > usize::from(params.limit);
+            if has_more {decisions.truncate(usize::from(params.limit));}
             let next = has_more.then(|| decisions.last().expect("nonempty page").0);
             Ok((evidence, worktrees, decisions.into_iter().map(|(_, evidence)| evidence).collect::<Vec<_>>(), next, pending))
         }).map_err(database_error)?;
-        if evidence.len() > 1000 {
+        if !bulk && evidence.len() > 1000 {
             gaps.push("task_evidence_truncated".into());
             evidence.truncate(1000);
         }
-        if worktrees.len() > 20 {
+        if !bulk && worktrees.len() > 20 {
             gaps.push("worktree_evidence_truncated".into());
         }
-        for (worktree_id, path) in worktrees.into_iter().take(20) {
+        for (worktree_id, path) in worktrees
+            .into_iter()
+            .take(if bulk { usize::MAX } else { 20 })
+        {
             let retained = TestRunStore
                 .read_evidence(std::path::Path::new(&path))
                 .unwrap_or_default();
@@ -205,29 +215,34 @@ impl ReviewService {
         gaps.sort();
         gaps.dedup();
         evidence.sort_by(|left, right| left.source.reference.cmp(&right.source.reference));
-        let start = usize::try_from(params.offset).unwrap_or(usize::MAX);
-        let mut end = start
-            .saturating_add(usize::from(params.limit))
-            .min(evidence.len());
-        if start > evidence.len() {
-            return Err(invalid("Evidence offset is beyond the available page"));
-        }
-        let mut bytes = 0;
-        for (offset, row) in evidence[start..end].iter().enumerate() {
-            bytes += serde_json::to_vec(row)
-                .map_err(|_| invalid("Cannot encode review evidence"))?
-                .len();
-            if bytes > 12_288 {
-                if offset == 0 {
-                    return Err(invalid(
-                        "Review evidence entry exceeds the bounded packet size",
-                    ));
-                }
-                end = start + offset;
-                break;
+        let (evidence, next_offset) = if bulk {
+            (evidence, None)
+        } else {
+            let start = usize::try_from(params.offset).unwrap_or(usize::MAX);
+            let mut end = start
+                .saturating_add(usize::from(params.limit))
+                .min(evidence.len());
+            if start > evidence.len() {
+                return Err(invalid("Evidence offset is beyond the available page"));
             }
-        }
-        let next_offset = (end < evidence.len()).then_some(end as u32);
+            let mut bytes = 0;
+            for (offset, row) in evidence[start..end].iter().enumerate() {
+                bytes += serde_json::to_vec(row)
+                    .map_err(|_| invalid("Cannot encode review evidence"))?
+                    .len();
+                if bytes > 12_288 {
+                    if offset == 0 {
+                        return Err(invalid(
+                            "Review evidence entry exceeds the bounded packet size",
+                        ));
+                    }
+                    end = start + offset;
+                    break;
+                }
+            }
+            let next_offset = (end < evidence.len()).then_some(end as u32);
+            (evidence[start..end].to_vec(), next_offset)
+        };
         let prepared = Prepared {
             pending_follow_up,
             repository_id: params.repository_id.clone(), workstream_id: params.workstream_id,
@@ -235,10 +250,11 @@ impl ReviewService {
             source_refs: vec![usage_ref(&params.repository_id, params.window_start_ms, params.window_end_ms)],
             coverage_gaps: gaps,
             usage,
-            evidence: evidence[start..end].to_vec(), next_offset,
+            evidence, next_offset,
             standing_decisions: decisions, next_before_decision_seq: next_decision,
             interpretation_rules: vec![
                 "Review agent efficiency. Compare wall time from task start to verified outcome first, then official API cost for comparable work.".into(),
+                "Use one review.snapshot across the project. Include assessment.outcomes, criticalPath, development, priorEffect and findings. Address each avoidable_work observation by index and stable cause with apply, trial, instrument, reject, link or reassess. Check review.workflows across streams and record actual use via review.use.".into(),
                 "Preserve every activity and separate uncached input, cached input, cache writes and output. Leave unpriced usage unknown.".into(),
                 "Use review.record version 2. Measure pending_follow_up by appending to that record, or cite its reference in efficiency.followUpOf and explain the deferral in a separate review.".into(),
                 "User waiting is not avoidable agent work.".into(),
@@ -250,11 +266,22 @@ impl ReviewService {
         Ok((prepared, window))
     }
 
+    #[cfg(test)]
     pub(crate) fn record(
         &self,
         params: Record,
         actor: &str,
         now_ms: u64,
+    ) -> Result<Revision, ProtocolError> {
+        self.record_for(params, actor, now_ms, None)
+    }
+
+    pub(crate) fn record_for(
+        &self,
+        params: Record,
+        actor: &str,
+        now_ms: u64,
+        work: Option<&devcoordinator2_api::work_context::WorkContext>,
     ) -> Result<Revision, ProtocolError> {
         if params.record.version != 2 {
             return Err(invalid(
@@ -264,9 +291,6 @@ impl ReviewService {
         crate::review_validation::record(&params.record)?;
         let encoded =
             serde_json::to_string(&params.record).map_err(|_| invalid("Cannot encode review"))?;
-        if encoded.len() > 8192 {
-            return Err(invalid("Review record must fit within 8 KiB"));
-        }
         let record = &params.record;
         let deadline = Instant::now() + REVIEW_USAGE_BUDGET;
         // Verification must see every outcome, even those on later wire pages.
@@ -284,14 +308,25 @@ impl ReviewService {
             },
             now_ms,
             deadline,
+            false,
         )?;
-        if prepared.coverage_gaps.iter().any(|gap| {
-            !record
-                .experiment
-                .baseline
-                .missing_measurements
-                .contains(gap)
-        }) {
+        if prepared
+            .coverage_gaps
+            .iter()
+            .filter(|gap| {
+                !matches!(
+                    gap.as_str(),
+                    "task_evidence_truncated" | "worktree_evidence_truncated"
+                )
+            })
+            .any(|gap| {
+                !record
+                    .experiment
+                    .baseline
+                    .missing_measurements
+                    .contains(gap)
+            })
+        {
             return Err(invalid(
                 "Baseline must acknowledge each current prepare coverage gap",
             ));
@@ -325,6 +360,7 @@ impl ReviewService {
         let actor = actor.to_owned();
         self.database.transaction(move |transaction| {
             crate::plan::lock_repository(transaction, &stored.record.repository_id)?;
+            workflows::check_owner(transaction,&stored,work)?;
             let previous = transaction.query_row("SELECT repository_id,revision,record_json FROM review_records WHERE record_id=$1 ORDER BY revision DESC LIMIT 1", [&record_id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?))).optional()?;
             if previous.as_ref().map_or(0, |(_, revision, _)| *revision) != params.expected_revision {
@@ -344,8 +380,10 @@ impl ReviewService {
                 }
             }
             followup::validate(transaction, &stored)?;
+            workflows::assessment(&stored.record)?;
             transaction.execute("INSERT INTO review_records(record_id,revision,repository_id,window_start_ms,window_end_ms,record_json,actor,recorded_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 crate::database::params![record_id,revision,stored.record.repository_id,stored.record.window_start_ms as i64,stored.record.window_end_ms as i64,encoded,actor,now_ms as i64])?;
+            workflows::advance(transaction, &stored)?;
             schedule::complete(transaction, &stored)?;
             Ok(())
         }).map_err(database_error)?;
@@ -363,7 +401,7 @@ impl ReviewService {
             let mut more = false;
             while let Some(row) = rows.next()? {
                 let encoded: String = row.get(3)?;
-                if records.len() == usize::from(params.limit) || bytes + encoded.len() > 24_576 { more = true; break; }
+                if records.len() == usize::from(params.limit) || (!records.is_empty() && bytes + encoded.len() > 24_576) { more = true; break; }
                 bytes += encoded.len();
                 let record: ReviewRecord = serde_json::from_str(&encoded).map_err(|_| invalid("Stored review is invalid"))?;
                 let completed = review_completed(&record);
