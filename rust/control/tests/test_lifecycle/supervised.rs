@@ -296,6 +296,14 @@ fn same_binding_survives_capacity_and_retry_but_never_cross_attaches() {
         let different = s.input.with_file_name("new-inode");
         private(&different, SAMPLE);
         s.world.systemd.next_exit.store(1, Ordering::SeqCst);
+        let refused = s.call(
+            &s.input,
+            &s.approval,
+            "test.start",
+            json!({"timed_checks":["reader"]}),
+        );
+        assert_eq!(refused["error"]["code"], "params_invalid");
+        assert_eq!(s.world.systemd.starts.load(Ordering::SeqCst), 0);
         let started = s.launch();
         assert!(started["run_id"].as_str().unwrap().ends_with("-si"));
         let same = s.launch();

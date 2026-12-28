@@ -6,12 +6,14 @@ use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags, open};
 use thiserror::Error;
 
+mod cpus;
 #[cfg(any(test, feature = "root-acceptance"))]
 pub mod fixture;
 
@@ -132,6 +134,32 @@ pub trait SystemdControl: Send + Sync + 'static {
     fn stop_unit(&self, unit: &str) -> Result<(), SystemdError>;
     fn reset_failed(&self, unit: &str) -> Result<(), SystemdError>;
     fn control_group_path(&self, unit: &str) -> Result<Option<PathBuf>, SystemdError>;
+    /// Keep ownership of runtime CPU writes local to one registered test,
+    /// including any outstanding recovery, without retaining past runs.
+    fn test_cpu_control(&self) -> Option<Arc<dyn SystemdControl>> {
+        None
+    }
+    /// Return the timed and ordinary CPU lists for this live test's parent slice.
+    fn test_cpu_partition(&self, _unit: &str) -> Result<(String, String), SystemdError> {
+        Err(SystemdError::Operation(
+            "test CPU partitioning unavailable".into(),
+        ))
+    }
+    /// Empty means the full parent CPU set. For busy units this requires
+    /// writing the explicit list. Only our own writes are reusable. Only a gone
+    /// test returns false. Invalid arguments and precondition conflicts return
+    /// `SystemdError::Invalid` before any write. Other errors may follow a
+    /// write, so include this unit when restoring the previous masks.
+    fn set_test_cpus(
+        &self,
+        _unit: &str,
+        _requested: &str,
+        _expected: &str,
+    ) -> Result<bool, SystemdError> {
+        Err(SystemdError::Operation(
+            "test CPU control unavailable".into(),
+        ))
+    }
     fn cgroup_memory_current(&self, cgroup: &Path) -> Option<u64> {
         std::fs::read_to_string(cgroup.join("memory.current"))
             .ok()?
@@ -151,6 +179,7 @@ pub struct SystemdCli {
     systemctl: PathBuf,
     systemd_run: PathBuf,
     cgroup_root: PathBuf,
+    test_units: Option<cpus::TestUnits>,
 }
 
 impl Default for SystemdCli {
@@ -159,16 +188,28 @@ impl Default for SystemdCli {
             systemctl: PathBuf::from("systemctl"),
             systemd_run: PathBuf::from("systemd-run"),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            test_units: None,
         }
     }
 }
 
 impl SystemdCli {
+    pub fn for_tests(config: &crate::config::Config) -> Self {
+        Self {
+            test_units: Some(cpus::TestUnits::new(
+                &config.unit_prefix,
+                &config.slice_name,
+            )),
+            ..Self::default()
+        }
+    }
+
     pub fn with_paths(systemctl: PathBuf, systemd_run: PathBuf, cgroup_root: PathBuf) -> Self {
         Self {
             systemctl,
             systemd_run,
             cgroup_root,
+            test_units: None,
         }
     }
 
@@ -190,6 +231,27 @@ impl SystemdCli {
 }
 
 impl SystemdControl for SystemdCli {
+    fn test_cpu_control(&self) -> Option<Arc<dyn SystemdControl>> {
+        let scope = self.test_units.as_ref()?;
+        Some(Arc::new(Self {
+            test_units: Some(cpus::TestUnits::new(&scope.prefix, &scope.slice)),
+            ..self.clone()
+        }))
+    }
+
+    fn test_cpu_partition(&self, unit: &str) -> Result<(String, String), SystemdError> {
+        cpus::partition(self, unit, Path::new("/sys/devices/system/cpu"))
+    }
+
+    fn set_test_cpus(
+        &self,
+        unit: &str,
+        requested: &str,
+        expected: &str,
+    ) -> Result<bool, SystemdError> {
+        cpus::set(self, unit, requested, expected)
+    }
+
     fn owns_tcp_listener(&self, unit: &str, port: u16) -> bool {
         self.control_group_path(unit)
             .ok()
@@ -858,6 +920,23 @@ fn process_uids_at(proc_root: &Path, pid: u32) -> Option<[u32; 4]> {
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     values.try_into().ok()
+}
+
+// Each dash in a slice name adds one level in the cgroup tree.
+fn slice_path(name: &str) -> PathBuf {
+    let mut path = PathBuf::from("/");
+    for (end, _) in name.match_indices('-') {
+        path.push(format!("{}.slice", &name[..end]));
+    }
+    path.join(name)
+}
+
+fn is_test_suffix(value: &str) -> bool {
+    use std::sync::LazyLock;
+    static TEST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^w[0-9a-f]{16}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\.service$").unwrap()
+    });
+    TEST.is_match(value)
 }
 
 fn validate_atom(label: &str, value: &str) -> Result<(), SystemdError> {

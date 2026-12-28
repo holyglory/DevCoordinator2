@@ -1417,6 +1417,7 @@ command=["true"]
     ) -> Result<TestStarted, devcoordinator2_api::ProtocolError> {
         self.lifecycle.start(
             StartTest {
+                timed_checks: Vec::new(),
                 supervised_check: None,
                 targets: Vec::new(),
                 cases: Default::default(),
@@ -1462,6 +1463,7 @@ command=["true"]
             .lifecycle
             .start(
                 StartTest {
+                    timed_checks: Vec::new(),
                     supervised_check: None,
                     targets: Vec::new(),
                     cases: Default::default(),
@@ -1547,6 +1549,7 @@ command=["true"]
     }
     std::fs::write(world.worktree.join(".devcoordinator.toml"), config).unwrap();
     let request = StartTest {
+        timed_checks: Vec::new(),
         supervised_check: None,
         path: world.worktree.to_string_lossy().into_owned(),
         test: None,
@@ -4018,6 +4021,7 @@ fn equivalent_start_attaches_to_the_active_run_by_default() {
     let first = world.start();
     let starts = world.systemd.starts.load(Ordering::SeqCst);
     let request = StartTest {
+        timed_checks: Vec::new(),
         supervised_check: None,
         targets: Vec::new(),
         cases: Default::default(),
@@ -4269,6 +4273,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     world.systemd.fail_spawn.store(true, Ordering::SeqCst);
     let failed_launch = world.lifecycle.start(
         StartTest {
+            timed_checks: Vec::new(),
             supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
@@ -4302,6 +4307,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     let stops_before = world.systemd.stops.load(Ordering::SeqCst);
     let capture_start = world.lifecycle.start(
         StartTest {
+            timed_checks: Vec::new(),
             supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
@@ -4333,6 +4339,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     world.systemd.mismatch_uid.store(true, Ordering::SeqCst);
     let mismatch = world.lifecycle.start(
         StartTest {
+            timed_checks: Vec::new(),
             supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
@@ -4465,6 +4472,7 @@ database="app_test"
     let started = lifecycle
         .start(
             StartTest {
+                timed_checks: Vec::new(),
                 supervised_check: None,
                 targets: Vec::new(),
                 cases: Default::default(),
@@ -6188,6 +6196,7 @@ fn deferred_recovery_cannot_erase_newly_admitted_release_runs() {
     let during = world.lifecycle.admission_status().unwrap();
     let attempt = world.lifecycle.start(
         StartTest {
+            timed_checks: Vec::new(),
             supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),

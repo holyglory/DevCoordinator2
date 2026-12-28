@@ -11,6 +11,7 @@ pub(super) struct RunCoverage {
     pub(super) test: String,
     pub(super) targets: Vec<String>,
     pub(super) selection: Vec<String>,
+    pub(super) timed_checks: Vec<String>,
     pub(super) case_selection: BTreeMap<String, Vec<String>>,
     pub(super) requested_tier: ValidationTier,
     pub(super) proof: ProofKind,
@@ -46,6 +47,7 @@ impl RunCoverage {
         summary.targets = self.targets.clone();
         summary.supervised_input_id = self.supervised_input.as_ref().map(|i| i.binding_id.clone());
         summary.case_selection = self.case_selection.clone();
+        summary.timed_checks = self.timed_checks.clone();
         summary.fresh_from_run_id = self.fresh_from_run_id.clone();
         summary
     }
@@ -80,6 +82,7 @@ impl RunHandle {
             targets: coverage.targets.clone(),
             proof: api_proof(coverage.proof),
             selection: coverage.selection.clone(),
+            timed_checks: coverage.timed_checks.clone(),
             case_selection: coverage.case_selection.clone(),
             origin_run_id: coverage.origin_run_id.clone(),
             fresh_from_run_id: coverage.fresh_from_run_id.clone(),
@@ -97,6 +100,59 @@ impl RunHandle {
             summary_ref: "summary.json".into(),
         }
     }
+}
+
+/// Timing is a property of the resolved execution, never a request to expand
+/// the graph. Use the same canonical names for matching, admission and status.
+pub(super) fn timed_checks(
+    params: &StartTest,
+    specification: &TestSpec,
+    selected: &[CheckPlan],
+) -> Result<Vec<String>, ProtocolError> {
+    use devcoordinator2_executor_protocol::{CheckPhase, CheckRole, CompletionMode};
+
+    if params.timed_checks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if params.supervised_check.is_some() {
+        return Err(ProtocolError::new(
+            ErrorCode::ParamsInvalid,
+            "timed_checks is unavailable for supervised runs",
+        ));
+    }
+    if params.timed_checks.len() > devcoordinator2_api::params::MAX_TIMED_CHECKS {
+        return Err(ProtocolError::new(
+            ErrorCode::ParamsInvalid,
+            "timed_checks exceeds the maximum number of checks in a run",
+        ));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for requested in &params.timed_checks {
+        let name = specification
+            .check_aliases
+            .get(requested)
+            .unwrap_or(requested);
+        if !selected.iter().any(|check| {
+            &check.name == name
+                && check.phase == CheckPhase::Check
+                && check.role == CheckRole::Work
+                && check.completion == CompletionMode::Process
+                && check.command.is_some()
+                && !check.cacheable
+        }) {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "timed_checks must name selected, uncached direct process checks in the check phase",
+            ));
+        }
+        if !names.insert(name.clone()) {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "timed_checks repeats a check name or alias",
+            ));
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 pub(super) fn validate_replacement(params: &StartTest) -> Result<(), ProtocolError> {

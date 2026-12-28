@@ -1508,6 +1508,7 @@ pub fn initial_summary(
         supervised_input_id: None,
         targets: Vec::new(),
         case_selection: BTreeMap::new(),
+        timed_checks: Vec::new(),
         phase_durations: Vec::new(),
         work: None,
         schema_version: 2,
@@ -1626,6 +1627,24 @@ fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
     if !valid_input_receipt(&summary.run_id, summary.supervised_input_id.as_deref()) {
         return Err(TestStateError::Invalid(
             "invalid supervised input receipt".into(),
+        ));
+    }
+    if !summary.timed_checks.is_empty()
+        && (summary.supervised_input_id.is_some()
+            || summary.proof == ApiProofKind::Retry
+            || summary.fresh_from_run_id.is_some()
+            || summary.timed_checks.len() > devcoordinator2_api::params::MAX_TIMED_CHECKS
+            || !summary
+                .timed_checks
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+            || !summary
+                .timed_checks
+                .iter()
+                .all(|name| devcoordinator2_executor_protocol::valid_test_name(name)))
+    {
+        return Err(TestStateError::Invalid(
+            "invalid timed check selection".into(),
         ));
     }
     if let Some(origin) = summary.fresh_from_run_id.as_ref() {
@@ -2390,7 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_validation_rejects_cross_run_log_catalog_identity() {
+    fn summary_validation_rejects_invalid_timing_and_cross_run_log_catalog_identity() {
         let mut summary = initial_summary(
             "t20260904T000000Z-aabbcc",
             "all",
@@ -2402,6 +2421,19 @@ mod tests {
             None,
             ValidationTier::Release,
         );
+        let legacy = serde_json::to_value(&summary).unwrap();
+        assert!(legacy.get("timed_checks").is_none());
+        assert_eq!(
+            serde_json::from_value::<TestSummary>(legacy).unwrap(),
+            summary
+        );
+        summary.timed_checks = vec!["a".into(), "b".into()];
+        assert!(validate_summary(&summary).is_ok());
+        summary.timed_checks = vec!["a".into(), "a".into()];
+        assert!(validate_summary(&summary).is_err());
+        summary.timed_checks = vec!["invalid/name".into()];
+        assert!(validate_summary(&summary).is_err());
+        summary.timed_checks.clear();
         summary.log_catalog_ref.run_id = "other".into();
         assert!(validate_summary(&summary).is_err());
     }

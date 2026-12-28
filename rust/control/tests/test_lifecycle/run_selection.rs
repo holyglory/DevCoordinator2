@@ -66,6 +66,13 @@ fn selected_run_never_claims_another_check_a_complete_run_or_a_different_tier() 
     let world = LifecycleWorld::new();
     std::fs::write(world.worktree.join(".devcoordinator.toml"), TWO_CHECKS).unwrap();
     let unit = world.start_selection(json!({"checks":["unit"]})).unwrap();
+    assert!(unit.timed_checks.is_empty());
+    assert!(
+        serde_json::to_value(&unit)
+            .unwrap()
+            .get("timed_checks")
+            .is_none()
+    );
     let attached = world
         .start_selection(json!({"test":"all", "checks":["unit"]}))
         .unwrap();
@@ -75,11 +82,153 @@ fn selected_run_never_claims_another_check_a_complete_run_or_a_different_tier() 
         json!({"checks":["other"]}),
         json!({}),
         json!({"checks":["unit"],"tier":"development"}),
+        json!({"checks":["unit"],"timed_checks":["unit"]}),
     ] {
         world.assert_held_by(world.start_selection(args), &unit);
     }
     assert_eq!(world.systemd.starts.load(Ordering::SeqCst), 1);
     world.systemd.finish(&unit.unit);
+    world.wait_status(TestStatus::Passed);
+}
+
+#[test]
+fn timed_checks_keep_release_proof_and_conflicts_do_not_stop_another_run() {
+    let world = LifecycleWorld::new();
+    std::fs::write(world.worktree.join(".devcoordinator.toml"), TWO_CHECKS).unwrap();
+    let request = json!({"timed_checks":["unit","other"]});
+    world.systemd.fail_spawn.store(true, Ordering::SeqCst);
+    assert_eq!(
+        world.start_selection(request.clone()).unwrap_err().code,
+        ErrorCode::TestStartFailed
+    );
+    assert!(
+        world
+            .lifecycle
+            .admission_status()
+            .unwrap()
+            .active_runs
+            .is_empty()
+    );
+    world.systemd.fail_spawn.store(false, Ordering::SeqCst);
+
+    let release = world.start_selection(request).unwrap();
+    assert!(release.readiness_eligible);
+    assert_eq!(release.proof, ApiProofKind::Complete);
+    assert!(release.selection.is_empty());
+    assert_eq!(release.timed_checks, ["other", "unit"]);
+    let active = world.wait_status(TestStatus::Running);
+    assert_eq!(active.timed_checks, release.timed_checks);
+    let same = world
+        .start_selection(json!({"timed_checks":["other","unit"]}))
+        .unwrap();
+    assert!(same.attached);
+    assert_eq!(same.run_id, release.run_id);
+    assert_eq!(same.timed_checks, release.timed_checks);
+    world.assert_held_by(world.start_selection(json!({})), &release);
+    world.assert_held_by(
+        world.start_selection(json!({"timed_checks":["unit"]})),
+        &release,
+    );
+
+    let (path, ordinary) = world.start_other();
+    let replace_other = serde_json::from_value(json!({
+        "path":path,"mode":"replace","replace_run_id":ordinary.run_id,
+        "timed_checks":["unit"]
+    }))
+    .unwrap();
+    assert_eq!(
+        world
+            .lifecycle
+            .start(replace_other, &world.caller)
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        world.wait_status_at(&path, TestStatus::Running).run_id,
+        ordinary.run_id
+    );
+    assert_eq!(world.systemd.stops.load(Ordering::SeqCst), 0);
+
+    let successor = world
+        .start_selection(json!({
+            "mode":"replace","replace_run_id":release.run_id,
+            "checks":["unit"],"timed_checks":["unit"]
+        }))
+        .unwrap();
+    assert_eq!(successor.superseded_run_id, Some(release.run_id));
+    assert_eq!(successor.proof, ApiProofKind::Selected);
+    assert!(!successor.readiness_eligible);
+    world.systemd.finish(&successor.unit);
+    assert_eq!(world.wait_status(TestStatus::Passed).timed_checks, ["unit"]);
+    world.systemd.finish(&ordinary.unit);
+    let terminal = world.wait_status_at(&path, TestStatus::Passed);
+    assert!(
+        serde_json::to_value(terminal)
+            .unwrap()
+            .get("timed_checks")
+            .is_none()
+    );
+}
+
+#[test]
+fn invalid_timed_checks_are_rejected_before_replacing_the_named_owner() {
+    let world = LifecycleWorld::new();
+    let config = format!(
+        r#"{TWO_CHECKS}
+[[test.all.check]]
+name="server"
+tier="release"
+command=["true"]
+completion="event"
+[[test.all.check]]
+name="build"
+tier="release"
+phase="build"
+command=["true"]
+[[test.all.check]]
+name="cases"
+tier="release"
+case_command=["true"]
+cases=[{{id="one",args=[]}}]
+[[test.all.check]]
+name="cached"
+tier="release"
+cacheable=true
+cache_inputs=["input"]
+produces=["output"]
+command=["true"]
+"#
+    );
+    std::fs::write(world.worktree.join(".devcoordinator.toml"), config).unwrap();
+    let owner = world.start_selection(json!({"checks":["unit"]})).unwrap();
+    for mut args in [
+        json!({"timed_checks":["unit","unit"]}),
+        json!({"timed_checks":["unknown"]}),
+        json!({"timed_checks":["unit","0-3,24-27"]}),
+        json!({"timed_checks":["x".repeat(65)]}),
+        json!({"timed_checks":vec!["unit";257]}),
+        json!({"timed_checks":["other"],"tier":"development"}),
+        json!({"timed_checks":["unit"],"checks":["other"]}),
+        json!({"timed_checks":["server"]}),
+        json!({"timed_checks":["build"]}),
+        json!({"timed_checks":["cases"]}),
+        json!({"timed_checks":["cached"]}),
+    ] {
+        args["mode"] = json!("replace");
+        args["replace_run_id"] = json!(owner.run_id);
+        let error = world.start_selection(args.clone()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ParamsInvalid, "{args}: {error:?}");
+    }
+    assert!(
+        serde_json::from_value::<StartTest>(json!({
+            "path":world.worktree,"timed_checks":["unit"],"cpus":"0-3"
+        }))
+        .is_err()
+    );
+    assert_eq!(world.systemd.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(world.wait_status(TestStatus::Running).run_id, owner.run_id);
+    world.systemd.finish(&owner.unit);
     world.wait_status(TestStatus::Passed);
 }
 
@@ -270,8 +419,26 @@ command = ["true"]
     std::fs::write(&file, config).unwrap();
     world.systemd.next_exit.store(1, Ordering::SeqCst);
     let failed = world
-        .start_selection(json!({"targets":["beta","alpha"],"tier":"development"}))
+        .start_selection(json!({
+            "targets":["beta","alpha"],"tier":"development","timed_checks":["alpha/unit"]
+        }))
         .unwrap();
+    let resolved = &failed.timed_checks[0];
+    assert!(resolved.starts_with("alpha-unit-"));
+    let repeated = world
+        .start_selection(json!({
+            "targets":["alpha","beta"],"tier":"development","timed_checks":["alpha/unit", resolved],
+            "mode":"replace","replace_run_id":failed.run_id
+        }))
+        .unwrap_err();
+    assert_eq!(repeated.code, ErrorCode::ParamsInvalid);
+    let same = world
+        .start_selection(json!({
+            "targets":["alpha","beta"],"tier":"development","timed_checks":[resolved]
+        }))
+        .unwrap();
+    assert!(same.attached);
+    assert_eq!(same.run_id, failed.run_id);
     world.systemd.finish(&failed.unit);
     world.wait_status(TestStatus::Failed);
     std::fs::write(&file, format!("{config}\n# edited\n")).unwrap();
@@ -279,6 +446,7 @@ command = ["true"]
         .retry_selection(&failed, json!({"check":"alpha/unit"}))
         .unwrap();
     assert_ne!(fresh.test, failed.test);
+    assert!(fresh.timed_checks.is_empty());
     assert_eq!(fresh.requested_tier, ApiValidationTier::Development);
     assert_eq!(fresh.fresh_from_run_id.as_ref(), Some(&failed.run_id));
     assert_eq!(fresh.targets, ["alpha", "beta"]);

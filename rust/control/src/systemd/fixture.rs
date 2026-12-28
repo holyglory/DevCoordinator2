@@ -1,7 +1,7 @@
 //! Private systemd namespace for one disposable acceptance or relocation world.
 //! Production units and the shared ancestors above the random segment are never targets.
 
-use super::{SystemdCli, SystemdControl, property};
+use super::{SystemdCli, SystemdControl, is_test_suffix, property, slice_path};
 use crate::database::Database;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -13,15 +13,6 @@ use std::time::{Duration, Instant};
 
 pub const OWNERSHIP_MARKER: &str = ".devcoordinator2-root-acceptance";
 type UnitProperties = Vec<(String, String)>;
-
-// Each dash in a slice name adds one level in the cgroup tree.
-fn slice_path(name: &str) -> PathBuf {
-    let mut path = PathBuf::from("/");
-    for (end, _) in name.match_indices('-') {
-        path.push(format!("{}.slice", &name[..end]));
-    }
-    path.join(name)
-}
 
 pub struct FixtureUnits {
     systemd: SystemdCli,
@@ -232,9 +223,6 @@ impl FixtureUnits {
         static PROCESS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"^(d[0-9a-f]{16})-([a-zA-Z0-9_.-]+)-g[1-9][0-9]*\.service$").unwrap()
         });
-        static TEST: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"^w[0-9a-f]{16}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\.service$").unwrap()
-        });
         let refuse = || format!("unverified fixture service: {unit}");
         let (slice, can_stop) =
             if let Some(tail) = unit.strip_prefix(&format!("{}-deploy-", self.instance)) {
@@ -249,7 +237,7 @@ impl FixtureUnits {
                 )
             } else if unit
                 .strip_prefix(&format!("{}-", self.unit_prefix()))
-                .is_some_and(|tail| TEST.is_match(tail))
+                .is_some_and(is_test_suffix)
             {
                 if self.instance == self.private {
                     (format!("{}.slice", self.private), false)

@@ -695,6 +695,9 @@ pub struct TestStarted {
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub case_selection: BTreeMap<String, Vec<String>>,
+    /// Resolved names requested for timed execution, independent of proof selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_checks: Vec<String>,
     /// Digests at launch. A later source edit requires a separate run.
     pub source_digest: String,
     pub config_digest: String,
@@ -976,6 +979,9 @@ pub struct TestSummary {
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub case_selection: BTreeMap<String, Vec<String>>,
+    /// Resolved names requested for timed execution, independent of proof selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phase_durations: Vec<PhaseDuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

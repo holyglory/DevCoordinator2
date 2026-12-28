@@ -132,6 +132,15 @@ command=["/bin/sh","dispatch.sh"]
         "preview started a run"
     );
     write_private_json(&policy, &json!({"schema":1,"authorizations":approved}))?;
+    let conflict = world.call(
+        "test.start",
+        json!({"path":other,"test":"remote","timed_checks":["browser"]}),
+    )?;
+    ensure!(
+        error_code(&conflict) == Some("params_invalid")
+            && !other.join(".devcoordinator/test/current").exists(),
+        "a remote route accepted a local CPU reservation"
+    );
     data(&world.call("test.start", json!({"path":world.repo,"test":"build"}))?)?;
     let mut build = await_database_case(&listener)?;
     let started = world.call("test.start", json!({"path":other,"test":"remote"}))?;

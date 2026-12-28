@@ -29,6 +29,7 @@ mod incoming;
 mod observation;
 pub(crate) mod remote;
 mod supervised;
+mod timed;
 use remote::{Decision, RemotePeer, Route};
 
 pub const CAPACITY_PROTOCOL_SCHEMA: u8 = 1;
@@ -164,6 +165,7 @@ struct Inner {
     database: Database,
     socket_path: PathBuf,
     state: Mutex<State>,
+    timing: Mutex<timed::Timing>,
     notify: Notify,
     clock: Arc<dyn Clock>,
     monotonic: Arc<dyn MonotonicClock>,
@@ -200,6 +202,7 @@ struct State {
     learned: u32,
     cap: Option<u32>,
     registered_runs: BTreeMap<String, u32>,
+    test_units: BTreeMap<String, Arc<timed::TestUnit>>,
     inputs: BTreeMap<String, Arc<supervised::LocalInput>>,
     remote: remote::RemoteState,
     resources: BTreeMap<String, BTreeMap<String, Vec<ResourceClaim>>>,
@@ -584,6 +587,7 @@ impl CapacityBroker {
                 database,
                 socket_path,
                 state: Mutex::new(initial_state),
+                timing: Mutex::default(),
                 notify: Notify::new(),
                 clock,
                 monotonic,
@@ -701,9 +705,10 @@ impl CapacityBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(run_id);
         let now = self.inner.monotonic.seconds();
-        let (adjustment, learned, cap) = {
+        let (adjustment, learned, cap, unit, grants) = {
             let mut state = self.state()?;
             state.registered_runs.remove(run_id);
+            let unit = state.test_units.remove(run_id);
             state.inputs.remove(run_id);
             state.remove_remote_run(run_id);
             state.resources.remove(run_id);
@@ -723,13 +728,17 @@ impl CapacityBroker {
             state.active.retain(|_, permit| permit.run_id != run_id);
             state.finish_run(run_id, now);
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds, 0);
-            state.grant_ready(self.inner.random.as_ref(), now)?;
-            (adjustment, state.learned, state.cap)
+            let grants = state.grant_ready(self.inner.random.as_ref(), now);
+            (adjustment, state.learned, state.cap, unit, grants)
         };
+        self.inner.notify.notify_waiters();
+        if unit.is_some() {
+            self.unregister_timing(run_id);
+        }
+        grants?;
         if let Some(adjustment) = adjustment {
             self.persist_adjustment(learned, cap, &adjustment)?;
         }
-        self.inner.notify.notify_waiters();
         Ok(())
     }
 
@@ -957,6 +966,7 @@ impl CapacityBroker {
                 error!(%error, "capacity task failed during shutdown");
             }
         }
+        self.shutdown_timing().await?;
         result
     }
 
@@ -1177,6 +1187,22 @@ impl CapacityBroker {
                 return Ok(());
             }
         };
+        let placement = tokio::select! {
+            biased;
+            result = self.bind_timing(&request, &peer, &grant.permit_id) => result,
+            _ = stream.read(&mut early_input) => return Ok(()),
+        };
+        let timing = match placement {
+            Ok(timing) => timing,
+            Err(reason) => {
+                error!(run_id = %request.run_id, reason, "test CPU placement failed");
+                send_denied(&mut stream, reason).await;
+                return Ok(());
+            }
+        };
+        if !self.is_active(&grant.permit_id).map_err(protocol_io)? {
+            return Ok(());
+        }
         let response = BrokerResponse {
             supervised: input.is_some(),
             schema: CAPACITY_PROTOCOL_SCHEMA,
@@ -1215,6 +1241,9 @@ impl CapacityBroker {
                     }
                 }
             }
+        }
+        if let Some(timing) = timing {
+            timing.release().await?;
         }
         self.release(&grant.permit_id).map_err(protocol_io)?;
         Ok(())
@@ -1509,6 +1538,7 @@ impl State {
             learned,
             cap,
             registered_runs: BTreeMap::new(),
+            test_units: BTreeMap::new(),
             inputs: BTreeMap::new(),
             remote: remote::RemoteState {
                 available_mb: HostMemory::read(Path::new("/proc")).map_or(0, |m| m.available >> 20),
@@ -2259,6 +2289,7 @@ mod tests {
     use super::*;
     mod observation_turns;
     mod remote_admission;
+    mod timed_checks;
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::tempdir;
@@ -3470,6 +3501,7 @@ mod tests {
         broker
             .register_run("run-cancel", rustix::process::getuid().as_raw())
             .expect("run");
+        let units = timed_checks::setup(&broker, "run-cancel");
         let (mut client, server) = UnixStream::pair().expect("pair");
         let serving = broker.clone();
         let handler = tokio::spawn(async move { serving.serve_connection(server).await });
@@ -3487,8 +3519,10 @@ mod tests {
             "granted"
         );
         assert_eq!(broker.snapshot().unwrap().active, 1);
+        units.assert_timed("run-cancel");
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
+        units.wait_restored().await;
         assert_eq!(broker.snapshot().unwrap().active, 0);
         assert!(broker.state().unwrap().pending.is_empty());
     }
@@ -3589,6 +3623,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(denied.to_string().contains("run identity is unavailable"));
+        let units = timed_checks::setup(&broker, "run-ok");
+        timed_checks::exercise(&broker, &provider, &units).await;
         let held_during_shutdown = provider
             .acquire(PermitRequest {
                 run_id: "run-ok".into(),
@@ -3596,6 +3632,7 @@ mod tests {
             })
             .await
             .expect("held permit");
+        units.assert_timed("run-ok");
         assert_eq!(broker.snapshot().expect("held").active, 1);
         faults.send(rustix::io::Errno::MFILE).await;
         shutdown_tx.send(true).expect("shutdown");
@@ -3605,6 +3642,7 @@ mod tests {
             .expect("server task")
             .expect("server result");
         drop(held_during_shutdown);
+        assert!(units.restored());
         assert!(!socket.exists());
     }
 }

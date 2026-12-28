@@ -433,6 +433,9 @@ pub struct RetireRepository {
     pub idempotency_key: String,
 }
 
+/// Bound the timing request to the maximum number of checks in a single plan.
+pub const MAX_TIMED_CHECKS: usize = 256;
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartTest {
@@ -450,6 +453,11 @@ pub struct StartTest {
     pub test: Option<String>,
     #[serde(default)]
     pub checks: Vec<String>,
+    /// Reserve four physical cores while these selected local process checks run.
+    /// Use check names or target/check aliases. This does not select extra checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_TIMED_CHECKS))]
+    pub timed_checks: Vec<String>,
     #[serde(default)]
     #[schemars(length(max = 32))]
     pub targets: Vec<String>,

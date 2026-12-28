@@ -29,6 +29,39 @@ for socket `EPERM`; it preserves the same authorization. Do not work around a
 governed authorization denial or change sandbox permissions to run the script.
 DevCoordinator2 itself uses its repository's separate non-self-hosting workflow.
 
+### Timing a local browser check
+
+An administrator can request a temporary CPU reservation in the normal
+`test.start` call. For a test named `acceptance` with a check named `browser`,
+a full release request can use this form.
+
+```sh
+devcoordinator2 call test.start --params '{"path":"PATH","test":"acceptance","tier":"release","timed_checks":["browser"]}'
+```
+
+Omit `timed_checks` for ordinary execution. Each entry must resolve to a
+distinct, already selected, uncached work check with a direct process in the
+check phase. Composed runs accept target/check aliases. The request keeps
+the same proof scope, dependencies, memory limits, concurrency settings and
+speed targets. Start and status return the resolved names. A diagnostic
+`test.retry` uses ordinary placement.
+
+Only one local run can request the reservation at a time. While one or more
+named checks hold execution permits, the run's transient systemd service
+uses four complete physical cores, including all their hardware threads.
+Concurrent sibling checks in that service share the same cores. Other
+managed test services, including new arrivals, run on the remaining cores.
+System activity outside those services can still compete for CPU time.
+
+After the last timed permit ends, Coordinator restores access to the full
+CPU list of the parent slice, including on failure or cancellation. The reservation belongs
+to the transient services and ends with their removal on restart recovery.
+Remote and supervised runs cannot request it. A host needs working systemd
+CPU placement and at least five available whole cores. If placement cannot
+be confirmed the measured check cannot start. No global setting changes.
+
+### Declaring the test graph
+
 ```toml
 schema = 2
 
