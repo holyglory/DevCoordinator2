@@ -1124,15 +1124,22 @@ fn execute_admitted_database_setup(
     started: &TestStarted,
     worktree: &Path,
 ) {
-    assert!(attempt_admitted_database(capacity, started, worktree, None).1);
+    assert!(with_admitted_database(
+        capacity,
+        started,
+        worktree,
+        None,
+        |(_, ok)| ok
+    ));
 }
 
-fn attempt_admitted_database(
+fn with_admitted_database<T>(
     capacity: &CapacityBroker,
     started: &TestStarted,
     worktree: &Path,
     before_cleanup: Option<&dyn Fn()>,
-) -> (String, bool) {
+    inspect: impl FnOnce((String, bool)) -> T,
+) -> T {
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
     use devcoordinator2_executor_protocol::CheckPhase;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1140,11 +1147,12 @@ fn attempt_admitted_database(
         &std::fs::read(worktree.join(".devcoordinator/test/current/check-plan.json")).unwrap(),
     )
     .unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
+    let (shutdown, server, result) = runtime.block_on(async {
         let (shutdown, receive) = tokio::sync::watch::channel(false);
         let (ready, ready_wait) = tokio::sync::oneshot::channel();
         let broker = capacity.clone();
@@ -1195,10 +1203,14 @@ fn attempt_admitted_database(
             before_cleanup();
             result = run(CheckPhase::Cleanup).await;
         }
-        shutdown.send(true).unwrap();
-        server.await.unwrap().unwrap();
-        result
-    })
+        (shutdown, server, result)
+    });
+    // Shutdown permanently stops the broker. Keep it serving admission until
+    // the test has also exercised any replacement of the original run.
+    let result = inspect(result);
+    shutdown.send(true).unwrap();
+    runtime.block_on(server).unwrap().unwrap();
+    result
 }
 
 fn private_database_observation(worktree: &Path, cleanup: &str) -> serde_json::Value {
@@ -3209,7 +3221,13 @@ fn shared_postgres_readiness_timeout_keeps_setup_logs_private() {
     let world = shared_postgres_world(docker.clone());
     world.systemd.next_exit.store(1, Ordering::SeqCst);
     let started = world.start();
-    let (setup, ok) = attempt_admitted_database(&world.capacity, &started, &world.worktree, None);
+    let (setup, ok) = with_admitted_database(
+        &world.capacity,
+        &started,
+        &world.worktree,
+        None,
+        std::convert::identity,
+    );
     assert!(!ok);
     assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
     let path = world
@@ -5066,11 +5084,10 @@ fn shared_postgres_capture_failure_keeps_the_exact_fixture_for_retry() {
 
 #[test]
 fn shared_postgres_failed_cleanup_survives_replacement_and_refuses_a_reused_name() {
-    use devcoordinator2_api::test_containers::ContainerCleanupStatus;
     let docker = Arc::new(PostgresDocker::new());
     let world = shared_postgres_world(docker.clone());
     let started = world.start();
-    let (cleanup, ok) = attempt_admitted_database(
+    with_admitted_database(
         &world.capacity,
         &started,
         &world.worktree,
@@ -5079,15 +5096,27 @@ fn shared_postgres_failed_cleanup_survives_replacement_and_refuses_a_reused_name
             *docker.diagnostic_logs.lock().unwrap() =
                 "2026-12-22 12:01:02.321 UTC [81] FATAL:  sorry, too many clients already\n".into();
         }),
+        |(cleanup, ok)| {
+            assert!(!ok);
+            verify_failed_cleanup_after_replacement(&world, &docker, &started, &cleanup);
+        },
     );
-    let reference = shared_postgres_reference(&world, &docker, &started);
-    assert!(!ok);
-    let observation = private_database_observation(&world.worktree, &cleanup);
+}
+
+fn verify_failed_cleanup_after_replacement(
+    world: &LifecycleWorld,
+    docker: &PostgresDocker,
+    started: &TestStarted,
+    cleanup: &str,
+) {
+    use devcoordinator2_api::test_containers::ContainerCleanupStatus;
+    let reference = shared_postgres_reference(world, docker, started);
+    let observation = private_database_observation(&world.worktree, cleanup);
     assert_eq!(observation["first_error"], "connections_full");
     world.systemd.finish(&started.unit);
     let summary = world.wait_status(TestStatus::Failed);
     assert_eq!(
-        private_database_observation(&world.worktree, &cleanup),
+        private_database_observation(&world.worktree, cleanup),
         observation
     );
     assert_eq!(
