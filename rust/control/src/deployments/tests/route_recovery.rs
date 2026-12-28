@@ -2789,6 +2789,66 @@ fn first_publication_failure_can_retry_without_a_previous_generation() {
 }
 
 #[test]
+fn incomplete_git_inventory_preserves_the_route_until_the_checkout_can_be_verified() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = RouteWorld::new("checkout");
+    let linked = linked_candidate(&fixture);
+    fixture.deployments.git = Arc::new(GitCli);
+    let first = fixture.apply().unwrap();
+    let id = &first.deployment_id;
+    let uid = fixture.caller.uid;
+    let gid = fixture.caller.gid;
+    let candidate = devcoordinator2_api::params::DeploymentCandidateSource {
+        path: linked.to_str().unwrap().to_owned(),
+        commit: GitCli.snapshot(&linked, uid, gid).unwrap().commit.unwrap(),
+    };
+    let apply = || {
+        fixture.deployments.apply_with_candidate(
+            None,
+            None,
+            Some(id),
+            Some(&candidate),
+            &fixture.caller,
+        )
+    };
+    let missing = fixture.deployments.files.generation_path(id, 2).unwrap();
+    let other = fixture
+        .world
+        ._temporary
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"other\n\xff"));
+    std::fs::create_dir(&other).unwrap();
+    let unrelated = other.join("gen-3");
+    for path in [&missing, &unrelated] {
+        GitCli
+            .add_detached_worktree(&linked, path, &candidate.commit, uid, gid)
+            .unwrap();
+    }
+    let saved = fixture.world._temporary.path().join("saved");
+    std::fs::rename(&missing, &saved).unwrap();
+    let registration = fixture.world.worktree.join(".git/worktrees/gen-2/gitdir");
+    let permissions = registration.metadata().unwrap().permissions();
+    let original_route = fixture.route();
+    std::fs::set_permissions(&registration, std::fs::Permissions::from_mode(0)).unwrap();
+    let refusal = apply();
+    std::fs::set_permissions(&registration, permissions).unwrap();
+    assert_eq!(refusal.unwrap_err().code, ErrorCode::DeploymentApplyFailed);
+    assert_eq!(fixture.route(), original_route);
+    assert_eq!(fixture.status(id).current_generation, Some(1));
+    assert!(!missing.try_exists().unwrap());
+
+    let current = apply().unwrap();
+    assert_eq!(current.current_generation, Some(3));
+    assert_eq!(current.previous_generation, Some(1));
+    assert_eq!(current.route_port, first.route_port);
+    let paths = GitCli.registered_worktrees(&linked, uid, gid).unwrap();
+    assert!(paths.contains(&missing) && paths.contains(&unrelated));
+    assert!(unrelated.join(".git").is_file() && saved.join(".git").is_file());
+}
+
+#[test]
 fn unrecorded_checkout_path_is_preserved_and_generation_mismatch_is_not_ready() {
     let fixture = RouteWorld::new("checkout");
     let first = fixture.apply().unwrap();

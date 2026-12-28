@@ -1096,7 +1096,8 @@ impl Deployments {
             }
         }
 
-        let generation = self.next_generation(&target)?;
+        let detached = target.source != "worktree" || candidate.is_some();
+        let generation = self.next_generation(&target, detached)?;
         let ttl_expires_at = target
             .specification
             .ttl_seconds
@@ -1151,7 +1152,7 @@ impl Deployments {
             &target,
             generation,
             snapshot.commit.as_deref(),
-            candidate.is_some(),
+            detached,
         ) {
             Ok(path) => path,
             Err(error) => {
@@ -1291,7 +1292,8 @@ impl Deployments {
             target.specification = load_deployment_spec(&retained.path, &target.specification.name)
                 .map_err(config_error)?;
         }
-        let generation = self.next_generation(&target)?;
+        // Rollback reuses the saved checkout and creates no Git registration.
+        let generation = self.next_generation(&target, false)?;
         let old_components = self
             .store
             .components(&target.deployment_id)?
@@ -2790,7 +2792,11 @@ impl Deployments {
         self.restore_desired(target, desired)
     }
 
-    fn next_generation(&self, target: &DeploymentTarget) -> Result<u32, ProtocolError> {
+    fn next_generation(
+        &self,
+        target: &DeploymentTarget,
+        detached: bool,
+    ) -> Result<u32, ProtocolError> {
         // The selected generation is not a reservation counter: publication
         // failure or interruption can leave a newer candidate on disk.
         let mut last = self
@@ -2810,6 +2816,13 @@ impl Deployments {
                 .max(row.current_generation.unwrap_or(0))
                 .max(row.previous_generation.unwrap_or(0));
         }
+        let registered = if detached {
+            self.git
+                .registered_worktrees(&target.worktree, target.caller_uid, target.caller_gid)
+                .map_err(git_apply_error)?
+        } else {
+            BTreeSet::new()
+        };
         loop {
             last = last.checked_add(1).ok_or_else(|| {
                 ProtocolError::new(
@@ -2821,6 +2834,9 @@ impl Deployments {
                 .files
                 .generation_path(&target.deployment_id, last)
                 .map_err(file_apply_error)?;
+            if registered.contains(&path) {
+                continue;
+            }
             match std::fs::symlink_metadata(path) {
                 Ok(_) => continue, // Preserve even unrecorded or foreign paths.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(last),
@@ -2839,9 +2855,9 @@ impl Deployments {
         target: &DeploymentTarget,
         generation: u32,
         commit: Option<&str>,
-        freeze_source: bool,
+        detached: bool,
     ) -> Result<PathBuf, ProtocolError> {
-        let checkout = if target.source == "worktree" && !freeze_source {
+        let checkout = if !detached {
             None
         } else {
             Some(commit.ok_or_else(|| {
@@ -7074,6 +7090,15 @@ mod tests {
     struct FixtureGit;
 
     impl DeploymentGit for FixtureGit {
+        fn registered_worktrees(
+            &self,
+            _worktree: &Path,
+            _caller_uid: u32,
+            _caller_gid: u32,
+        ) -> Result<BTreeSet<PathBuf>, crate::deployment_git::DeploymentGitError> {
+            Ok(BTreeSet::new())
+        }
+
         fn snapshot(
             &self,
             _worktree: &Path,
@@ -7147,6 +7172,15 @@ mod tests {
     }
 
     impl DeploymentGit for CheckoutGit {
+        fn registered_worktrees(
+            &self,
+            _worktree: &Path,
+            _caller_uid: u32,
+            _caller_gid: u32,
+        ) -> Result<BTreeSet<PathBuf>, crate::deployment_git::DeploymentGitError> {
+            Ok(BTreeSet::new())
+        }
+
         fn snapshot(
             &self,
             worktree: &Path,
