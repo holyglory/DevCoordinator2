@@ -5,9 +5,10 @@
 //! command is an explicit argument vector, has a bounded deadline, and keeps
 //! only bounded diagnostic output.
 
-use std::ffi::{CStr, OsString};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, OsStr, OsString};
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +56,13 @@ pub trait DeploymentGit: Send + Sync + 'static {
     ) -> Result<GitSnapshot, DeploymentGitError> {
         self.snapshot(worktree, caller_uid, caller_gid)
     }
+
+    fn registered_worktrees(
+        &self,
+        worktree: &Path,
+        caller_uid: u32,
+        caller_gid: u32,
+    ) -> Result<BTreeSet<PathBuf>, DeploymentGitError>;
 
     fn add_detached_worktree(
         &self,
@@ -144,6 +152,75 @@ impl DeploymentGit for GitCli {
                 DeploymentGitError::Command("cannot establish the deployment source digest".into())
             })?,
         })
+    }
+
+    fn registered_worktrees(
+        &self,
+        worktree: &Path,
+        caller_uid: u32,
+        caller_gid: u32,
+    ) -> Result<BTreeSet<PathBuf>, DeploymentGitError> {
+        validate_worktree(worktree)?;
+        let unavailable =
+            || DeploymentGitError::Command("cannot verify the complete Git worktree list".into());
+        // Use the repository inventory limit and a complete, NUL-delimited
+        // result. A prunable entry still blocks an unforced worktree add.
+        let output = crate::repository::run_git_arguments(
+            worktree,
+            Some((caller_uid, caller_gid)),
+            &["worktree", "list", "--porcelain", "-z"],
+            Duration::from_secs(120),
+        )
+        .map_err(invocation_error)?;
+        if !output.status.success()
+            || !output.stderr.is_empty()
+            || !output.stdout.ends_with(b"\0\0")
+        {
+            return Err(unavailable());
+        }
+        let mut paths = BTreeSet::new();
+        let mut at_record_start = true;
+        let mut primary = None;
+        let mut registrations = 0;
+        for field in output.stdout.split(|byte| *byte == 0) {
+            if field.is_empty() {
+                at_record_start = true;
+                continue;
+            }
+            if at_record_start {
+                let bytes = field.strip_prefix(b"worktree ").ok_or_else(unavailable)?;
+                let path = Path::new(OsStr::from_bytes(bytes));
+                if !path.is_absolute() {
+                    return Err(unavailable());
+                }
+                primary.get_or_insert(path);
+                paths.insert(path.to_owned());
+                registrations += 1;
+                at_record_start = false;
+            } else if field.starts_with(b"worktree ") {
+                return Err(unavailable());
+            }
+        }
+
+        // Git silently skips unreadable administrative records, even when
+        // adding a checkout. Count entries without following links or reading
+        // their contents. An incomplete list cannot establish a free path.
+        let root = primary.ok_or_else(unavailable)?.join(".git/worktrees");
+        let mut remaining: usize = registrations - 1;
+        if let Some(directory) = crate::deployment_files::open_directory_path(&root, false, 0)
+            .map_err(|_| unavailable())?
+        {
+            for entry in rustix::fs::Dir::read_from(&directory).map_err(|_| unavailable())? {
+                let entry = entry.map_err(|_| unavailable())?;
+                if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                    remaining = remaining.checked_sub(1).ok_or_else(unavailable)?;
+                }
+            }
+        }
+        if remaining != 0 || !paths.contains(worktree) {
+            return Err(unavailable());
+        }
+        Ok(paths)
     }
 
     fn add_detached_worktree(

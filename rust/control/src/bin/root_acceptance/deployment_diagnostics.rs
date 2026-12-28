@@ -161,6 +161,23 @@ pub(super) fn assert_frozen_worktree_candidate(world: &mut World) -> Result<(), 
     fs::write(candidate.join("marker.txt"), "frozen-v2\n").map_err(|e| e.to_string())?;
     let commit = commit_candidate(world, &candidate, "frozen-v3")?;
     world.write_config("schema = [unfinished declaration\n")?;
+    // Missing generation directories can still be reserved in the same Git
+    // repository. Keep both registrations, as well as an occupied directory.
+    let runtime = world.state.join("deployments").join(&id);
+    let missing = [runtime.join("gen-3"), runtime.join("gen-4")];
+    for path in &missing {
+        world.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            path.to_str().ok_or("invalid fixture path")?,
+            "HEAD",
+        ])?;
+        fs::remove_dir_all(path).map_err(|error| error.to_string())?;
+    }
+    let occupied = runtime.join("gen-5");
+    fs::create_dir(&occupied).map_err(|error| error.to_string())?;
+    fs::write(occupied.join("saved"), "keep").map_err(|error| error.to_string())?;
     let request = json!({"deployment_id":id,"candidate":{"path":candidate,"commit":commit}});
     ensure!(
         data(&world.call("deployment.preflight", request.clone())?)?["ready"] == true,
@@ -168,9 +185,33 @@ pub(super) fn assert_frozen_worktree_candidate(world: &mut World) -> Result<(), 
     );
     let third = data(&world.call("deployment.apply", request)?)?.clone();
     ensure!(
-        third["current_generation"] == 3 && third["previous_generation"] == 2,
-        "worktree candidate did not retain its frozen predecessor"
+        third["current_generation"] == 6
+            && third["previous_generation"] == 2
+            && http_get_json(port)?["version"] == "frozen-v3",
+        "worktree candidate did not advance to the first free generation with its frozen predecessor"
     );
+    let registrations = command_stdout_as(
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+        &candidate,
+        "/usr/bin/git",
+        &["worktree", "list", "--porcelain", "-z"],
+        &world.base,
+    )?;
+    for path in &missing {
+        let expected = format!("worktree {}", path.display());
+        ensure!(
+            !path.try_exists().map_err(|error| error.to_string())?
+                && registrations.split('\0').any(|field| field == expected),
+            "a missing checkout was recreated or its Git registration removed"
+        );
+    }
+    ensure!(
+        fs::read(occupied.join("saved")).map_err(|error| error.to_string())? == b"keep",
+        "the update disturbed an occupied checkout path"
+    );
+    fs::remove_file(occupied.join("saved")).map_err(|error| error.to_string())?;
+    fs::remove_dir(&occupied).map_err(|error| error.to_string())?;
     fs::write(candidate.join("marker.txt"), "unreviewed before rollback\n")
         .map_err(|e| e.to_string())?;
     let rollback = data(&world.call("deployment.rollback", json!({"deployment_id":id}))?)?.clone();
