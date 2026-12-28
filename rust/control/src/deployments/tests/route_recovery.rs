@@ -2831,7 +2831,7 @@ fn incomplete_git_inventory_preserves_the_route_until_the_checkout_can_be_verifi
     let registration = fixture.world.worktree.join(".git/worktrees/gen-2/gitdir");
     let permissions = registration.metadata().unwrap().permissions();
     let original_route = fixture.route();
-    std::fs::set_permissions(&registration, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&registration, std::fs::Permissions::from_mode(0o000)).unwrap();
     let refusal = apply();
     std::fs::set_permissions(&registration, permissions).unwrap();
     assert_eq!(refusal.unwrap_err().code, ErrorCode::DeploymentApplyFailed);
