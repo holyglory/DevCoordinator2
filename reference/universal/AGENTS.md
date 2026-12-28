@@ -36,9 +36,9 @@ earlier model messages or reload unchanged instructions.
   repository name, task read or activity.
 - For one clear match, use the registered project ID with the runtime's work
   assignment tool (`usage_work` where available). Read the current revision,
-  set the assignment once and verify the result. Include workstream and outcome
-  IDs only when known. Do not ask for optional IDs or repeat the assignment on
-  retries, tool calls or context changes.
+  set once and verify. When starting a confirmed outcome, add its known
+  workstream and outcome IDs or switch from the prior task. Verify inheritance
+  on delegation and resume. Never guess, ask for optional IDs or rebind on retries.
 - Ask which project to use only when the intended project is genuinely
   ambiguous. Offer the likely names and apply the answer. If no project
   applies or the registry is temporarily unavailable, use the runtime's
@@ -125,15 +125,14 @@ earlier model messages or reload unchanged instructions.
   Finish only bounded work needed for delivery and publish immediately.
   Honor confirmed overrides, preserve deadline history and retire obsolete
   wakes. Production authority is unchanged.
-- Review how the agent works daily and on deduplicated evidenced bottlenecks.
-  Optimize design time first (wall time to a verified outcome), then token
-  cost at official API rates. Preserve scope, correctness and required checks.
-  Report every activity category, separate uncached input, cached input and
-  output, and identify gaps. Compare alternatives, apply a reversible workflow
-  change within the reviewed repository and authorized scope when warranted,
-  then measure the next comparable outcome. A daily receipt leaves an applied
-  change open until measured. Follow `modules/performance-review.md`. Protect
-  user waiting and required release revalidation from being counted as waste.
+- Before starting each task read `review.workflows`. Use applicable changes,
+  record `review.use` and measure at verification. Review project-wide agent
+  efficiency daily and on deduplicated evidenced bottlenecks. Optimize wall
+  time to verified outcomes first, then official API cost. Preserve scope,
+  correctness, checks, every activity and separate uncached input, cached
+  input, cache writes and output. Explain delays and gaps. Act on every
+  avoidable cause, even in inconclusive reviews. Daily receipts leave trials
+  and measurements open. Follow `modules/performance-review.md`.
 - Submit dependency-ready work concurrently, preserve ownership boundaries,
   track every asynchronous operation, and verify completion. Required running
   or queued work remains part of the active task: wait instead of sending a

@@ -384,7 +384,7 @@ impl ReviewService {
                 let message_id = crate::ids::agent_message_id()
                     .map_err(|_| invalid("Cannot allocate reminder"))?;
                 let summary = format!(
-                    "Performance review {} for {} / {} in [{start},{end}). Last receipt {}. Use review.prepare and review.record v2. Measure pending_follow_up or cite it and explain the delay. Compare agent wall time to a verified result first, then official API cost. Keep all activity and token breakdowns. Acknowledge this message separately. {}",
+                    "Performance review {} for {} / {} in [{start},{end}). Last receipt {}. Coordinate one project assessment with review.snapshot. Read review.workflows across streams. Explain delivered results, elapsed delays and agent decisions. Address every avoidable cause with a measured change, trial, measurement repair, link or evidenced rejection in review.record v2. Record review.use and measure pending changes. Preserve all activity and token breakdowns. Acknowledge this message separately. {}",
                     if escalation { "escalation" } else { "due" },
                     repo,
                     scope,
@@ -425,8 +425,13 @@ pub(super) fn complete(
         )?;
         return Ok(());
     }
-    tx.execute("UPDATE review_policies SET window_start_ms=$1,window_end_ms=$1+interval_ms,last_receipt=$2,next_reminder_at_ms=CASE WHEN active=1 THEN $1+interval_ms ELSE NULL END WHERE repository_id=$3 AND workstream_key=$4 AND window_start_ms>=$5 AND window_end_ms<=$1",crate::database::params![r.window_end_ms as i64,revision.reference,r.repository_id,key,r.window_start_ms as i64])?;
-    tx.execute("UPDATE review_reminders SET resolved=1 WHERE repository_id=$1 AND workstream_key=$2 AND window_start_ms>=$3 AND window_end_ms<=$4",crate::database::params![r.repository_id,key,r.window_start_ms as i64,r.window_end_ms as i64])?;
+    // A project receipt covers only complete windows. It never advances an
+    // unrelated project, a partial interval or the original action itself.
+    let project = r.workstream_id.is_none();
+    tx.execute("UPDATE review_policies SET window_start_ms=$1,window_end_ms=$1+interval_ms,last_receipt=$2,next_reminder_at_ms=$1+interval_ms
+        WHERE repository_id=$3 AND (workstream_key=$4 OR $6) AND active=1 AND window_start_ms>=$5 AND window_end_ms<=$1",
+        crate::database::params![r.window_end_ms,revision.reference,r.repository_id,key,r.window_start_ms,project])?;
+    tx.execute("UPDATE review_reminders SET resolved=1 WHERE repository_id=$1 AND (workstream_key=$2 OR $5) AND window_start_ms>=$3 AND window_end_ms<=$4",crate::database::params![r.repository_id,key,r.window_start_ms,r.window_end_ms,project])?;
     // A message receipt records transport handling only; resolution is separate.
     Ok(())
 }

@@ -886,6 +886,8 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
         "execution_jobs",
         "execution_admissions",
         "project_bare_worktrees",
+        "review_workflows",
+        "review_uses",
         "storage_scan_passes",
         "storage_scan_pages",
         "storage_scan_roots",
@@ -925,6 +927,7 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
         }
         for table in &source_tables{copy_table(&source.connection,tx,table,deadline)?;}
         tx.query_row("SELECT dc2_rebuild_review_reminder_projection()",[],|_|Ok(()))?;
+        tx.query_row("SELECT dc2_import_review_workflows()",[],|_|Ok(()))?;
         // Rebuild the searchable sketch document from the exact FTS content,
         // which is a derived index rather than an independently owned table.
         if source.connection.query_row("SELECT 1 FROM sqlite_master WHERE name='sketches_fts' AND type='table'",[],|_|Ok(())).is_ok(){

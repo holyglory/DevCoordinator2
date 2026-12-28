@@ -1017,7 +1017,10 @@ operation_catalog! {
     ReviewPolicyStatus, "review.policy.status", "Read review obligation and delivery route.", READ_REPOSITORY_ADMIN, Protocol, ["review_policy_status"], review_policy::Scope, Option<review_policy::Policy>;
     ReviewDeliveryRegister, "review.delivery.register", "Register a leased native alarm delivery capability.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_delivery_register"], review_policy::Register, review_policy::Policy;
     ReviewPrepare, "review.prepare", "Read canonical activity, outcome, cost and timing evidence and any pending agent workflow measurement.", READ_REPOSITORY_ADMIN, Protocol, ["review_prepare"], review::Prepare, review::Prepared, Extended;
-    ReviewRecord, "review.record", "Record a version 2 agent workflow review. Measure applied changes on comparable verified outcomes by wall time first, then official API cost.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_record"], review::Record, review::Revision, Extended;
+    ReviewSnapshot, "review.snapshot", "Collect one reusable project review with separate bulk evidence, decision, activity and outcome pages.", READ_REPOSITORY_ADMIN, Protocol, ["review_snapshot"], review::SnapshotRequest, review::SnapshotPage, Extended;
+    ReviewWorkflows, "review.workflows", "Read open trials, measurement obligations and retained methods across this repository's workstreams before starting a task.", READ_REPOSITORY_ADMIN, Protocol, ["review_workflows"], review::Workflows, review::WorkflowPage, Extended;
+    ReviewUse, "review.use", "Record task-bound evidence of using a workflow change or measuring a repeated step.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_use"], review::WorkflowUse, review::Workflow, Extended;
+    ReviewRecord, "review.record", "Record a project assessment and address each avoidable cause. Measure verified outcomes by wall time first, then official API cost.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_record"], review::Record, review::Revision, Extended;
     ReviewShow, "review.show", "Read bounded immutable review revisions.", READ_REPOSITORY_ADMIN, Protocol, ["review_show"], review::Show, review::Page;
     ReviewReceipt, "review.receipt", "Read one exact immutable structured review revision.", READ_REPOSITORY_ADMIN, Protocol, ["review_receipt"], review::Reference, review::Revision;
     ReleaseEvidence, "release.evidence", "Read an exact delivery receipt; qualification and verification time are server-derived.", READ_REPOSITORY_ADMIN, Protocol, ["release_evidence"], review::Reference, delivery::Receipt;
@@ -1423,9 +1426,12 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 255);
-        assert_eq!(tools.len(), 223);
+        assert_eq!(OPERATIONS.len(), 258);
+        assert_eq!(tools.len(), 226);
         for (name, policy) in [
+            ("review.snapshot", READ_REPOSITORY_ADMIN),
+            ("review.workflows", READ_REPOSITORY_ADMIN),
+            ("review.use", APPEND_REPOSITORY_ADMIN),
             ("execution.release", DESTRUCTIVE_SERVER_ADMIN),
             ("agent.runtime.model.save", REVERSIBLE_SERVER_ADMIN),
             (

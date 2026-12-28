@@ -224,7 +224,7 @@ impl ReviewService {
         Ok(comparison)
     }
 
-    fn timed_input(
+    pub(super) fn timed_input(
         &self,
         record: &ReviewRecord,
         sample: &OutcomeTiming,
@@ -233,15 +233,30 @@ impl ReviewService {
         let task = sample.outcome_id.clone();
         // Never derive design time by summing operations or substituting a
         // reporting window. First entry into work includes retries and waits.
-        let (start, done, kind, verified, release) = self.database.read(move |connection| {
-            connection.query_row(
+        let (start, done, kind, verified, release) = self.database.read(|connection| {
+            let (start, done, kind, verified, mut release) = connection.query_row(
                 "SELECT COALESCE((SELECT at FROM plan_events WHERE repository_id=t.repository_id AND subject_kind='task' AND subject_id=t.task_id AND event='status' AND to_value='in_progress' ORDER BY event_id LIMIT 1), t.created_at),
                  (SELECT at FROM plan_events WHERE repository_id=t.repository_id AND subject_kind='task' AND subject_id=t.task_id AND event='status' AND to_value='done' ORDER BY event_id DESC LIMIT 1),
                  kind, status='done' AND length(btrim(coalesce(verification,'')))>0,release_id
                  FROM tasks t WHERE repository_id=$1 AND task_id=$2",
                 crate::database::params![repository,task],
                 |row| Ok((row.get::<_,String>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,String>(2)?, row.get::<_,bool>(3)?, row.get::<_,Option<String>>(4)?))
-            ).optional()?.ok_or_else(|| invalid("Timed outcome is missing or belongs to another repository").into())
+            ).optional()?.ok_or_else(|| invalid("Timed outcome is missing or belongs to another repository"))?;
+            if sample.quality.kind == EvidenceKind::Release {
+                // Undo moves newer than the receipt. An attachment made *after*
+                // delivery cannot validate that delivery, even if current.
+                let mut history = connection.prepare("SELECT at,from_value,to_value FROM plan_events WHERE repository_id=$1 AND subject_kind='task' AND subject_id=$2 AND event='release_move' ORDER BY event_id DESC")?;
+                let mut rows = history.query(crate::database::params![repository,task])?;
+                while let Some(row) = rows.next()? {
+                    let at = unix_ms(&row.get::<_,String>(0)?).ok_or_else(||invalid("Invalid release move time"))?;
+                    if at <= sample.verified_at_ms { break; }
+                    if row.get::<_,Option<String>>(2)? != release {
+                        return Err(invalid("Release history is inconsistent").into());
+                    }
+                    release = row.get(1)?;
+                }
+            }
+            Ok((start,done,kind,verified,release))
         }).map_err(database_error)?;
         if unix_ms(&start) != Some(sample.started_at_ms) {
             return Err(invalid(
@@ -423,7 +438,8 @@ fn outcome_effort<'a>(
     usage: &'a ReviewUsage,
 ) -> Option<&'a devcoordinator2_api::outcomes::OutcomeEffort> {
     let mut rows = usage.outcomes.rows.iter().filter(|row| {
-        row.outcome_id == sample.outcome_id && row.workstream_id == record.workstream_id
+        row.outcome_id == sample.outcome_id
+            && (record.workstream_id.is_none() || row.workstream_id == record.workstream_id)
     });
     let first = rows.next()?;
     rows.next().is_none().then_some(&first.effort)

@@ -17,12 +17,10 @@ use std::path::PathBuf;
 // A newer daily receipt can defer measurement. Preserve active baselines
 // independently of the policy's most recently completed review.
 fn pending_reviews() -> String {
+    // Retiring a clock must not retire an outstanding measurement.
     format!(
-        "SELECT a.* FROM ({}) a JOIN review_policies p
-         ON p.repository_id=a.repository_id
-         AND p.workstream_key=coalesce(a.record_json->'workstreamId','null'::jsonb)::text
-         WHERE p.active=1",
-        crate::review::followup::OPEN_ACTIONS,
+        "{} UNION SELECT r.* FROM review_records r JOIN review_workflows w ON w.reference=r.revision_ref WHERE w.stage IN ('trial','instrument')",
+        crate::review::followup::OPEN_ACTIONS
     )
 }
 
@@ -690,6 +688,7 @@ mod tests {
 
     fn review_record(reference: &str) -> String {
         serde_json::to_string(&ReviewRecord {
+            assessment: None,
             version: 1,
             efficiency: None,
             repository_id: "r1".into(),

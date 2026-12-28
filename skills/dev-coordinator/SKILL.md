@@ -840,23 +840,32 @@ policy and latest receipt before acting. Acknowledge only your own deliveries.
 Neither message acknowledgement nor native `alarm_ack` completes a review.
 No review worker or runtime work block is created.
 
-Review **agent efficiency**. Read every `review.prepare` page, including any
-`pending_follow_up`. Preserve all activity categories and their measured
+Review **agent efficiency**. Confirm the responsible project owner. Share one
+`review.snapshot` across tasks and page each section independently. Use
+`review.prepare` for scoped coverage and any `pending_follow_up`. With older
+servers exhaust its evidence, decision, outcome and activity pages. Preserve
+all activity categories and their measured
 time, uncached input, cached input, cache writes, output, official API cost and
 coverage. Count each component once. Follow the universal performance review
 module for the full report. Optimize wall time to a verified outcome first,
 then official API cost at equal time, preserving all required checks.
 
+Before each task follow every `review.workflows` page and apply relevant methods.
+At task start verify the actual outcome assignment and pass it to delegates.
+Record `review.use` while working. Cite a fresh execution decision containing
+the cause and task ID as separate words. Explain any missed opportunity in
+`skipped_reason`. At verification compare actual use against the baseline.
 Write version 2 `review.record` with `efficiency`, a specific agent workflow
-decision, owner and next measurement. An `applied` receipt completes the daily
+decision, owner and next measurement. Supply `assessment` across development
+stages. Address every avoidable cause in `assessment.findings`. Run trials or
+repair measurement while waiting for comparable verification. Reassess
+escalated findings. An `applied` receipt completes the daily
 review and leaves a pending measurement. Compare the next like-for-like result
 by appending `retained` or `reverted` to that record with its exact
 `efficiency.followUpOf` reference and evidence for both outcomes. If the
 next window arrives first, cite that reference, explain the deferral and
 preserve the action. See `docs/project-automation-api.md` for the wire fields.
-If the installed Coordinator still supports only version 1 during an upgrade,
-follow the universal module's transition instructions and preserve the
-measurement in decision history until version 2 is available.
+During upgrades follow the universal module's transition instructions.
 
 ### Explicit clock reuse
 
