@@ -30557,6 +30557,14 @@
             "$ref": "#/$defs/ValidationTier",
             "default": "release"
           },
+          "timed_checks": {
+            "description": "Reserve four physical cores while these selected local process checks run.\nUse check names or target/check aliases. This does not select extra checks.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "wait_for_slot": {
             "default": true,
             "description": "CLI and MCP continue this unstarted request using passive waits.",
@@ -30670,6 +30678,14 @@
               "tier": {
                 "$ref": "#/$defs/ValidationTier",
                 "default": "release"
+              },
+              "timed_checks": {
+                "description": "Reserve four physical cores while these selected local process checks run.\nUse check names or target/check aliases. This does not select extra checks.",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
               },
               "wait_for_slot": {
                 "default": true,
@@ -30826,6 +30842,13 @@
           },
           "test": {
             "type": "string"
+          },
+          "timed_checks": {
+            "description": "Resolved names requested for timed execution, independent of proof selection.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "unit": {
             "type": "string"
@@ -35329,6 +35352,13 @@
               "test": {
                 "type": "string"
               },
+              "timed_checks": {
+                "description": "Resolved names requested for timed execution, independent of proof selection.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "work": {
                 "anyOf": [
                   {
@@ -35877,6 +35907,13 @@
           },
           "test": {
             "type": "string"
+          },
+          "timed_checks": {
+            "description": "Resolved names requested for timed execution, independent of proof selection.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "unit": {
             "type": "string"
@@ -37631,6 +37668,13 @@
           },
           "test": {
             "type": "string"
+          },
+          "timed_checks": {
+            "description": "Resolved names requested for timed execution, independent of proof selection.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "work": {
             "anyOf": [
@@ -48834,6 +48878,13 @@
               },
               "test": {
                 "type": "string"
+              },
+              "timed_checks": {
+                "description": "Resolved names requested for timed execution, independent of proof selection.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "visual_evidence": {
                 "$ref": "#/$defs/VisualEvidenceSummary"
