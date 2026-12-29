@@ -29,6 +29,12 @@ for socket `EPERM`; it preserves the same authorization. Do not work around a
 governed authorization denial or change sandbox permissions to run the script.
 DevCoordinator2 itself uses its repository's separate non-self-hosting workflow.
 
+Local test services start with an open-file allowance of 8,192 and a hard
+limit of 524,288. This gives a large test run room for its admission
+connections, output streams and final report. The setting applies to the
+executor and its child processes. Deployment builds, persistent services
+and the host scheduler retain their own settings.
+
 ### Timing a local browser check
 
 An administrator can request a temporary CPU reservation in the normal

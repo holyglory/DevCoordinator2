@@ -44,7 +44,9 @@ use crate::metrics_source::{HostMetricSource, MetricSource};
 use crate::platform::{Clock, HostMonotonicClock, HostRandom, MonotonicClock, RandomSource};
 use crate::repository::{Registry, resolve_worktree};
 use crate::repository_config::TestSpec;
-use crate::systemd::{SystemdCli, SystemdControl, TransientUnitSpec, UnitProcess};
+use crate::systemd::{
+    SystemdCli, SystemdControl, TransientUnitRole, TransientUnitSpec, UnitProcess,
+};
 use crate::test_admission::{AdmissionError, TestAdmission, WorktreeStartPermit};
 use crate::test_command::{HostTestCommand, TestCommand};
 use crate::test_containers::{ContainerProtection, TestContainerService};
@@ -1370,6 +1372,7 @@ impl TestLifecycle {
             return Err(error);
         }
         let unit_specification = TransientUnitSpec {
+            role: TransientUnitRole::TestExecutor,
             unit: unit.clone(),
             slice_name: self.inner.config.slice_name.clone(),
             uid: execution_uid,

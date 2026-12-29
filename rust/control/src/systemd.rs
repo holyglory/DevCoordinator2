@@ -33,8 +33,15 @@ pub enum SystemdError {
     Operation(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransientUnitRole {
+    TestExecutor,
+    DeploymentBuild,
+}
+
 #[derive(Clone, Debug)]
 pub struct TransientUnitSpec {
+    pub role: TransientUnitRole,
     pub unit: String,
     pub slice_name: String,
     pub uid: u32,
@@ -606,6 +613,11 @@ fn build_argv_with_identity(
         prefixed_os("--setenv=LOGNAME=", &user.name),
         prefixed("--setenv=TMPDIR=", &specification.scratch_directory),
     ];
+    if specification.role == TransientUnitRole::TestExecutor {
+        // The unit does not inherit the daemon's file limit. Match it so
+        // concurrent cases leave room to save the final report.
+        argv.push(OsString::from("--property=LimitNOFILE=8192:524288"));
+    }
     if !groups.is_empty() {
         let mut value = OsString::from("--property=SupplementaryGroups=");
         for (index, (_, name)) in groups.iter().enumerate() {
@@ -1002,8 +1014,9 @@ mod tests {
 
     fn specification(root: &Path) -> TransientUnitSpec {
         TransientUnitSpec {
-            unit: "devcoordinator2-test-w1-run.service".into(),
-            slice_name: "devcoordinator2-tests.slice".into(),
+            role: TransientUnitRole::TestExecutor,
+            unit: "quartz-review-b7.service".into(),
+            slice_name: "quartz-work.slice".into(),
             uid: 1000,
             gid: 1000,
             timeout_seconds: 30,
@@ -1017,19 +1030,16 @@ mod tests {
     #[test]
     fn transient_argv_is_exact_and_never_includes_root_supplementary_group() {
         let root = Path::new("/tmp/fixture");
-        let spec = specification(root);
+        let mut spec = specification(root);
         let groups = vec![(0, OsString::from("root")), (44, OsString::from("video"))]
             .into_iter()
             .filter(|(gid, _)| *gid != 0)
             .collect::<Vec<_>>();
-        let argv = build_argv_with_identity(
-            &spec,
-            &UserRecord {
-                name: OsString::from("agent"),
-                home: OsString::from("/home/agent"),
-            },
-            &groups,
-        );
+        let user = UserRecord {
+            name: OsString::from("agent"),
+            home: OsString::from("/home/agent"),
+        };
+        let mut argv = build_argv_with_identity(&spec, &user, &groups);
         let rendered = argv
             .iter()
             .map(|value| value.to_string_lossy().into_owned())
@@ -1037,10 +1047,28 @@ mod tests {
         assert_eq!(rendered[0], "systemd-run");
         assert!(rendered.contains(&"--service-type=exec".into()));
         assert!(rendered.contains(&"--uid=1000".into()));
+        assert!(rendered.contains(&"--gid=1000".into()));
+        assert!(rendered.contains(&"--property=KillMode=mixed".into()));
+        assert!(rendered.contains(&"--property=RuntimeMaxSec=30s".into()));
         assert!(rendered.contains(&"--property=NoNewPrivileges=yes".into()));
         assert!(rendered.contains(&"--property=SupplementaryGroups=video".into()));
         assert!(!rendered.iter().any(|value| value.ends_with("root")));
         assert_eq!(rendered.last().map(String::as_str), Some("/usr/bin/true"));
+
+        // A build with the same unit name, slice and command keeps its defaults.
+        spec.role = TransientUnitRole::DeploymentBuild;
+        let build = build_argv_with_identity(&spec, &user, &groups);
+        assert!(
+            !build
+                .iter()
+                .any(|arg| arg.as_bytes().starts_with(b"--property=LimitNOFILE="))
+        );
+        let limit = argv
+            .iter()
+            .position(|arg| arg == "--property=LimitNOFILE=8192:524288")
+            .unwrap();
+        argv.remove(limit);
+        assert_eq!(argv, build);
     }
 
     #[test]
@@ -1127,6 +1155,7 @@ mod tests {
         assert!(!log.with_extension("log.1").exists());
         let arguments = std::fs::read_to_string(recorder).unwrap();
         assert!(arguments.contains("--property=Restart=on-failure"));
+        assert!(!arguments.contains("--property=LimitNOFILE="));
         assert!(arguments.contains("--property=NoNewPrivileges=yes"));
         assert!(arguments.contains("--property=StandardOutput=append:"));
         assert!(arguments.contains("/usr/bin/true"));
