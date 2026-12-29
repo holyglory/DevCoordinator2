@@ -2081,6 +2081,11 @@ fn case_cancel(world: &mut World) -> Result<(), String> {
         .ok_or_else(|| "start omitted run_id".to_owned())?
         .to_owned();
     world.wait_file("cancel-log-ready", Duration::from_secs(20))?;
+    let unit = data(&started)?["unit"]
+        .as_str()
+        .ok_or_else(|| "start omitted unit".to_owned())?;
+    let soft = systemctl_property(unit, "LimitNOFILESoft");
+    let hard = systemctl_property(unit, "LimitNOFILE");
     let stopped = world.call("test.stop", json!({"path": world.repo}))?;
     ensure!(
         data(&stopped)?["status"] == "cancelled",
@@ -2106,6 +2111,10 @@ fn case_cancel(world: &mut World) -> Result<(), String> {
     ensure!(
         response_text(&world.log_tail(&run_id, "main", "stdout")?).contains("cancel-log-sentinel"),
         "cancel log sentinel was lost"
+    );
+    ensure!(
+        soft?.trim() == "LimitNOFILESoft=8192" && hard?.trim() == "LimitNOFILE=524288",
+        "running test executor had the wrong open-file limits"
     );
     Ok(())
 }

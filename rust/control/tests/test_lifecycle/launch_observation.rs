@@ -55,6 +55,11 @@ impl Probe {
             // while exec remains activating until the executable is started.
             let argv =
                 devcoordinator2_control::systemd::build_systemd_run_argv(specification).unwrap();
+            assert!(
+                argv.iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "--property=LimitNOFILE=8192:524288")
+            );
             let waits_for_exec = argv
                 .iter()
                 .take_while(|arg| *arg != "--")

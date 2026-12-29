@@ -51,7 +51,8 @@ use crate::repository_config::{
 };
 use crate::routes::RouteFilePublisher;
 use crate::systemd::{
-    PersistentUnitSpec, SystemdCli, SystemdControl, TransientUnitSpec, primary_gid,
+    PersistentUnitSpec, SystemdCli, SystemdControl, TransientUnitRole, TransientUnitSpec,
+    primary_gid,
 };
 
 const TIMESTAMP_FORMAT: &[FormatItem<'static>] =
@@ -2974,6 +2975,7 @@ impl Deployments {
             )
             .map_err(file_apply_error)?;
         let specification = TransientUnitSpec {
+            role: TransientUnitRole::DeploymentBuild,
             unit: format!(
                 "{}-{}-build-g{generation}.service",
                 self.config.deploy_unit_prefix(),
@@ -6435,6 +6437,7 @@ mod tests {
             &self,
             specification: &TransientUnitSpec,
         ) -> Result<Box<dyn UnitProcess>, SystemdError> {
+            assert_eq!(specification.role, TransientUnitRole::DeploymentBuild);
             self.actions
                 .lock()
                 .unwrap()
