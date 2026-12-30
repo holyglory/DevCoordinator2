@@ -999,7 +999,7 @@ operation_catalog! {
     DeploymentRecovery, "deployment.recovery", "Prepare or recover one saved deployment with exact ownership checks and a private database backup.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["deployment_recovery"], runtime_recovery::Request, runtime_recovery::Receipt, Finite;
     PlanRecovery, "plan.recovery", "Prepare or atomically recover one repository's saved planning history without replacing live authority.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["plan_recovery"], recovery::Request, recovery::Receipt, Finite;
     PlanOverview, "plan.overview", "Show releases and the active completion plan.", READ_REPOSITORY_VIEWER, Protocol, ["plan_overview"], params::PlanReference, results::PlanOverview;
-    CompletionCheck, "completion.check", "Check a hash-bound capability inventory against the repository's open outcomes and evidence contract.", READ_REPOSITORY_VIEWER, Protocol, ["completion_check"], params::CompletionCheck, completion::CheckResult;
+    CompletionCheck, "completion.check", "Check a hash-bound capability inventory against the repository's open outcomes and evidence contract.", READ_REPOSITORY_VIEWER, Protocol, ["completion_check"], params::CompletionCheck, completion::CheckResult, Extended;
     TaskSearch, "task.search", "Search all task states, including dropped history, without changing the active plan.", READ_REPOSITORY_VIEWER, Protocol, ["task_search"], params::TaskSearch, results::TaskSearch;
     TaskHistory, "task.history", "Show one task and its permanent history.", READ_REPOSITORY_VIEWER, Protocol, ["task_history"], params::TaskHistory, results::TaskHistory;
     TaskCreate, "task.create", "Create one completion-ledger task.", APPEND_REPOSITORY_ADMIN, Protocol, ["task_create"], params::TaskCreate, results::TaskCreated;
@@ -2100,6 +2100,7 @@ mod tests {
             "test.log.tail",
             "test.log.search",
             "test.log.range",
+            "completion.check",
             "test.log.failure_context",
             "test.artifact.catalog",
             "test.artifact.file",

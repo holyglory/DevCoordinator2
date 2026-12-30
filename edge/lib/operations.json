@@ -498,7 +498,7 @@
         "role": "viewer",
         "scope": "repository"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": 20
     },
     "config.env.set": {
       "passiveWait": false,

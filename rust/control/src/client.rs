@@ -1004,6 +1004,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_check_waits_for_the_source_inventory_on_both_transports() {
+        let params = serde_json::json!({
+            "path":"/tmp/fixture",
+            "manifest":{
+                "schema_version":1,"claim":"preliminary","source_sha256":"a".repeat(64),
+                "capabilities":[{"id":"save","scope":"test_only","state":"fixture_only",
+                    "expected_result":"saved data survives reload"}]
+            }
+        });
+        let name = "completion.check";
+        let result = delayed_reply(name, params.clone(), 16, true).await.unwrap();
+        assert!(result.is_ok());
+        let reply =
+            ResponseEnvelope::success("recovery1234", serde_json::json!({"valid":true})).unwrap();
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        let result = delayed_bridge_reply(name, params.clone(), 16, &bytes)
+            .await
+            .unwrap();
+        assert!(result.is_ok());
+
+        let error = delayed_reply(name, params, 21, false).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(error.message, "daemon response timed out");
+    }
+
+    #[tokio::test]
     async fn review_reply_budget_is_bounded_without_extending_receipt_lookups() {
         for (operation, delay_seconds, succeeds) in [
             ("review.prepare", 16, true),

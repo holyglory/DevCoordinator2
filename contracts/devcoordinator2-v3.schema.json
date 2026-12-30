@@ -63628,7 +63628,7 @@
       "transport": {
         "longRunning": false,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": 20
       }
     },
     {
