@@ -426,6 +426,36 @@ mod tests {
     }
 
     #[test]
+    fn completion_check_refuses_source_changes_since_the_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let file = checkout.join("example.txt");
+        std::fs::write(&file, b"before").unwrap();
+        let service = CompletionService {
+            database: Database::open(root.path().join("authority.sqlite3")).unwrap(),
+        };
+        let mut inventory = manifest(State::FixtureOnly, Scope::TestOnly);
+        inventory.source_sha256 = devcoordinator2_executor_core::source_digest(&checkout).unwrap();
+        let result = service
+            .check_path("repo", &checkout, inventory.clone())
+            .unwrap();
+        assert!(result.valid);
+        std::fs::write(file, b"after!").unwrap();
+        let error = service
+            .check_path("repo", &checkout, inventory)
+            .unwrap_err();
+        assert!(error.detail.contains("source identity"));
+    }
+
+    #[test]
     fn configuration_identity_mismatch_is_rejected() {
         let mut value = manifest(State::FixtureOnly, Scope::TestOnly);
         value.config_sha256 = Some("b".repeat(64));
