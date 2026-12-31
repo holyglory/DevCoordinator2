@@ -6,7 +6,7 @@ type Identity = (u64, u64);
 type Binding = (Identity, OsString);
 
 // Preserve the native bits, including signed timestamps. The proof holds one
-// snapshot per inode, bounded by the measurement cursor's MAX_ENTRIES.
+// snapshot per inode, bounded by the measurement cursor's tree limit.
 type Snapshot = [u64; 11];
 
 pub(super) fn snapshot(stat: &unix::Stat) -> Snapshot {
@@ -448,8 +448,11 @@ impl GeneratedUnlinkGuard {
     }
 }
 
-pub fn measure_closed_links(path: &Path) -> Result<(Measurement, LinkClosure), ProtocolError> {
-    let mut cursor = MeasurementCursor::new(path)?;
+pub(crate) fn measure_closed_links(
+    path: &Path,
+    scope: TreeScope,
+) -> Result<(Measurement, LinkClosure), ProtocolError> {
+    let mut cursor = MeasurementCursor::for_tree(path, scope)?;
     cursor.links = Some(LinkClosure::new(&cursor.stack[0].0)?);
     loop {
         if let Some(measured) = cursor.step(4096, std::time::Duration::from_millis(100))? {
@@ -463,14 +466,15 @@ pub fn measure_closed_links(path: &Path) -> Result<(Measurement, LinkClosure), P
     }
 }
 
-pub fn remove_generated_tree(
+pub(crate) fn remove_generated_tree(
     path: &Path,
+    scope: TreeScope,
     expected: Identity,
     baseline: Option<[u8; 32]>,
     attempted: &mut bool,
     check_use: impl FnOnce(&BTreeSet<Identity>) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
-    let observed = measure(path)?;
+    let observed = measure_tree(path, scope)?;
     if (observed.device, observed.inode) != expected {
         return Err(blocked("identity_changed"));
     }
@@ -484,7 +488,7 @@ pub fn remove_generated_tree(
         return Err(blocked("activity_changed"));
     }
     let mut guard = if observed.multiply_linked {
-        let (fresh, proof) = measure_closed_links(path)?;
+        let (fresh, proof) = measure_closed_links(path, scope)?;
         if fresh != observed {
             return Err(blocked("activity_changed"));
         }

@@ -941,6 +941,35 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires root for complete /proc visibility and a disposable non-root PostgreSQL fixture"]
     fn native_retirement_removes_only_the_finished_target() {
+        assert_native_retirement(|_| {});
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, a disposable non-root PostgreSQL fixture and a million directory entries"]
+    fn native_retirement_checks_a_large_incremental_build() {
+        assert_native_retirement(|target| {
+            // Cross the normal tree limit without allocating a million inodes.
+            // Each simulated crate has one object shared across many sessions.
+            let cache = target.join("debug/incremental");
+            disk::create_dir(&cache).unwrap();
+            for index in 0..1_000 {
+                let dir = cache.join(index.to_string());
+                disk::create_dir(&dir).unwrap();
+                let object = dir.join("first.o");
+                disk::write(&object, b"object").unwrap();
+                for n in 1..1_000 {
+                    disk::hard_link(&object, dir.join(format!("{n}.o"))).unwrap();
+                }
+            }
+            assert_eq!(
+                crate::storage::fs::measure(target).unwrap_err().message,
+                "directory_entry_limit"
+            );
+        });
+    }
+
+    fn assert_native_retirement(add_outputs: impl FnOnce(&Path)) {
         let (_fixture, service, builds) = setup();
         let target = builds.join("custom-test");
         disk::create_dir(&target).unwrap();
@@ -948,6 +977,7 @@ pub(super) mod tests {
         let mut p = begin(&target, Purpose::OneOff);
         service.build(p.clone(), &caller).unwrap();
         profile(&target);
+        add_outputs(&target);
         let sibling = builds.join("keep");
         disk::create_dir(&sibling).unwrap();
         p.action = Action::Succeeded;

@@ -20,6 +20,9 @@ pub fn identity(_: &Path) -> Result<(u64, u64), ProtocolError> {
 pub fn absent(_: &Path) -> Result<bool, ProtocolError> {
     unsupported()
 }
+pub(crate) fn measure_tree(_: &Path, _: super::TreeScope) -> Result<Measurement, ProtocolError> {
+    unsupported()
+}
 pub fn measure(_: &Path) -> Result<Measurement, ProtocolError> {
     unsupported()
 }
@@ -100,6 +103,9 @@ impl CheckoutIndexCursor {
 }
 pub struct MeasurementCursor;
 impl MeasurementCursor {
+    pub(crate) fn for_tree(_: &Path, _: super::TreeScope) -> Result<Self, ProtocolError> {
+        unsupported()
+    }
     pub fn new(_: &Path) -> Result<Self, ProtocolError> {
         unsupported()
     }
