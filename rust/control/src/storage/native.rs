@@ -42,6 +42,14 @@ use std::time::Duration;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn tree_scope(record: &Record) -> fs::TreeScope {
+    if record.cargo_build.is_some() {
+        fs::TreeScope::ManagedBuild
+    } else {
+        fs::TreeScope::Ordinary
+    }
+}
+
 fn check_deadline(context: &Context) -> Result<(), ProtocolError> {
     if context
         .cleanup_deadline
@@ -502,9 +510,9 @@ impl Backend for HostBackend {
                         .get(path)
                         .cloned()
                         .map(Ok)
-                        .unwrap_or_else(|| fs::measure(path))?
+                        .unwrap_or_else(|| fs::measure_tree(path, tree_scope(r)))?
                 } else {
-                    fs::measure(path)?
+                    fs::measure_tree(path, tree_scope(r))?
                 };
                 if measured.protected_metadata
                     && (generated_kind(r.artifact.kind) || adopted_generated)
@@ -597,7 +605,7 @@ impl Backend for HostBackend {
                             context,
                         )?;
                     }
-                    let (fresh, proof) = fs::measure_closed_links(path)?;
+                    let (fresh, proof) = fs::measure_closed_links(path, tree_scope(r))?;
                     if fresh.protected_metadata {
                         return Err(blocked("protected_source_or_credentials"));
                     }
@@ -677,6 +685,7 @@ impl Backend for HostBackend {
         {
             return fs::remove_generated_tree(
                 path,
+                tree_scope(r),
                 (*device, *inode),
                 r.directory_baseline,
                 attempted,

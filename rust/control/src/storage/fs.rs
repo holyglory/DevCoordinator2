@@ -1,4 +1,13 @@
 //! Filesystem cleanup is Linux-native; other clients keep the typed interface.
+/// Only an already bound managed compiler target gets the larger aggregate
+/// walk. Source snapshots, discovery and the per-directory name limit stay
+/// independent of this allowance.
+#[derive(Clone, Copy)]
+pub(crate) enum TreeScope {
+    Ordinary,
+    ManagedBuild,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Measurement {
     pub device: u64,

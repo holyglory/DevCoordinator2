@@ -525,7 +525,7 @@ impl HostBackend {
             cursor.host = Some(HostReobserve {
                 context_signature: context_signature(&context, record)?,
                 baseline,
-                measurement: fs::MeasurementCursor::new(path)?,
+                measurement: fs::MeasurementCursor::for_tree(path, super::tree_scope(record))?,
                 context,
                 first: None,
                 candidate: None,
@@ -657,7 +657,7 @@ impl HostBackend {
             state.first = Some(measured);
             // Repeat the bounded walk; activity during observation is a failed
             // refresh, never a timestamp-only success.
-            state.measurement = fs::MeasurementCursor::new(path)?;
+            state.measurement = fs::MeasurementCursor::for_tree(path, super::tree_scope(record))?;
             state.phase = 2;
         } else {
             if state.first.as_ref() != Some(&measured) {

@@ -1,5 +1,5 @@
 //! Directory-fd traversal shared by measurement, revalidation and removal.
-use super::Measurement;
+use super::{Measurement, TreeScope};
 use crate::storage::checkout_sources::{SourceFile, SourceScope};
 use crate::storage::{blocked, unavailable};
 use devcoordinator2_api::ProtocolError;
@@ -16,9 +16,24 @@ use std::path::{Component, Path, PathBuf};
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 128;
 
+impl TreeScope {
+    fn check_entry_count(self, entries: usize) -> Result<(), ProtocolError> {
+        let limit = match self {
+            Self::Ordinary => MAX_ENTRIES,
+            // A single compiler target can contain several generations of
+            // incremental objects. Charge each name, including every hard link.
+            Self::ManagedBuild => 4_000_000,
+        };
+        if entries > limit {
+            return Err(blocked("directory_entry_limit"));
+        }
+        Ok(())
+    }
+}
+
 #[path = "fs_hardlinks_linux.rs"]
 mod hardlinks;
-pub use hardlinks::{measure_closed_links, remove_generated_tree};
+pub(crate) use hardlinks::{measure_closed_links, remove_generated_tree};
 
 /// uv puts an empty .git file in its source-distribution cache to stop Git discovery.
 /// Verify the cache tag and the enclosing directory through open directory handles.
@@ -153,22 +168,46 @@ pub fn absent(path: &Path) -> Result<bool, ProtocolError> {
     }
 }
 
+// Keep the directory budget with its reader across yields and child walks.
+struct DirectoryEntries {
+    reader: Dir,
+    count: usize,
+}
+
+impl DirectoryEntries {
+    fn new(dir: &File) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            reader: Dir::read_from(dir).map_err(|_| unavailable("directory_read_failed"))?,
+            count: 0,
+        })
+    }
+
+    fn next_name(&mut self) -> Result<Option<OsString>, ProtocolError> {
+        use std::os::unix::ffi::OsStringExt;
+        for entry in &mut self.reader {
+            let entry = entry.map_err(|_| unavailable("directory_read_failed"))?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if self.count >= MAX_ENTRIES {
+                return Err(blocked("directory_entry_limit"));
+            }
+            self.count += 1;
+            return Ok(Some(OsString::from_vec(bytes.to_vec())));
+        }
+        Ok(None)
+    }
+}
+
 fn names(dir: &File) -> Result<Vec<OsString>, ProtocolError> {
     let mut result = Vec::new();
-    let mut entries = Dir::read_from(dir).map_err(|_| unavailable("directory_read_failed"))?;
-    for entry in &mut entries {
+    let mut entries = DirectoryEntries::new(dir)?;
+    while let Some(name) = entries.next_name()? {
         if result.len().is_multiple_of(256) {
             crate::storage::registration::check_time()?;
         }
-        let entry = entry.map_err(|_| unavailable("directory_read_failed"))?;
-        let bytes = entry.file_name().to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        if result.len() == MAX_ENTRIES {
-            return Err(blocked("directory_entry_limit"));
-        }
-        result.push(std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec()));
+        result.push(name);
     }
     result.sort();
     Ok(result)
@@ -219,17 +258,22 @@ fn measure_root(fd: &File) -> Result<Measurement, ProtocolError> {
 }
 
 pub fn measure(path: &Path) -> Result<Measurement, ProtocolError> {
+    measure_tree(path, TreeScope::Ordinary)
+}
+
+pub(crate) fn measure_tree(path: &Path, scope: TreeScope) -> Result<Measurement, ProtocolError> {
     let fd = open_directory(path)?;
     let mut value = measure_root(&fd)?;
     let mut seen = HashSet::from([(value.device, value.inode)]);
-    walk_measure(&fd, 0, &mut value, &mut seen)?;
+    walk_measure(&fd, 0, &mut value, &mut seen, scope)?;
     Ok(value)
 }
 
 /// A scan-owned, fd-relative traversal. A scheduler may retain this cursor
 /// between turns without rescanning earlier directory entries.
 pub struct MeasurementCursor {
-    stack: Vec<(File, Dir, usize, u64)>,
+    scope: TreeScope,
+    stack: Vec<(File, DirectoryEntries, usize, u64)>,
     seen: HashSet<(u64, u64)>,
     value: Measurement,
     links: Option<hardlinks::LinkClosure>,
@@ -237,11 +281,15 @@ pub struct MeasurementCursor {
 
 impl MeasurementCursor {
     pub fn new(path: &Path) -> Result<Self, ProtocolError> {
+        Self::for_tree(path, TreeScope::Ordinary)
+    }
+
+    pub(crate) fn for_tree(path: &Path, scope: TreeScope) -> Result<Self, ProtocolError> {
         let directory = open_directory(path)?;
         let value = measure_root(&directory)?;
-        let entries =
-            Dir::read_from(&directory).map_err(|_| unavailable("directory_read_failed"))?;
+        let entries = DirectoryEntries::new(&directory)?;
         Ok(Self {
+            scope,
             stack: vec![(directory, entries, 0, value.inode)],
             seen: HashSet::from([(value.device, value.inode)]),
             links: None,
@@ -254,7 +302,6 @@ impl MeasurementCursor {
         max_entries: usize,
         budget: std::time::Duration,
     ) -> Result<Option<Measurement>, ProtocolError> {
-        use std::os::unix::ffi::OsStringExt;
         crate::storage::registration::check_time()?;
         let started = std::time::Instant::now();
         let mut visited = 0;
@@ -265,21 +312,13 @@ impl MeasurementCursor {
                 }
                 return Ok(Some(self.value.clone()));
             };
-            let Some(entry) = entries.next() else {
+            let Some(name) = entries.next_name()? else {
                 self.stack.pop();
                 continue;
             };
-            let entry = entry.map_err(|_| unavailable("directory_read_failed"))?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
             visited += 1;
             self.value.entries += 1;
-            if self.value.entries > MAX_ENTRIES {
-                return Err(blocked("directory_entry_limit"));
-            }
-            let name = OsString::from_vec(bytes.to_vec());
+            self.scope.check_entry_count(self.value.entries)?;
             self.value.protected_metadata |= super::protected_metadata_name(&name);
             let stat = unix::statat(&*directory, &name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| blocked("directory_changed"))?;
@@ -287,7 +326,7 @@ impl MeasurementCursor {
             if stat.st_dev != self.value.device {
                 return Err(blocked("unexpected_filesystem"));
             }
-            observe_entry(&mut self.value, *parent, bytes, &stat);
+            observe_entry(&mut self.value, *parent, name.as_encoded_bytes(), &stat);
             self.value.newest_modified_ns = self
                 .value
                 .newest_modified_ns
@@ -323,8 +362,7 @@ impl MeasurementCursor {
                             .bytes
                             .saturating_add(own.blocks().saturating_mul(512));
                     }
-                    let entries =
-                        Dir::read_from(&child).map_err(|_| unavailable("directory_read_failed"))?;
+                    let entries = DirectoryEntries::new(&child)?;
                     if let Some(proof) = &mut self.links {
                         proof.directory(&child, &stat)?;
                     }
@@ -363,6 +401,7 @@ fn walk_measure(
     depth: usize,
     out: &mut Measurement,
     seen: &mut HashSet<(u64, u64)>,
+    scope: TreeScope,
 ) -> Result<(), ProtocolError> {
     if depth > MAX_DEPTH {
         return Err(blocked("directory_depth_limit"));
@@ -381,9 +420,7 @@ fn walk_measure(
             crate::storage::registration::check_time()?;
         }
         out.entries += 1;
-        if out.entries > MAX_ENTRIES {
-            return Err(blocked("directory_entry_limit"));
-        }
+        scope.check_entry_count(out.entries)?;
         out.protected_metadata |= super::protected_metadata_name(&name);
         let st = unix::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| blocked("directory_changed"))?;
@@ -409,7 +446,7 @@ fn walk_measure(
                     )
                     .map_err(|_| blocked("directory_changed"))?,
                 );
-                walk_measure(&child, depth + 1, out, seen)?;
+                walk_measure(&child, depth + 1, out, seen, scope)?;
             }
             unix::FileType::RegularFile | unix::FileType::Symlink => {
                 out.multiply_linked |= st.st_nlink > 1
@@ -918,6 +955,32 @@ mod cursor_tests {
     use super::*;
 
     #[test]
+    #[ignore = "creates one million names in a disposable directory"]
+    fn managed_build_cursor_rejects_an_oversized_single_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        for i in 0..1_000 {
+            let first = dir.join(format!("{i}-0"));
+            File::create(&first).unwrap();
+            for j in 1..1_000 {
+                std::fs::hard_link(&first, dir.join(format!("{i}-{j}"))).unwrap();
+            }
+        }
+        File::create(dir.join("extra")).unwrap();
+        let mut cursor = MeasurementCursor::for_tree(dir, TreeScope::ManagedBuild).unwrap();
+        let error = loop {
+            match cursor.step(4096, std::time::Duration::from_secs(1)) {
+                Ok(None) => continue,
+                Ok(Some(m)) => panic!("accepted {} entries in a single directory", m.entries),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.message, "directory_entry_limit");
+        assert_eq!(cursor.value.entries, MAX_ENTRIES);
+        assert!(dir.join("extra").is_file());
+    }
+
+    #[test]
     fn deletion_recognizes_only_the_empty_uv_git_marker_inside_its_tagged_cache() {
         let temporary = tempfile::tempdir().unwrap();
         let cache = temporary.path().join("cache");
@@ -969,16 +1032,23 @@ mod cursor_tests {
             .metadata()
             .unwrap();
         let mut attempted = false;
-        remove_generated_tree(&package, expected, None, &mut attempted, |identities| {
-            assert_eq!(
-                identities.len(),
-                1 + directories * (1 + files_per_directory)
-            );
-            assert!(identities.contains(&expected));
-            assert!(identities.contains(&(representative.dev(), representative.ino())));
-            assert!(identities.contains(&(ordinary.dev(), ordinary.ino())));
-            Ok(())
-        })
+        remove_generated_tree(
+            &package,
+            TreeScope::Ordinary,
+            expected,
+            None,
+            &mut attempted,
+            |identities| {
+                assert_eq!(
+                    identities.len(),
+                    1 + directories * (1 + files_per_directory)
+                );
+                assert!(identities.contains(&expected));
+                assert!(identities.contains(&(representative.dev(), representative.ino())));
+                assert!(identities.contains(&(ordinary.dev(), ordinary.ino())));
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(attempted && absent(&package).unwrap());
     }
@@ -1018,10 +1088,17 @@ mod cursor_tests {
         std::fs::hard_link(deps.join("part-0.o"), deps.join("alias.o")).unwrap();
         let expected = identity(&target).unwrap();
         let mut attempted = false;
-        remove_generated_tree(&target, expected, None, &mut attempted, |identities| {
-            assert_eq!(identities.len(), count + 5);
-            Ok(())
-        })
+        remove_generated_tree(
+            &target,
+            TreeScope::Ordinary,
+            expected,
+            None,
+            &mut attempted,
+            |identities| {
+                assert_eq!(identities.len(), count + 5);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(attempted && absent(&target).unwrap());
     }
@@ -1043,30 +1120,58 @@ mod cursor_tests {
         let held = File::open(&alias).unwrap();
         let stat = held.metadata().unwrap();
         let mut attempted = false;
-        let result = remove_generated_tree(&target, expected, None, &mut attempted, |identities| {
-            assert!(identities.contains(&(stat.dev(), stat.ino())));
-            Err(blocked("active_process"))
-        });
+        let result = remove_generated_tree(
+            &target,
+            TreeScope::Ordinary,
+            expected,
+            None,
+            &mut attempted,
+            |identities| {
+                assert!(identities.contains(&(stat.dev(), stat.ino())));
+                Err(blocked("active_process"))
+            },
+        );
         assert_eq!(result.unwrap_err().message, "active_process");
         drop(held);
         let external = temp.path().join("outside");
-        let result = remove_generated_tree(&target, expected, None, &mut attempted, |_| {
-            std::fs::hard_link(&alias, &external).unwrap();
-            Ok(())
-        });
+        let result = remove_generated_tree(
+            &target,
+            TreeScope::Ordinary,
+            expected,
+            None,
+            &mut attempted,
+            |_| {
+                std::fs::hard_link(&alias, &external).unwrap();
+                Ok(())
+            },
+        );
         assert_eq!(result.unwrap_err().message, "external_alias");
         assert!(first.exists() && second.exists() && alias.exists() && external.exists());
         std::fs::remove_file(external).unwrap();
-        let result = remove_generated_tree(&target, expected, None, &mut attempted, |_| {
-            std::fs::write(&alias, b"new output").unwrap();
-            Ok(())
-        });
+        let result = remove_generated_tree(
+            &target,
+            TreeScope::Ordinary,
+            expected,
+            None,
+            &mut attempted,
+            |_| {
+                std::fs::write(&alias, b"new output").unwrap();
+                Ok(())
+            },
+        );
         assert_eq!(result.unwrap_err().message, "activity_changed");
         assert!(first.exists() && second.exists() && alias.exists());
 
         let protected = deps.join("auth.json");
         File::create(&protected).unwrap();
-        let result = remove_generated_tree(&target, expected, None, &mut attempted, |_| Ok(()));
+        let result = remove_generated_tree(
+            &target,
+            TreeScope::Ordinary,
+            expected,
+            None,
+            &mut attempted,
+            |_| Ok(()),
+        );
         assert_eq!(
             result.unwrap_err().message,
             "protected_source_or_credentials"
@@ -1078,6 +1183,23 @@ mod cursor_tests {
     #[test]
     fn bounded_measurement_matches_full_safety_observation_without_following_links() {
         let temporary = tempfile::tempdir().unwrap();
+        // Start one name below each limit to exercise both boundaries on every run.
+        let flat = temporary.path().join("flat");
+        std::fs::create_dir(&flat).unwrap();
+        File::create(flat.join("a")).unwrap();
+        File::create(flat.join("b")).unwrap();
+        for (directory_count, tree_count) in [(MAX_ENTRIES - 1, 0), (0, 3_999_999)] {
+            let mut cursor = MeasurementCursor::for_tree(&flat, TreeScope::ManagedBuild).unwrap();
+            cursor.stack[0].1.count = directory_count;
+            cursor.value.entries = tree_count;
+            let step =
+                |walk: &mut MeasurementCursor| walk.step(1, std::time::Duration::from_secs(1));
+            assert!(step(&mut cursor).unwrap().is_none());
+            assert_eq!(
+                step(&mut cursor).unwrap_err().message,
+                "directory_entry_limit"
+            );
+        }
         let root = temporary.path().join("tree");
         std::fs::create_dir_all(root.join("nested/.git")).unwrap();
         for index in 0..37 {
@@ -1141,20 +1263,23 @@ mod cursor_tests {
         assert_eq!(finish(&mut walk), original);
         assert_eq!((walk.progress().0, walk.progress().1), (entries, bytes));
 
-        let (closed, proof) = measure_closed_links(&root).unwrap();
+        let (closed, proof) = measure_closed_links(&root, TreeScope::Ordinary).unwrap();
         assert_eq!(closed, bounded);
         proof.validate().unwrap();
         let outside_link = temporary.path().join("late-external-link");
         std::fs::hard_link(root.join("nested/file-0"), &outside_link).unwrap();
         assert_eq!(proof.validate().unwrap_err().message, "external_alias");
         assert_eq!(
-            measure_closed_links(&root).err().unwrap().message,
+            measure_closed_links(&root, TreeScope::Ordinary)
+                .err()
+                .unwrap()
+                .message,
             "external_alias"
         );
         std::fs::remove_file(outside_link).unwrap();
         // A pinned directory detects a replaced name even when summary byte,
         // entry and modification measurements could otherwise look identical.
-        let (_, proof) = measure_closed_links(&root).unwrap();
+        let (_, proof) = measure_closed_links(&root, TreeScope::Ordinary).unwrap();
         std::fs::rename(
             root.join("nested/file-1"),
             temporary.path().join("saved-file"),
@@ -1164,7 +1289,7 @@ mod cursor_tests {
         assert_eq!(proof.validate().unwrap_err().message, "activity_changed");
 
         // A different symlink to the same target also replaces the measured name.
-        let (_, proof) = measure_closed_links(&root).unwrap();
+        let (_, proof) = measure_closed_links(&root, TreeScope::Ordinary).unwrap();
         std::fs::rename(root.join("alias"), temporary.path().join("saved-alias")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
         assert_eq!(proof.validate().unwrap_err().message, "activity_changed");

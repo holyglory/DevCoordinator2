@@ -33,6 +33,13 @@ will copy or run a binary later, retain the output through that step.
 | Successful `reusable` (default) | 24 inactive hours |
 | Successful `release` | Retained until explicitly superseded, then 12 inactive hours |
 
+An expired lease only makes the target eligible for inspection. For a registered
+Cargo build, the worker can verify up to four million entries across the tree.
+It counts every name, including each hard link. A single directory still has a
+one-million-name limit. The ordinary tree limit is also one million entries.
+If the worker reports `directory_entry_limit`, it could not verify the whole
+target and leaves it in place. The last recorded size may be out of date.
+
 After publishing a replacement and retaining all required evidence, supersede
 the previous target explicitly. This keeps independent platforms and release
 lines separate.
