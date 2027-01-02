@@ -2733,12 +2733,21 @@ function sanitizeFilePart(value) {
   return String(value).replace(/[^a-z0-9_.-]+/gi, "_").replace(/^_+|_+$/g, "").slice(0, 80) || "page";
 }
 
+async function documentPosition(page) {
+  return page.evaluate(() => ({ left: window.scrollX, top: window.scrollY }));
+}
+
+async function moveDocument(page, position) {
+  await page.evaluate((point) => window.scrollTo({ ...point, behavior: "instant" }), position);
+  await waitForRenderFrames(page, 2);
+}
+
 // Runs a full-page scroll pass in viewport-height steps so lazy-loaded content and
 // IntersectionObservers and layout paint across two animation frames between
 // steps. Robust to pages that grow while scrolling via a hard iteration cap.
 async function scrollThroughPage(page, { maxIterations = 30 } = {}) {
   const metrics = { scrollPasses: 0, scrolledTo: 0, maxScrollHeight: 0, capped: false };
-  const originalY = await page.evaluate(() => window.scrollY).catch(() => 0);
+  const original = await documentPosition(page);
   for (let i = 0; i < maxIterations; i += 1) {
     const state = await page
       .evaluate(() => {
@@ -2747,7 +2756,7 @@ async function scrollThroughPage(page, { maxIterations = 30 } = {}) {
         const before = window.scrollY;
         const maxScroll = Math.max(0, scrolling.scrollHeight - window.innerHeight);
         const nextY = Math.min(before + step, maxScroll);
-        window.scrollTo(0, nextY);
+        window.scrollTo({ top: nextY, behavior: "instant" });
         return {
           scrollHeight: scrolling.scrollHeight,
           innerHeight: window.innerHeight,
@@ -2764,8 +2773,7 @@ async function scrollThroughPage(page, { maxIterations = 30 } = {}) {
     if (state.atBottom) break;
     if (i === maxIterations - 1) metrics.capped = true;
   }
-  await page.evaluate((y) => window.scrollTo(0, y), originalY).catch(() => {});
-  await waitForRenderFrames(page, 2).catch(() => {});
+  await moveDocument(page, original);
   return metrics;
 }
 
@@ -4936,17 +4944,28 @@ function screenshotArtifactPath(config, cellId, target, viewport, kind) {
 async function captureEvidenceScreenshot(page, target, viewport, config, cellId, kind) {
   fs.mkdirSync(config.screenshotDir, { recursive: true, mode: 0o700 });
   const file = screenshotArtifactPath(config, cellId, target, viewport, kind);
-  const masks = await screenshotMasks(page, target, config);
-  const buffer = await page.screenshot({
-    path: file,
-    fullPage: kind === "full-page",
-    animations: "disabled",
-    caret: "hide",
-    scale: "css",
-    style: SCREENSHOT_REDACTION_STYLE,
-    mask: masks,
-    maskColor: "#777777",
-  });
+  const fullPage = kind === "full-page";
+  // Playwright positions masks relative to the viewport. Start the document
+  // capture at its origin so the masks and fixed elements do not land over
+  // earlier content. Leave the initial view and inner scroll areas alone.
+  const original = fullPage ? await documentPosition(page) : null;
+  const moved = original && (original.left !== 0 || original.top !== 0);
+  let buffer;
+  try {
+    if (moved) await moveDocument(page, { left: 0, top: 0 });
+    buffer = await page.screenshot({
+      path: file,
+      fullPage,
+      animations: "disabled",
+      caret: "hide",
+      scale: "css",
+      style: SCREENSHOT_REDACTION_STYLE,
+      mask: await screenshotMasks(page, target, config),
+      maskColor: "#777777",
+    });
+  } finally {
+    if (moved) await moveDocument(page, original);
+  }
   const dimensions = pngDimensions(buffer);
   return {
     kind,
