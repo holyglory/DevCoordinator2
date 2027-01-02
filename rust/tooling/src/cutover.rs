@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use devcoordinator2_api::DATABASE_SCHEMA_VERSION;
+use devcoordinator2_api::{DATABASE_SCHEMA_VERSION, OperationId};
 use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{self as unix_fs, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -967,40 +967,6 @@ impl HostCutover {
         Ok(())
     }
 
-    fn verify_critical_reads(&self) -> Result<(), String> {
-        for (operation, params) in [
-            ("repository.list", serde_json::json!({"limit":1})),
-            ("deployment.list", serde_json::json!({})),
-            ("health.summary", serde_json::json!({})),
-        ] {
-            let output = self.runner.run(&CommandRequest {
-                program: self.installed_binary("devcoordinator2")?,
-                args: vec![
-                    "call".into(),
-                    operation.into(),
-                    "--params".into(),
-                    params.to_string().into(),
-                ],
-                environment: std::collections::BTreeMap::from([
-                    (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
-                    (
-                        OsString::from("DEVCOORDINATOR2_INSTANCE_ENV"),
-                        self.config.instance_env.as_os_str().to_owned(),
-                    ),
-                ]),
-                clear_environment: true,
-            })?;
-            let value = serde_json::from_str::<Value>(&output.stdout)
-                .map_err(|_| format!("candidate {operation} returned no bounded typed result"))?;
-            if !output.success || output.stdout_truncated || !successful_v3_ping(&value) {
-                return Err(format!(
-                    "candidate {operation} failed before write admission"
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn retain_activation_commit(&self, snapshot: &InstallationSnapshot) -> Result<(), String> {
         self.verify_candidate_binaries()?;
         let mut retirement_targets = self.inherited_retirement_targets.clone();
@@ -1628,48 +1594,18 @@ impl CutoverAdapter for HostCutover {
     }
 
     fn verify_live(&mut self) -> Result<Vec<String>, String> {
-        let binary = self.installed_binary("devcoordinator2")?;
-        // A cold daemon may need to open and integrity-check a large authority
-        // database before it can answer the first ping. Keep the readiness
-        // bound finite, but do not turn that legitimate startup work into a
-        // rollback on hosts with multi-gigabyte state.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        loop {
-            let output = self.runner.run(&CommandRequest {
-                program: binary.clone(),
-                args: vec!["call".into(), "ping".into()],
-                environment: std::collections::BTreeMap::from([
-                    (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
-                    (
-                        OsString::from("DEVCOORDINATOR2_INSTANCE_ENV"),
-                        self.config.instance_env.as_os_str().to_owned(),
-                    ),
-                ]),
-                clear_environment: true,
-            })?;
-            let response = serde_json::from_str::<Value>(&output.stdout).ok();
-            if output.success
-                && response.as_ref().is_some_and(|response| {
-                    successful_v3_ping(response)
-                        && response["data"]["source_commit"].as_str()
-                            == Some(self.manifest.source_commit.as_str())
-                        && response["data"]["socket"].as_str() == self.config.socket_path.to_str()
-                })
-            {
-                break;
-            }
-            if !response.as_ref().is_some_and(retryable_v3_ping)
-                || std::time::Instant::now() >= deadline
-            {
-                return Err(command_failure("v3 ping", &output.stderr, &output.stdout));
-            }
-            self.systemctl(&["is-active", "--quiet", &self.config.daemon_unit])?;
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let reads = StartupReads::new(
+            self.runner.as_ref(),
+            self.installed_binary("devcoordinator2")?,
+            &self.config.instance_env,
+            &self.config.systemctl,
+            &self.config.daemon_unit,
+        );
+        reads.ping(&self.manifest.source_commit, &self.config.socket_path)?;
         self.systemctl(&["is-active", "--quiet", &self.config.daemon_unit])?;
         self.systemctl(&["is-active", "--quiet", &self.config.edge_unit])?;
         self.verify_native_routes()?;
-        self.verify_critical_reads()?;
+        reads.verify_critical_reads()?;
         self.systemctl(&["is-active", "--quiet", &self.config.daemon_unit])?;
         self.systemctl(&["is-active", "--quiet", &self.config.edge_unit])?;
         Ok(vec![
@@ -2036,9 +1972,152 @@ fn render_host_units(
     Ok((daemon, edge))
 }
 
-fn successful_v3_ping(response: &Value) -> bool {
-    response.get("protocol").and_then(Value::as_u64) == Some(3)
-        && response.get("ok") == Some(&Value::Bool(true))
+/// A cold daemon may need time to open a large authority database. All
+/// startup reads share one retry window, including those after route checks.
+struct StartupReads<'a> {
+    runner: &'a dyn CommandRunner,
+    control: PathBuf,
+    instance: &'a Path,
+    systemctl: &'a Path,
+    daemon_unit: &'a str,
+    deadline: std::time::Instant,
+}
+
+impl<'a> StartupReads<'a> {
+    fn new(
+        runner: &'a dyn CommandRunner,
+        control: PathBuf,
+        instance: &'a Path,
+        systemctl: &'a Path,
+        daemon_unit: &'a str,
+    ) -> Self {
+        Self {
+            runner,
+            control,
+            instance,
+            systemctl,
+            daemon_unit,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+        }
+    }
+
+    fn ping(&self, commit: &str, socket: &Path) -> Result<(), String> {
+        let data = self.read(OperationId::Ping)?;
+        if data["source_commit"].as_str() != Some(commit)
+            || data["socket"] != path_text_value(socket)?
+        {
+            return Err("v3 ping failed: candidate source or socket mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn verify_critical_reads(&self) -> Result<(), String> {
+        for operation in [
+            OperationId::RepositoryList,
+            OperationId::DeploymentList,
+            OperationId::HealthSummary,
+        ] {
+            self.read(operation)?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, operation: OperationId) -> Result<Value, String> {
+        use std::time::{Duration, Instant};
+        const BACKOFF: Duration = Duration::from_millis(100);
+        let name = operation.name();
+        let mut args = vec![OsString::from("call"), name.into()];
+        match operation {
+            OperationId::Ping => {}
+            OperationId::RepositoryList => {
+                args.extend(["--params", r#"{"limit":1}"#].map(OsString::from))
+            }
+            OperationId::DeploymentList | OperationId::HealthSummary => {
+                args.extend(["--params", "{}"].map(OsString::from));
+            }
+            _ => return Err("unsupported candidate health read".into()),
+        }
+        let request = CommandRequest {
+            program: self.control.clone(),
+            args,
+            environment: std::collections::BTreeMap::from([
+                (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+                (
+                    OsString::from("DEVCOORDINATOR2_INSTANCE_ENV"),
+                    self.instance.as_os_str().to_owned(),
+                ),
+            ]),
+            clear_environment: true,
+        };
+        loop {
+            let output = self.runner.run(&request)?;
+            let failure = || {
+                if operation == OperationId::Ping {
+                    command_failure("v3 ping", &output.stderr, &output.stdout)
+                } else {
+                    format!("candidate {name} failed before write admission")
+                }
+            };
+            if output.stdout_truncated || output.stderr_truncated {
+                return Err(failure());
+            }
+            let mut response: Value =
+                serde_json::from_str(&output.stdout).map_err(|_| failure())?;
+            if response["protocol"].as_u64() != Some(3) || !response["id"].is_string() {
+                return Err(failure());
+            }
+            if output.success
+                && response["ok"] == true
+                && response.get("error").is_none()
+                && response["data"].is_object()
+            {
+                return Ok(response["data"].take());
+            }
+            if output.success
+                || response["ok"] != false
+                || response.get("data").is_some()
+                || !retryable_startup_read(operation, &response["error"])
+                || Instant::now() + BACKOFF >= self.deadline
+            {
+                return Err(failure());
+            }
+            run_systemctl(
+                self.runner,
+                self.systemctl,
+                &["is-active", "--quiet", self.daemon_unit],
+            )?;
+            std::thread::sleep(
+                BACKOFF.min(self.deadline.saturating_duration_since(Instant::now())),
+            );
+            if Instant::now() >= self.deadline {
+                return Err(failure());
+            }
+        }
+    }
+}
+
+fn retryable_startup_read(operation: OperationId, error: &Value) -> bool {
+    use devcoordinator2_api::{ErrorBody, ErrorCode, recovery::Class};
+    let Ok(error) = ErrorBody::deserialize(error) else {
+        return false;
+    };
+    match error.code {
+        // Preserve the initial socket-bind wait, including older CLI errors.
+        ErrorCode::DaemonUnavailable if operation == OperationId::Ping => error
+            .recovery
+            .is_none_or(|r| r.class == Class::External && r.retryable && r.state.is_none()),
+        ErrorCode::Busy => error.recovery.is_some_and(|r| {
+            r.class == Class::Transient
+                && r.retryable
+                && !r.waitable
+                && r.safe_to_continue
+                && r.state.as_deref() == Some("not_admitted")
+                && r.run_id.is_none()
+                && r.deployment_id.is_none()
+                && r.generation.is_none()
+        }),
+        _ => false,
+    }
 }
 
 fn owned_fence_binding(path: &Path, owner: u32) -> Result<Value, String> {
@@ -2066,16 +2145,6 @@ fn release_committed_fence(runtime: &Path, pending: &Value, owner: u32) -> Resul
         .and_then(|file| file.sync_all())
         .map_err(|_| "cannot seal committed activation admission")?;
     Ok(())
-}
-
-fn retryable_v3_ping(response: &Value) -> bool {
-    response.get("protocol").and_then(Value::as_u64) == Some(3)
-        && response.get("ok") == Some(&Value::Bool(false))
-        && response
-            .get("error")
-            .and_then(|error| error.get("code"))
-            .and_then(Value::as_str)
-            == Some("daemon_unavailable")
 }
 
 pub fn recover_host(
@@ -3239,7 +3308,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Fake {
         calls: Vec<&'static str>,
@@ -3532,9 +3601,59 @@ mod tests {
         edge_process: Option<(u32, u64)>,
         backup_verification_failure: Option<crate::install::CommandOutput>,
         no_prior: bool,
-        retryable_ping_failures: AtomicUsize,
+        read_replies: Mutex<VecDeque<(&'static str, install::CommandOutput)>>,
         timeout_guard_read: AtomicBool,
         requests: Mutex<Vec<CommandRequest>>,
+    }
+
+    fn busy_read() -> Value {
+        serde_json::json!({
+            "protocol":3, "id":"x", "ok":false,
+            "error":{
+                "code":"busy", "message":"Coordinator request lane is full; this request was not started",
+                "detail":"", "recovery":{
+                    "class":"transient", "retryable":true, "waitable":false, "safe_to_continue":true,
+                    "state":"not_admitted", "reason":"Bounded request admission rejected this request before execution",
+                    "options":[{
+                        "id":"retry-not-admitted", "action":"retry", "effect":"Retry this unstarted request after pending work completes",
+                        "cost":"bounded backoff", "risk":"none; request was not started",
+                        "prerequisites":[], "independent_work_safe":true, "user_action_required":false
+                    }], "field_errors":[]
+                }
+            }
+        })
+    }
+
+    fn read_reply(value: Value) -> install::CommandOutput {
+        install::CommandOutput {
+            success: value["ok"] == true,
+            stdout: value.to_string(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    impl HostFake {
+        fn decline_startup_reads_once(&self) {
+            self.read_replies.lock().unwrap().extend(
+                [
+                    "ping",
+                    "repository.list",
+                    "deployment.list",
+                    "health.summary",
+                ]
+                .map(|name| (name, read_reply(busy_read()))),
+            );
+        }
+
+        fn next_read_reply(&self, name: &str) -> Option<install::CommandOutput> {
+            let mut replies = self.read_replies.lock().unwrap();
+            if replies.front()?.0 == name {
+                return replies.pop_front().map(|(_, output)| output);
+            }
+            None
+        }
     }
 
     impl CommandRunner for HostFake {
@@ -3931,6 +4050,9 @@ mod tests {
                 {
                     return Err("candidate verification requires the exact v3 call argv".into());
                 }
+                if let Some(output) = self.next_read_reply(operation) {
+                    return Ok(output);
+                }
                 return Ok(crate::install::CommandOutput {
                     success: true,
                     stdout: serde_json::json!({"protocol":3,"id":"x","ok":true,"data":{}})
@@ -3960,20 +4082,8 @@ mod tests {
             if request.program.file_name() == Some(std::ffi::OsStr::new("devcoordinator2"))
                 && request.args == [OsString::from("call"), OsString::from("ping")]
             {
-                if self
-                    .retryable_ping_failures
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                        remaining.checked_sub(1)
-                    })
-                    .is_ok()
-                {
-                    return Ok(crate::install::CommandOutput {
-                        success: false,
-                        stdout: "{\"protocol\":3,\"id\":\"x\",\"ok\":false,\"error\":{\"code\":\"daemon_unavailable\",\"message\":\"not ready\",\"detail\":\"\"}}\n".to_owned(),
-                        stderr: String::new(),
-                        stdout_truncated: false,
-                        stderr_truncated: false,
-                    });
+                if let Some(output) = self.next_read_reply("ping") {
+                    return Ok(output);
                 }
                 return Ok(crate::install::CommandOutput {
                     success: !self.fail_ping,
@@ -4016,7 +4126,7 @@ mod tests {
         }
     }
 
-    fn assert_candidate_read_calls(requests: &[CommandRequest]) {
+    fn assert_candidate_read_calls(requests: &[CommandRequest], attempts: [usize; 4]) {
         let actual = requests
             .iter()
             .filter(|request| {
@@ -4035,6 +4145,8 @@ mod tests {
             ]
             .into_iter()
             .map(|args| args.into_iter().map(OsString::from).collect::<Vec<_>>())
+            .zip(attempts)
+            .flat_map(|(args, count)| std::iter::repeat_n(args, count))
             .collect::<Vec<_>>()
         );
     }
@@ -4781,7 +4893,7 @@ mod tests {
             assert!(HostFake::default().run(&malformed).is_err());
         }
         let receipt = activate(&mut host).unwrap();
-        assert_candidate_read_calls(&runner.requests.lock().unwrap());
+        assert_candidate_read_calls(&runner.requests.lock().unwrap(), [1; 4]);
         let daemon_unit = std::fs::read_to_string(&world.config.daemon_unit_path).unwrap();
         let database_unit = std::fs::read_to_string(&world.config.postgres.unit_path).unwrap();
         for directive in ["Requires", "After"] {
@@ -5499,9 +5611,10 @@ mod tests {
         )
         .unwrap();
         let unchanged_sqlite = install::hash_file(&world.config.database_path).unwrap();
+        runner.decline_startup_reads_once();
         let before_recovery = runner.requests.lock().unwrap().len();
         let receipt = recover_host(&recovery, runner.as_ref(), world.expected_owner).unwrap();
-        assert_candidate_read_calls(&runner.requests.lock().unwrap()[before_recovery..]);
+        assert_candidate_read_calls(&runner.requests.lock().unwrap()[before_recovery..], [2; 4]);
         assert_eq!(receipt.status, "activated_awaiting_final_acceptance");
         assert!(!receipt.database_restored);
         assert_eq!(
@@ -5805,9 +5918,16 @@ mod tests {
         let runner = Arc::new(HostFake {
             commit: world.commit.clone(),
             fragment: world.config.daemon_unit_path.clone(),
-            retryable_ping_failures: AtomicUsize::new(1),
+            read_replies: Mutex::new(VecDeque::from([(
+                "ping",
+                read_reply(serde_json::json!({
+                    "protocol":3, "id":"", "ok":false,
+                    "error":{"code":"daemon_unavailable","message":"not ready","detail":""}
+                })),
+            )])),
             ..HostFake::default()
         });
+        runner.decline_startup_reads_once();
         let mut host =
             HostCutover::new_owned(world.config.clone(), runner.clone(), world.expected_owner)
                 .unwrap();
@@ -5815,16 +5935,113 @@ mod tests {
         let receipt = activate(&mut host).unwrap();
 
         assert_eq!(receipt.status, "activated_awaiting_final_acceptance");
-        assert_eq!(
+        assert_candidate_read_calls(&runner.requests.lock().unwrap(), [3, 2, 2, 2]);
+    }
+
+    #[test]
+    fn startup_declines_ambiguous_or_invalid_replies_without_replaying() {
+        let world = host_world();
+        let runner = Arc::new(HostFake {
+            commit: world.commit.clone(),
+            fragment: world.config.daemon_unit_path.clone(),
+            ..HostFake::default()
+        });
+        let mut host =
+            HostCutover::new_owned(world.config.clone(), runner.clone(), world.expected_owner)
+                .unwrap();
+        let mut cases = Vec::new();
+        for (path, value) in [
+            ("/protocol", 2.into()),
+            ("/error/code", "permission_denied".into()),
+            ("/error/recovery", Value::Null),
+            ("/error/recovery/class", "terminal".into()),
+            ("/error/recovery/retryable", false.into()),
+            ("/error/recovery/waitable", true.into()),
+            ("/error/recovery/safe_to_continue", false.into()),
+            ("/error/recovery/state", "operation_outcome_unknown".into()),
+        ] {
+            let mut response = busy_read();
+            *response.pointer_mut(path).unwrap() = value;
+            cases.push(read_reply(response));
+        }
+        let mut contradictory = busy_read();
+        contradictory["data"] = serde_json::json!({});
+        cases.push(read_reply(contradictory));
+        let mut accepted = busy_read();
+        accepted["error"]["recovery"]["run_id"] = "accepted-run".into();
+        cases.push(read_reply(accepted));
+        cases.push(install::CommandOutput {
+            stdout: "{".into(),
+            ..read_reply(busy_read())
+        });
+        cases.push(install::CommandOutput {
+            success: true,
+            ..read_reply(busy_read())
+        });
+        cases.push(install::CommandOutput {
+            stdout_truncated: true,
+            ..read_reply(busy_read())
+        });
+        cases.push(install::CommandOutput {
+            stderr_truncated: true,
+            ..read_reply(busy_read())
+        });
+        cases.push(read_reply(serde_json::json!({
+            "protocol":3,"id":"x","ok":true,"data":{"source_commit":"wrong","socket":world.config.socket_path}
+        })));
+        cases.push(read_reply(serde_json::json!({
+            "protocol":3,"id":"x","ok":true,"data":{"source_commit":world.commit,"socket":"/wrong"}
+        })));
+        for output in cases {
+            let before = runner.requests.lock().unwrap().len();
             runner
-                .requests
+                .read_replies
                 .lock()
                 .unwrap()
-                .iter()
-                .filter(|request| request.args == [OsString::from("call"), OsString::from("ping")])
-                .count(),
-            2
+                .push_back(("ping", output.clone()));
+            assert!(host.verify_live().is_err(), "{output:?}");
+            assert_candidate_read_calls(&runner.requests.lock().unwrap()[before..], [1, 0, 0, 0]);
+        }
+
+        let mut ambiguous = busy_read();
+        ambiguous["error"]["recovery"]["state"] = "operation_outcome_unknown".into();
+        runner
+            .read_replies
+            .lock()
+            .unwrap()
+            .push_back(("health.summary", read_reply(ambiguous)));
+        let before = runner.requests.lock().unwrap().len();
+        let error = activate(&mut host).unwrap_err();
+        assert!(error.contains("candidate health.summary failed"), "{error}");
+        assert!(error.contains("without replacing the intact database"));
+        assert_candidate_read_calls(&runner.requests.lock().unwrap()[before..], [1; 4]);
+        assert!(world.config.socket_path.exists());
+    }
+
+    #[test]
+    fn startup_never_runs_writes_or_retries_after_the_shared_deadline() {
+        let world = host_world();
+        let runner = HostFake::default();
+        runner.decline_startup_reads_once();
+        let mut reads = StartupReads::new(
+            &runner,
+            "devcoordinator2".into(),
+            &world.config.instance_env,
+            &world.config.systemctl,
+            &world.config.daemon_unit,
         );
+        assert!(reads.read(OperationId::TestStart).is_err());
+        assert!(runner.requests.lock().unwrap().is_empty());
+        // An expired retry budget still permits the original observation.
+        reads.deadline = std::time::Instant::now();
+        assert!(
+            reads
+                .ping(&world.commit, &world.config.socket_path)
+                .unwrap_err()
+                .contains("busy")
+        );
+        assert!(reads.verify_critical_reads().is_err());
+        assert_candidate_read_calls(&runner.requests.lock().unwrap(), [1, 1, 0, 0]);
     }
 
     #[test]

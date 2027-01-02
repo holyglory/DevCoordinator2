@@ -205,40 +205,16 @@ pub(super) fn finish_activation(
         .iter()
         .find(|binary| binary.name == "devcoordinator2")
         .ok_or("committed control binary is unavailable")?;
-    let environment = std::collections::BTreeMap::from([
-        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
-        (
-            OsString::from("DEVCOORDINATOR2_INSTANCE_ENV"),
-            instance.as_os_str().to_owned(),
-        ),
-    ]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        let output = runner.run(&CommandRequest {
-            program: control.path.clone().into(),
-            args: vec!["call".into(), "ping".into()],
-            environment: environment.clone(),
-            clear_environment: true,
-        })?;
-        let response = serde_json::from_str::<Value>(&output.stdout).ok();
-        if output.success
-            && !output.stdout_truncated
-            && !output.stderr_truncated
-            && response.as_ref().is_some_and(|value| {
-                successful_v3_ping(value)
-                    && value["data"]["source_commit"] == manifest.source_commit
-                    && value["data"]["socket"].as_str() == config.socket_path.to_str()
-            })
-        {
-            break;
-        }
-        if !response.as_ref().is_some_and(retryable_v3_ping)
-            || std::time::Instant::now() >= deadline
-        {
-            return Err("committed candidate readiness is unverified; its fence remains".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    let reads = StartupReads::new(
+        runner,
+        control.path.clone().into(),
+        &instance,
+        &config.systemctl,
+        &config.daemon_unit,
+    );
+    reads
+        .ping(&manifest.source_commit, &config.socket_path)
+        .map_err(|_| "committed candidate readiness is unverified; its fence remains")?;
     let helper = manifest
         .binaries
         .iter()
@@ -279,33 +255,9 @@ pub(super) fn finish_activation(
     {
         return Err("committed candidate route ownership is unverified; its fence remains".into());
     }
-    for (operation, params) in [
-        ("repository.list", serde_json::json!({"limit":1})),
-        ("deployment.list", serde_json::json!({})),
-        ("health.summary", serde_json::json!({})),
-    ] {
-        let output = runner.run(&CommandRequest {
-            program: control.path.clone().into(),
-            args: vec![
-                "call".into(),
-                operation.into(),
-                "--params".into(),
-                params.to_string().into(),
-            ],
-            environment: environment.clone(),
-            clear_environment: true,
-        })?;
-        if !output.success
-            || output.stdout_truncated
-            || output.stderr_truncated
-            || !serde_json::from_str::<Value>(&output.stdout)
-                .ok()
-                .as_ref()
-                .is_some_and(successful_v3_ping)
-        {
-            return Err("committed candidate read verification failed; its fence remains".into());
-        }
-    }
+    reads
+        .verify_critical_reads()
+        .map_err(|_| "committed candidate read verification failed; its fence remains")?;
     for unit in [&config.daemon_unit, &config.edge_unit] {
         run_systemctl(runner, &config.systemctl, &["is-active", "--quiet", unit])?;
     }
