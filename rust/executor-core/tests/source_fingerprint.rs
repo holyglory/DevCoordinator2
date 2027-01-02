@@ -35,7 +35,7 @@ impl Repository {
         source_digest(&self.0).unwrap()
     }
 
-    fn clean_digest(&self) -> String {
+    fn index_digest(&self) -> Sha256 {
         let index = Command::new("/usr/bin/git")
             .arg("-C")
             .arg(&self.0)
@@ -48,11 +48,19 @@ impl Repository {
         digest.update(index.stdout);
         digest.update(b"\0");
         digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
     }
+
+    fn clean_digest(&self) -> String {
+        digest_hex(self.index_digest())
+    }
+}
+
+fn digest_hex(digest: Sha256) -> String {
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Drop for Repository {
@@ -136,6 +144,45 @@ fn real_bytes_modes_deletion_staging_and_untracked_files_are_detected() {
     fs::remove_file(repo.0.join("untracked")).unwrap();
     fs::remove_file(repo.0.join("source.txt")).unwrap();
     assert_ne!(staged, repo.digest());
+}
+
+#[test]
+fn dirty_records_keep_v2_path_order_across_large_and_small_blobs() {
+    let repo = Repository::new();
+    let root = &repo.0;
+    let mut large = vec![b'a'; 3 * 1024 * 1024 + 7];
+    fs::write(root.join("00"), &large).unwrap();
+    for i in 1..80 {
+        fs::write(root.join(format!("{i:02}")), b"small").unwrap();
+    }
+    git(root, &["add", "--all"]);
+    assert_eq!(repo.digest(), repo.clean_digest());
+
+    // Keep the length, change a byte past the first block, and mix in
+    // clean neighbors, a deletion, an untracked path and a later edit.
+    large[2 * 1024 * 1024] = b'b';
+    fs::write(root.join("00"), &large).unwrap();
+    fs::remove_file(root.join("14")).unwrap();
+    fs::write(root.join("15-extra"), b"new").unwrap();
+    fs::write(root.join("79"), b"edited").unwrap();
+    let mut expected = repo.index_digest();
+    for (path, contents) in [
+        ("00", Some(large.as_slice())),
+        ("14", None),
+        ("15-extra", Some(b"new")),
+        ("79", Some(b"edited")),
+    ] {
+        expected.update(path);
+        expected.update(b"\0");
+        if let Some(bytes) = contents {
+            let mode = fs::metadata(root.join(path)).unwrap().permissions().mode();
+            expected.update(format!("{:o}\0", mode & 0o7777));
+            expected.update(bytes);
+        } else {
+            expected.update(b"missing\0");
+        }
+    }
+    assert_eq!(repo.digest(), digest_hex(expected));
 }
 
 #[test]

@@ -206,11 +206,16 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
       assert.equal(names.length, fleet.hosts.length);
       assert.match(names[0], /local/i);
       assert.deepEqual(names.slice(1), fleet.hosts.slice(1).map(host=>host.name));
-      assert.equal(await page.locator('.hi-host').count(), 1);
+      // The server list, host summary and incidents load independently.
+      // Count the panels once both of their reads have rendered.
+      const host = page.locator('.hi-host');
+      const incidents = page.locator('#hi-incidents-toggle');
+      await Promise.all([host.waitFor({ timeout: 1500 }), incidents.waitFor({ timeout: 1500 })]);
+      assert.equal(await host.count(), 1);
       assert.match(await rows.first().locator('[data-field="memory"]').innerText(),/156\s*\/\s*252/);
       assert.equal(await rows.first().locator('[data-field="cpu"] meter').getAttribute('value'),'28.6');
       assert.match(await rows.first().locator('[data-field="running"]').innerText(),/3/);
-      assert.equal(await page.locator('#hi-incidents-toggle').count(), 1);
+      assert.equal(await incidents.count(), 1);
     }
   },page);
   await check('Background refresh uses one local sample and preserves the open attribution', async()=>{
