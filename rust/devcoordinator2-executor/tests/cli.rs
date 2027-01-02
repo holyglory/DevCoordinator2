@@ -94,16 +94,32 @@ fn bridge(
 #[test]
 fn source_digest_command_returns_only_bounded_receipt() {
     let repository = Repository::new();
-    let output = Command::new(binary())
-        .args(["source-digest", "--worktree"])
-        .arg(&repository.0)
-        .env("PATH", "/nonexistent")
-        .output()
-        .expect("source-digest");
-    let receipt = json_stdout(output);
+    for i in 0..96 {
+        fs::write(repository.0.join(format!("untracked-{i}")), i.to_string()).unwrap();
+    }
+    let run = |command: &mut Command| {
+        json_stdout(
+            command
+                .args(["source-digest", "--worktree"])
+                .arg(&repository.0)
+                .env("PATH", "/nonexistent")
+                .output()
+                .expect("source-digest"),
+        )
+    };
+    let receipt = run(&mut Command::new(binary()));
     assert_eq!(receipt["schema"], 2);
     assert_eq!(receipt["sha256"].as_str().expect("sha256").len(), 64);
     assert_eq!(receipt.as_object().expect("object").len(), 2);
+    // Constrain the child alone. The result must not depend on concurrent
+    // completion order or require one open descriptor per dirty input.
+    let limited = run(Command::new("/bin/sh").args([
+        "-c",
+        r#"ulimit -n 16 && exec "$@""#,
+        "limited",
+        binary(),
+    ]));
+    assert_eq!(receipt, limited);
 }
 
 #[test]
