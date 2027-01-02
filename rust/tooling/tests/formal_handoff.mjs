@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -150,6 +151,100 @@ async function verifySelectedPrivacy(privacy) {
     }
   }
 }
+// A value can be invisible under the privacy stylesheet while the actual
+// rectangle is drawn across a different control. Check its position in
+// document coordinates as well as in the scrolled viewport.
+async function verifyScrolledPrivacy() {
+  const route = '/scrolled-selection';
+  variants.set(route, `<!doctype html><meta charset="utf-8"><style>
+    body{margin:0;font:16px system-ui;color:#111;background:white;display:grid;grid-template-columns:160px 1fr}
+    aside{position:sticky;top:0;align-self:start;height:100dvh;background:#113355;color:white}
+    #account{position:fixed;top:12px;left:20px;width:120px;height:40px}
+    #jump{position:fixed;top:-45px;left:260px;width:180px;height:40px;background:#820082;color:white}
+    #jump:focus{top:0}
+    main{box-sizing:border-box;height:2200px;padding:20px}
+    #panel{position:absolute;top:1180px;left:200px;width:580px}
+    #heading{font-size:24px;margin:0 0 16px}
+    label{display:block;line-height:24px}
+    #signal{display:block;width:300px;height:40px;outline:3px solid navy;scroll-margin-block-start:132px}
+    #related{position:absolute;top:1080px;left:200px;width:300px;height:100px;background:#ddeeff}
+  </style><aside><a id="jump" href="#panel">Skip to panel</a><button type="button" id="account">Lab</button></aside>
+  <main><p>Project settings</p><div id="related">Related settings</div><section id="panel">
+    <h1 id="heading">Edit a signal</h1><label id="label" for="signal">Channel</label>
+    <select id="signal"><option>Other</option><option selected>Example channel</option></select>
+  </section></main><script>
+    const field = document.getElementById('signal');
+    let initial;
+    window.addEventListener('scroll', () => {
+      if (scrollY + innerHeight >= 2200) document.querySelector('main').style.borderBottom = '20px solid #224466';
+    });
+    field.onfocus = () => { initial ??= window.scrollY; };
+    field.onblur = () => {
+      if (initial > 0 && window.scrollY === initial && field.selectedIndex === 1)
+        document.getElementById('account').dataset.restored = 'yes';
+    };
+  </script>`);
+  const config = full(route);
+  const [page] = config.targets;
+  page.includeBase = false;
+  page.screenshotMasks = [{ selector: '#account', reason: 'Private account in the fixed toolbar' }];
+  page.waitFor.selector = '#panel';
+  page.regions[0].selector = '#panel';
+  delete page.geometryAssertions;
+  page.states = [{ name: 'selected', actions: [{ action: 'focus', selector: '#signal' }],
+    waitFor: { selector: '#signal:focus', renderFrames: 2 },
+    cleanup: { actions: [{ action: 'focus', selector: '#account' }],
+      waitFor: { selector: '#account[data-restored=yes]', timeoutMs: 2000 } },
+    continuation: { kind: 'in-page', anchor: '#signal', focusWithin: '#panel' },
+    geometryAssertions: [...geometry('#panel', '#heading', '#label'),
+      { id: 'control', kind: 'clipping', selector: '#signal' },
+      { id: 'document', kind: 'document-horizontal-overflow', selector: 'html' }] }];
+  Object.assign(config.fixtureDataShapes[0], { state: 'selected', conditionalDom: ['#panel', '#signal'], layoutEffect: 'Selected control below the fold' });
+  Object.assign(config.viewports[0], { width: 820, height: 1000 });
+  Object.assign(config.requiredCoverage[0], { state: 'selected', width: 820 });
+  await verify('scrolled-selection', config, async ({ receipt, report }) => {
+    assert.equal(receipt.formal.result, 'passed');
+    const [cell] = report.pages;
+    assert.equal(cell.cleanup.status, 'completed');
+    assert.equal(cell.screenshots.fullPage.height, 2200);
+    const rect = id => cell.metrics.handoff.geometry.find(row => row.id === id).measurements.rect;
+    const field = rect('control');
+    const scrollY = -rect('document').y;
+    assert(scrollY > 0 && field.y > 0 && field.y + field.height < cell.viewport.height);
+    const require = createRequire(import.meta.url);
+    const moduleRoot = process.env.FORMAL_WEB_UI_PLAYWRIGHT_NODE_MODULES;
+    const { chromium } = require(moduleRoot ? join(moduleRoot, 'playwright') : 'playwright');
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const reader = await browser.newPage();
+      for (const [mode, offset] of [['viewport', 0], ['fullPage', scrollY]]) {
+        const bytes = await readFile(cell.screenshots[mode].path);
+        const colors = await reader.evaluate(async ({ png, field, offset, scrollY }) => {
+          const image = new Image();
+          image.src = 'data:image/png;base64,' + png;
+          await image.decode();
+          const canvas = document.createElement('canvas');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0);
+          const pixel = (y, x = field.x + 100) => [...context.getImageData(x, y, 1, 1).data];
+          return {
+            fieldTop: pixel(field.y + offset + 2), fieldBottom: pixel(field.y + offset + field.height - 3),
+            neighbor: pixel(1130 - scrollY + offset), account: pixel(30, 80),
+            behindSkipLink: pixel(scrollY - 15), bottom: pixel(image.height - 5),
+          };
+        }, { png: bytes.toString('base64'), field, offset, scrollY });
+        const masked = [119, 119, 119, 255];
+        const white = [255, 255, 255, 255];
+        assert.deepEqual(colors, {
+          fieldTop: masked, fieldBottom: masked, neighbor: [221, 238, 255, 255], account: masked,
+          behindSkipLink: white, bottom: mode === 'fullPage' ? [34, 68, 102, 255] : white,
+        }, mode);
+      }
+    } finally { await browser.close(); }
+  });
+}
 async function verifyHandoff() {
   await Promise.all([
     verify('formal-receipt', base, ({ exitCode, receipt }) => {
@@ -244,8 +339,11 @@ async function verifyHandoff() {
   await verify('rendered-action-failed', failedAction, expect('failed'));
 }
 try {
-  await verifyNavigationQueries();
-  if (!process.argv.includes('--navigation-query-only')) await verifyHandoff();
+  if (!process.argv.includes('--scrolled-control-only')) await verifyNavigationQueries();
+  if (!process.argv.includes('--navigation-query-only')) {
+    await verifyScrolledPrivacy();
+    if (!process.argv.includes('--scrolled-control-only')) await verifyHandoff();
+  }
 } finally { await new Promise(resolve => server.close(resolve)); }
 await writeFile(join(scratch, 'results.json'), JSON.stringify({ results }, null, 2));
 console.log(JSON.stringify({ scratch, results }));
